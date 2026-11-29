@@ -26,6 +26,7 @@ HIDDEN_IMPORTS: tuple[str, ...] = (
     "lzma",
     "zlib",
     "xml.etree.ElementTree",
+    "plistlib",
     "http.client",
     "http.cookiejar",
     "urllib.request",

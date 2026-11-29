@@ -15,6 +15,7 @@ from common import (
     align_up,
     build_backup_identity_record,
     decompress_lz4_legacy,
+    opposite_slot,
     parse_avb_footer,
     parse_boot_control,
     parse_dhtb_header,
@@ -207,23 +208,40 @@ def inspect_backup_dir(
     board_id: str | None = None,
     usb_topology: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Audit a BROM backup directory and confirm MU3356 F50 Pro compatibility + non-PII device identity."""
-    boot_info = inspect_boot_banner((backup_dir / "boot_a").read_bytes())
-    vb_info = inspect_vendor_boot((backup_dir / "vendor_boot_a").read_bytes())
-    ib_info = inspect_init_boot((backup_dir / "init_boot_a").read_bytes())
+    """Audit a BROM backup directory, detect active stock Android slot (_a or _b), and confirm MU3356 compatibility."""
     misc_info = parse_boot_control((backup_dir / "misc").read_bytes())
-    tos_info = locate_trustos_patch_offset((backup_dir / "trustos_a").read_bytes())
+    raw_suffix = str(misc_info.get("suffix") or "")
+    if raw_suffix == "_a":
+        android_slot = "a"
+    elif raw_suffix == "_b":
+        android_slot = "b"
+    else:
+        raise ValueError(f"Unsupported active slot suffix in misc+2048 BCAB: {raw_suffix!r}; expected '_a' or '_b'")
+    openwrt_slot = opposite_slot(android_slot)
+
+    boot_part = f"boot_{android_slot}"
+    vb_part = f"vendor_boot_{android_slot}"
+    ib_part = f"init_boot_{android_slot}"
+    tos_part = f"trustos_{android_slot}"
+
+    boot_info = inspect_boot_banner((backup_dir / boot_part).read_bytes())
+    vb_info = inspect_vendor_boot((backup_dir / vb_part).read_bytes())
+    ib_info = inspect_init_boot((backup_dir / ib_part).read_bytes())
+    tos_info = locate_trustos_patch_offset((backup_dir / tos_part).read_bytes())
 
     hw_ok = any("ums9632" in item for item in vb_info["bootconfig"]) and ib_info["model"] == "MU3356"
     if not hw_ok:
         raise ValueError(f"Unsupported device: model={ib_info['model']}, bootconfig={vb_info['bootconfig']}")
 
     fulldump_sz = (backup_dir / "fulldumpdb").stat().st_size
-    empty_b = {
+    empty_opp = {
         p: not any((backup_dir / p).read_bytes()[:65536])
-        for p in ("boot_b", "vendor_boot_b", "init_boot_b")
+        for p in (f"boot_{openwrt_slot}", f"vendor_boot_{openwrt_slot}", f"init_boot_{openwrt_slot}")
+        if (backup_dir / p).is_file()
     }
     firmware_build = {
+        "android_slot": android_slot,
+        "openwrt_slot": openwrt_slot,
         "model": ib_info.get("model"),
         "sdk": ib_info.get("sdk"),
         "fingerprint": ib_info.get("fingerprint"),
@@ -236,24 +254,34 @@ def inspect_backup_dir(
         board_id=board_id,
         usb_topology=usb_topology,
         firmware_build=firmware_build,
+        android_slot=android_slot,
     )
 
     report = {
         "device_family": "ZTE F50 Pro (MU3356 / UMS9632)",
         "supported": True,
+        "android_slot": android_slot,
+        "openwrt_slot": openwrt_slot,
+        "active_slot_from_misc": raw_suffix,
         "device_identity": identity,
-        "boot_a": boot_info,
-        "vendor_boot_a": vb_info,
-        "init_boot_a": ib_info,
+        "boot_active": boot_info,
+        "vendor_boot_active": vb_info,
+        "init_boot_active": ib_info,
+        "trustos_active": tos_info,
+        boot_part: boot_info,
+        vb_part: vb_info,
+        ib_part: ib_info,
+        tos_part: tos_info,
         "misc": misc_info,
-        "trustos_a": tos_info,
         "fulldumpdb_bytes": fulldump_sz,
-        "slot_b_initially_empty": empty_b,
+        "slot_opposite_initially_empty": empty_opp,
         "variant_notes": {
             "board_id=6 (插卡版, e.g. B28)": "Supports physical Nano-SIM + eSIM mux; OpenWrt patches f50pro-card.sh cleanly.",
             "board_id=1 (内置双 eSIM 版, e.g. B15)": "No physical SIM slot (is_support_psim=0); CM/CT dual eSIM onboard; unactivated cards show stat=8 red net LED.",
         },
     }
+    if android_slot == "a":
+        report["slot_b_initially_empty"] = empty_opp
     if out_path is not None:
         write_json(out_path, report)
     return report

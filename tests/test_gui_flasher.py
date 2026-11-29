@@ -956,3 +956,468 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
     assert len(saved.get("wifi_password", "")) >= 16
     assert saved.get("wifi_ssid") == "F50Pro-OpenWrt"
     assert prov_res["credentials_file"] == str(cred_file)
+
+
+def test_issue2_custom_webui_host_validation_autodiscovery_and_0x8b_diag() -> None:
+    """Verify Issue #2 custom ZTE WebUI IP auto-discovery, SSRF/URL validation, and Issue #1 0x8b FDL2 diagnostics."""
+    import brom_backup as bb
+
+    # 1. URL normalization & LAN-only SSRF guard
+    assert bb.normalize_webui_host(None) == "auto"
+    assert bb.normalize_webui_host("") == "auto"
+    assert bb.normalize_webui_host("AUTO") == "auto"
+    assert bb.normalize_webui_host("192.168.10.1") == "http://192.168.10.1:8080"
+    assert bb.normalize_webui_host("http://192.168.8.1:80") == "http://192.168.8.1:80"
+    assert bb.normalize_webui_host("10.10.10.1:8080") == "http://10.10.10.1:8080"
+    for bad in (
+        "8.8.8.8",
+        "http://evil.example:8080",
+        "http://user:pw@192.168.0.1:8080",
+        "http://192.168.0.1:8080/goform",
+        "ftp://192.168.0.1:8080",
+        "192.168.0.1\r\n",
+    ):
+        with pytest.raises(ValueError):
+            bb.normalize_webui_host(bad)
+
+    # 2. Auto-discovery prefers correlated VID_19D2 gateway (custom IP 192.168.10.1) without touching 192.168.0.1
+    probed: list[str] = []
+
+    def _fake_probe(url: str, *, timeout: float = 1.5, require_mu3356: bool = False, source_ip: str | None = None):
+        probed.append(url)
+        if url == "http://192.168.10.1:8080":
+            return {"LD": "abc", "model_name": "MU3356", "cr_version": "MU3356V1.0.0B28"}
+        return None
+
+    with (
+        patch.object(bb, "discover_zte_webui_candidates", return_value=[("192.168.10.1", "vid_19d2_gateway"), ("192.168.0.1", "default_fallback")]),
+        patch.object(bb, "probe_zte_webui_host", side_effect=_fake_probe),
+    ):
+        disc = bb.discover_zte_webui_host()
+    assert disc["found"] is True
+    assert disc["host"] == "http://192.168.10.1:8080"
+    assert disc["source"] == "vid_19d2_gateway"
+    assert probed == ["http://192.168.10.1:8080"]
+
+    # 2b. Port :80 fallback works if custom IP serves WebUI on :80
+    with (
+        patch.object(bb, "discover_zte_webui_candidates", return_value=[("192.168.8.1", "vid_19d2_subnet")]),
+        patch.object(
+            bb,
+            "probe_zte_webui_host",
+            side_effect=lambda u, timeout=1.5, require_mu3356=False, source_ip=None: (
+                {"LD": "xyz", "model_name": "MU3356"} if u == "http://192.168.8.1:80" else None
+            ),
+        ),
+    ):
+        disc80 = bb.discover_zte_webui_host()
+    assert disc80["found"] is True and disc80["host"] == "http://192.168.8.1:80"
+
+    # 2c. Multiple responding VID_19D2 devices (including TWO sharing default 192.168.0.1) MUST fail closed
+    with (
+        patch.object(
+            bb,
+            "discover_zte_webui_candidates",
+            return_value=[
+                ("192.168.0.1", "vid_19d2_gateway", "192.168.0.101"),
+                ("192.168.0.1", "vid_19d2_gateway", "192.168.0.102"),
+            ],
+        ),
+        patch.object(
+            bb,
+            "probe_zte_webui_host",
+            side_effect=lambda u, timeout=1.5, require_mu3356=False, source_ip=None: (
+                {"LD": "abc", "model_name": "MU3356"} if u.endswith(":8080") else None
+            ),
+        ),
+    ):
+        disc_amb = bb.discover_zte_webui_host()
+        assert disc_amb["found"] is False and disc_amb.get("reason") == "ambiguous_multiple_devices"
+        # trigger_zte_webui_reboot and trigger_online_reboot_once MUST raise immediately (never retry 90s or fall through!)
+        with pytest.raises(RuntimeError, match="Multiple ZTE WebUI"):
+            bb.trigger_zte_webui_reboot("secret", host="auto", timeout_sec=5.0)
+        with pytest.raises(RuntimeError, match="Multiple ZTE WebUI"):
+            bb.trigger_online_reboot_once(webui_password="secret", webui_host="auto")
+
+    # 2c-ii. macOS `ioreg -a` XML plist parser extracts child BSD interface under idVendor=6610 parent
+    import plistlib
+
+    macos_plist = plistlib.dumps(
+        [
+            {
+                "IORegistryEntryName": "OtherUSB",
+                "idVendor": 1234,
+                "IORegistryEntryChildren": [{"BSD Name": "en9"}],
+            },
+            {
+                "IORegistryEntryName": "ZTE F50 Pro",
+                "idVendor": 6610,
+                "IORegistryEntryChildren": [
+                    {
+                        "IORegistryEntryName": "IOUSBHostInterface",
+                        "IORegistryEntryChildren": [{"BSD Name": "en7"}],
+                    }
+                ],
+            },
+        ]
+    )
+    assert bb._parse_macos_ioreg_vid19d2_bsd_names(macos_plist) == ["en7"]
+
+    # 2d. Redirect refusal, non-MU3356 rejection before LOGIN, and non-LD ZTE visibility for identity radar
+    import urllib.error
+    import urllib.request
+
+    with pytest.raises(urllib.error.URLError, match="Refused HTTP 302 redirect"):
+        bb._NoRedirectHandler().redirect_request(
+            urllib.request.Request("http://192.168.10.1:8080/goform/goform_get_cmd_process"),
+            None,
+            302,
+            "Found",
+            {},
+            "http://evil.example/",
+        )
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+        def read(self, n: int = -1) -> bytes:
+            return self._payload if n < 0 else self._payload[:n]
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+
+    class _WrongModelOpener:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.calls: list[str] = []
+        def open(self, req, timeout: float = 3.0):
+            self.calls.append(req.full_url)
+            return _FakeResp(self.payload)
+
+    fake_opener = _WrongModelOpener(b'{"LD":"salt123","model_name":"MU5120","cr_version":"OTHER"}')
+    with patch.object(bb, "_build_webui_opener", return_value=fake_opener), patch.object(bb, "_lookup_vid19d2_source_ip", return_value=None):
+        op_ret, info_ret = bb._zte_webui_login_session("secret", host="192.168.10.1:8080")
+    assert op_ret is None and info_ret["reason"] == "wrong_model"
+    assert len(fake_opener.calls) == 1  # NEVER sent POST LOGIN to non-MU3356 endpoint!
+
+    # Older/other ZTE device returning model_name WITHOUT LD is still visible when require_mu3356=False (for WRONG_DEVICE_MODEL guard)
+    nold_opener = _WrongModelOpener(b'{"model_name":"MF920U"}')
+    with patch.object(bb, "_build_webui_opener", return_value=nold_opener):
+        assert bb.probe_zte_webui_host("192.168.10.1:8080", require_mu3356=False) == {"model_name": "MF920U"}
+        assert bb.probe_zte_webui_host("192.168.10.1:8080", require_mu3356=True) is None
+
+    # Direct trigger_zte_webui_reboot preserves bare IP so :8080 -> :80 retry stays active
+    reboot_seen_hosts: list[str] = []
+    with patch.object(
+        bb,
+        "_attempt_zte_webui_reboot_once",
+        side_effect=lambda pw, host="auto", timeout=2.5: (reboot_seen_hosts.append(host) or {"method": "webui_reboot_device", "webui_host": "http://192.168.10.1:80"}),
+    ):
+        bb.trigger_zte_webui_reboot("secret", host="192.168.10.1", timeout_sec=2.0)
+    assert reboot_seen_hosts == ["192.168.10.1"]
+
+    # 3. GUI diagnostics test_webui_password preserves raw bare IP (:8080 -> :80 fallback), handles wrong_model, rejects bad URL
+    from gui.diagnostics import test_webui_password
+
+    bad_pw_res = test_webui_password("secret", host="8.8.8.8")
+    assert bad_pw_res["ok"] is False and bad_pw_res["reason"] == "invalid_host"
+
+    seen_hosts: list[str] = []
+
+    def _capture_verify(pw: str, host: str = "auto", timeout: float = 3.0):
+        seen_hosts.append(host)
+        return {"ok": True, "resolved_host": "http://192.168.10.1:80", "model_name": "MU3356", "cr_version": "MU3356V1.0.0B28"}
+
+    with patch.object(bb, "verify_zte_webui_login", side_effect=_capture_verify):
+        ok_pw_res = test_webui_password("custom_pw", host="192.168.10.1")
+    assert ok_pw_res["ok"] is True
+    assert seen_hosts == ["192.168.10.1"]  # Raw bare IP preserved so :80 retry stays active
+    assert ok_pw_res["resolved_host"] == "http://192.168.10.1:80"
+
+    with patch.object(
+        bb,
+        "verify_zte_webui_login",
+        return_value={"ok": False, "reason": "wrong_model", "resolved_host": "http://192.168.10.1:8080", "model_name": "MU5120"},
+    ):
+        wm_res = test_webui_password("custom_pw", host="192.168.10.1:8080")
+    assert wm_res["ok"] is False and wm_res["reason"] == "wrong_model"
+
+    # 4. Diagnose 0x8b wrong mode (FDL2 stuck) WITHOUT overmatching bare BSL_REP_OPERATION_FAILED or random hex 0x8b123456
+    d_8b = diagnose_failure("BSL_REP_OPERATION_FAILED: 0x8b wrong mode")
+    assert d_8b["code"] == "FDL2_STUCK_0X8B"
+    d_generic_bsl = diagnose_failure("BSL_REP_OPERATION_FAILED while writing partition")
+    assert d_generic_bsl["code"] != "FDL2_STUCK_0X8B"
+    d_crc_hex = diagnose_failure("BCAB CRC32 mismatch: stored=0x8b123456 calc=0x11223344")
+    assert d_crc_hex["code"] != "FDL2_STUCK_0X8B"
+    d_web = diagnose_failure("Stock WebUI unreachable at http://192.168.10.1:8080")
+    assert d_web["code"] == "WEBUI_UNREACHABLE"
+
+
+def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_and_e2e(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify Issue #1: post-OTA Android on _b is protected, OpenWrt builds symmetrically to _a with retargeted initramfs, and rollback targets _b."""
+    import struct
+    import zlib
+    from common import (
+        build_slot_bcab_block,
+        decompress_lz4_legacy,
+        encode_lz4_legacy_stored,
+        encode_newc_cpio,
+        parse_boot_control,
+        parse_newc_cpio,
+    )
+    from flash_images import validate_plan_safety
+    from inspect_backup import inspect_backup_dir
+    from verify_e2e import evaluate_e2e_checks
+
+    # 1. Canonical BCAB generator matches upstream initramfs blocks byte-for-byte
+    assert build_slot_bcab_block("a", trial=False).hex() == "5f6100004243414201020000ff000f0000000000000000000000000096b18d84"
+    assert build_slot_bcab_block("b", trial=True, tries=2).hex() == "5f62000042434142010200009e002f000000000000000000000000009bf8546d"
+
+    # 2. Construct realistic post-OTA backup where active stock Android lives on _b (misc suffix=_b)
+    src_bdir = synthetic_env["backup_dir"]
+    b_active_dir = tmp_path / "post_ota_b_backup"
+    shutil.copytree(src_bdir, b_active_dir)
+    # Mirror valid stock Android partitions from _a -> _b, and replace _a with distinct/empty opposite-slot data
+    for base in ("boot", "vendor_boot", "init_boot", "trustos", "sml", "uboot", "teecfg", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor", "vbmeta_system_ext", "vbmeta_product", "vbmeta_odm", "logo", "fbootlogo"):
+        shutil.copy2(b_active_dir / f"{base}_a", b_active_dir / f"{base}_b")
+    for empty_a in ("boot_a", "vendor_boot_a", "init_boot_a"):
+        sz = (b_active_dir / empty_a).stat().st_size
+        (b_active_dir / empty_a).write_bytes(b"\x00" * sz)
+    stock_misc_b = bytearray((b_active_dir / "misc").read_bytes())
+    bcab_b = build_slot_bcab_block("b", trial=False)
+    stock_misc_b[2048:2080] = bcab_b
+    (b_active_dir / "misc").write_bytes(bytes(stock_misc_b))
+    # Recompute valid SHA256SUMS.txt for the post-OTA backup
+    sums_lines = []
+    for f in sorted(b_active_dir.iterdir()):
+        if f.is_file() and f.name not in ("SHA256SUMS.txt", "verification_report.json"):
+            sums_lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}")
+    (b_active_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+    # Replace synthetic tools initramfs with realistic upstream-shaped etc/mu300-android-slot CPIO
+    tools_copy = tmp_path / "tools_sym"
+    shutil.copytree(synthetic_env["tools_dir"], tools_copy)
+    upstream_cpio = encode_newc_cpio(
+        [
+            {"name": "etc", "mode": 0o040755, "data": b""},
+            {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+            {"name": "etc/misc-bc-slot-a.bin", "mode": 0o100644, "data": build_slot_bcab_block("a", trial=False)},
+            {"name": "etc/misc-bc-slot-b-trial.bin", "mode": 0o100644, "data": build_slot_bcab_block("b", trial=True, tries=2)},
+        ]
+    )
+    (tools_copy / "openwrt-base" / "initramfs-f50pro-generic.cpio.lz4").write_bytes(encode_lz4_legacy_stored(upstream_cpio))
+
+    # 3. inspect_backup_dir detects active Android on _b & opposite OpenWrt slot _a
+    hw = inspect_backup_dir(b_active_dir)
+    assert hw["android_slot"] == "b" and hw["openwrt_slot"] == "a" and hw["active_slot_from_misc"] == "_b"
+
+    # 4. Overriding android_slot='a' on a _b-active device MUST fail closed (protects live Android _b)
+    with pytest.raises(ValueError, match="overwriting the currently running Android OS slot"):
+        build_profile(
+            backup_dir=b_active_dir,
+            profile_id="2-dual-stock-openwrt",
+            out_dir=tmp_path / "out_bad",
+            tools_dir=tools_copy,
+            android_slot="a",
+        )
+
+    # 5. Profile 2 (Stock Android _b untouched + OpenWrt _a)
+    out2 = tmp_path / "out_p2_b_active"
+    p2 = build_profile(
+        backup_dir=b_active_dir,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out2,
+        tools_dir=tools_copy,
+    )
+    assert p2["android_slot"] == "b" and p2["openwrt_slot"] == "a"
+    assert p2["initramfs_retargeted_for_slot_a"] is True
+    assert p2["touches_slot_a"] is True and p2["touches_slot_b"] is False
+    op_parts = [o["partition"] for o in p2["operations"]]
+    assert "uboot_a" in op_parts and "trustos_a" in op_parts and "boot_a" in op_parts and "vendor_boot_a" in op_parts and "init_boot_a" in op_parts
+    assert not any(p.endswith("_b") for p in op_parts)
+    validate_plan_safety(p2)
+
+    # Verify generated boot_a ramdisk has retargeted /etc/mu300-android-slot=b + misc-bc-slot-b.bin + misc-bc-slot-a-trial.bin
+    boot_a_img = (out2 / "stage3" / "boot_a.6.12.94.img").read_bytes()
+    k_sz = struct.unpack_from("<I", boot_a_img, 8)[0]
+    r_sz = struct.unpack_from("<I", boot_a_img, 12)[0]
+    r_off = 4096 + ((k_sz + 4095) // 4096) * 4096
+    re_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(boot_a_img[r_off : r_off + r_sz]))}
+    assert re_entries["etc/mu300-android-slot"] == b"b\n"
+    assert parse_boot_control(b"\x00" * 2048 + re_entries["etc/misc-bc-slot-b.bin"])["suffix"] == "_b"
+    assert parse_boot_control(b"\x00" * 2048 + re_entries["etc/misc-bc-slot-a-trial.bin"])["suffix"] == "_a"
+
+    # 6. Profile 3 stages Magisk/trustos onto active Android _b with slot_suffix == "_b" scripts
+    out3 = tmp_path / "out_p3_b_active"
+    p3 = build_profile(
+        backup_dir=b_active_dir,
+        profile_id="3-dual-full",
+        out_dir=out3,
+        tools_dir=tools_copy,
+        adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    assert p3["android_a_stage"]["android_slot"] == "b"
+    assert p3["android_a_stage"]["trustos_part"] == "trustos_b"
+    assert p3["android_a_stage"]["init_boot_part"] == "init_boot_b"
+    ib_b_img = Path(p3["android_a_stage"]["init_boot_b"]["file"]).read_bytes()
+    ik_sz = struct.unpack_from("<I", ib_b_img, 8)[0]
+    ir_sz = struct.unpack_from("<I", ib_b_img, 12)[0]
+    ir_off = 4096 + ((ik_sz + 4095) // 4096) * 4096
+    ib_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(ib_b_img[ir_off : ir_off + ir_sz]))}
+    assert b'"$SLOT" = "_b"' in ib_entries["overlay.d/sbin/f50pro-root-onboot.sh"]
+    assert b'"_b"' in ib_entries["overlay.d/sbin/f50pro-test-return-b.sh"]
+
+    # 7. Controlled rollback restores Android _b when OpenWrt is on _a
+    plan2_p = out2 / "flash_plan.json"
+    dry_rb = execute_rollback_a(plan2_p, tools_dir=tools_copy, execute=False)
+    assert dry_rb["target_slot"] == "_b"
+    trial_a = bytearray((out2 / "stage3" / "misc_trial_a.bin").read_bytes())
+    trial_a[12] = (trial_a[12] & 0x8F) | (2 << 4)  # decremented slot _a tries
+    struct.pack_into("<I", trial_a, 28, zlib.crc32(bytes(trial_a[:28])) & 0xFFFFFFFF)
+    live_misc_a = bytes(stock_misc_b[:2048]) + bytes(trial_a) + bytes(stock_misc_b[2080:])
+    xml_tbl = parse_partition_xml(b_active_dir / "partition_list.xml")
+
+    class _FakeSymSess:
+        def __init__(self) -> None:
+            self.work_dir = out2 / "rollback-run"
+            self.live_misc = live_misc_a
+            self._reset_written = False
+        def switch_dir(self, d: Path) -> None:
+            self.work_dir = d
+        def table(self, _fn: str) -> dict[str, int]:
+            return dict(xml_tbl)
+        def read_part(self, part: str, sz: int, _fn: str) -> bytes:
+            return self.live_misc[:sz] if part == "misc" else (b_active_dir / part).read_bytes()[:sz]
+        def safe_unlink(self, _fn: str) -> None:
+            return None
+        def cmd(self, args: list[object], _ok: str, **kw: object) -> str:
+            if args[:3] == ["wof", "misc", 2048]:
+                staged = Path(str(args[3])).read_bytes()
+                self.live_misc = self.live_misc[:2048] + staged + self.live_misc[2080:]
+            return "ok"
+        def close(self, reboot: bool = False) -> None:
+            self._reset_written = reboot
+
+    rb_res = execute_rollback_a(
+        plan2_p,
+        tools_dir=tools_copy,
+        expected_plan_sha256=dry_rb["plan_sha256"],
+        expected_rollback_sha256=dry_rb["rollback_sha256"],
+        execute=True,
+        active_session=_FakeSymSess(),
+    )
+    assert rb_res["status"] == "ROLLBACK_A_VERIFIED" and rb_res["reset_sent"] is True
+
+    # 7b. Controlled rollback ALSO succeeds after OpenWrt runtime-rearms canonical BCAB even when stock misc had distinct verity/reserved bytes
+    noncanon_bdir = tmp_path / "post_ota_noncanon_backup"
+    shutil.copytree(b_active_dir, noncanon_bdir)
+    noncanon_stock_bc = bytearray(bcab_b)
+    noncanon_stock_bc[15] = 0x01  # slot_b verity/flags byte differing from canonical 0x00 (keeps slot_b successful=True!)
+    noncanon_stock_bc[16] = 0x55  # non-zero stock reserved tail byte
+    struct.pack_into("<I", noncanon_stock_bc, 28, zlib.crc32(bytes(noncanon_stock_bc[:28])) & 0xFFFFFFFF)
+    nc_misc = bytearray((noncanon_bdir / "misc").read_bytes())
+    nc_misc[2048:2080] = noncanon_stock_bc
+    (noncanon_bdir / "misc").write_bytes(bytes(nc_misc))
+    nc_sums = [
+        f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
+        for f in sorted(noncanon_bdir.iterdir())
+        if f.is_file() and f.name not in ("SHA256SUMS.txt", "verification_report.json")
+    ]
+    (noncanon_bdir / "SHA256SUMS.txt").write_text("\n".join(nc_sums) + "\n", encoding="utf-8")
+    out2_nc = tmp_path / "out_p2_noncanon"
+    build_profile(backup_dir=noncanon_bdir, profile_id="2-dual-stock-openwrt", out_dir=out2_nc, tools_dir=tools_copy)
+    # Confirm initramfs retarget preserved non-canonical stock slot_b verity byte & reserved tail
+    nc_boot_a = (out2_nc / "stage3" / "boot_a.6.12.94.img").read_bytes()
+    nc_ksz, nc_rsz = struct.unpack_from("<II", nc_boot_a, 8)
+    nc_roff = 4096 + ((nc_ksz + 4095) // 4096) * 4096
+    nc_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(nc_boot_a[nc_roff : nc_roff + nc_rsz]))}
+    assert nc_entries["etc/misc-bc-slot-b.bin"] == bytes(noncanon_stock_bc)
+    assert nc_entries["etc/misc-bc-slot-a-trial.bin"][15] == 0x01 and nc_entries["etc/misc-bc-slot-a-trial.bin"][16] == 0x55
+    plan2_nc_p = out2_nc / "flash_plan.json"
+    dry_rb_nc = execute_rollback_a(plan2_nc_p, tools_dir=tools_copy, execute=False)
+    # Canonical OpenWrt runtime-rearmed slot _a block (tries=4, successful=1, verity=0x00, zero reserved tail)
+    rearmed_a = bytearray(build_slot_bcab_block("a", trial=False))
+    rearmed_a[12] = 0xCF
+    struct.pack_into("<I", rearmed_a, 28, zlib.crc32(bytes(rearmed_a[:28])) & 0xFFFFFFFF)
+    sess_rearmed = _FakeSymSess()
+    sess_rearmed.live_misc = bytes(nc_misc[:2048]) + bytes(rearmed_a) + bytes(nc_misc[2080:])
+    sess_rearmed.read_part = lambda part, sz, _fn: (
+        sess_rearmed.live_misc[:sz] if part == "misc" else (noncanon_bdir / part).read_bytes()[:sz]
+    )
+    rb_rearmed = execute_rollback_a(
+        plan2_nc_p,
+        tools_dir=tools_copy,
+        expected_plan_sha256=dry_rb_nc["plan_sha256"],
+        expected_rollback_sha256=dry_rb_nc["rollback_sha256"],
+        execute=True,
+        active_session=sess_rearmed,
+    )
+    assert rb_rearmed["status"] == "ROLLBACK_A_VERIFIED" and rb_rearmed["reset_sent"] is True
+
+    # 7c. execute_flash MUST reject a live misc slot switch BEFORE sending the first partition write!
+    from flash_images import execute_flash
+
+    written_cmds: list[list[object]] = []
+
+    class _SwitchedSlotSess(_FakeSymSess):
+        def __init__(self) -> None:
+            super().__init__()
+            # Live device switched to _a after backup (backup had _b) -> MUST abort before any partition write!
+            self.live_misc = bytes(stock_misc_b[:2048]) + build_slot_bcab_block("a", trial=False) + bytes(stock_misc_b[2080:])
+        def cmd(self, args: list[object], _ok: str, **kw: object) -> str:
+            written_cmds.append(list(args))
+            return "ok"
+
+    with pytest.raises(RuntimeError, match="Live misc\\+2048 active slot"):
+        execute_flash(plan2_p, tools_dir=tools_copy, execute=True, active_session=_SwitchedSlotSess())
+    assert written_cmds == []  # Zero writes occurred before precheck_misc_slot blocked!
+    precheck_state = json.loads((out2 / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
+    assert precheck_state["failed_stage"] == "precheck_misc_slot"
+
+    # 7d. Provisioning target identity check MUST ignore tampered immutable_stock_vendor_boot_part (no shell injection!)
+    from provision_openwrt import verify_target_identity_with_runner
+
+    tampered_plan = json.loads(plan2_p.read_text(encoding="utf-8"))
+    tampered_plan["device_identity"]["firmware_build"]["immutable_stock_vendor_boot_part"] = "vendor_boot_b; id"
+    seen_cmds: list[str] = []
+
+    def _safe_runner(cmd: str) -> str:
+        seen_cmds.append(cmd)
+        if "board_id" in cmd:
+            return str(tampered_plan["device_identity"].get("board_id") or "")
+        for p in (*tampered_plan["device_identity"]["unit_identity_partitions"].keys(), "vendor_boot_b"):
+            if f"/dev/block/by-name/{p}" in cmd:
+                return hashlib.sha256((b_active_dir / p).read_bytes()).hexdigest()
+        return ""
+
+    verify_target_identity_with_runner(_safe_runner, tampered_plan)
+    assert all("; id" not in c for c in seen_cmds)
+    assert any("/dev/block/by-name/vendor_boot_b" in c for c in seen_cmds)
+
+    # 8. E2E evaluation passes for inverted slots (_a OpenWrt / _b Android) and standalone kit verify accepts --plan
+    e2e_ok = evaluate_e2e_checks(
+        profile_id="2-dual-stock-openwrt",
+        host_routes={"usb_default_route_leak": False},
+        openwrt={"reachable": True, "model": "f50pro", "active_os": "openwrt", "slot_suffix": "_a", "luci_http_status": 200},
+        android={"reachable": False},
+        expected_openwrt_slot="_a",
+        expected_android_slot="_b",
+    )
+    assert e2e_ok["overall_status"] == "PASS"
+
+    import kit as kit_mod
+
+    kit_parser = kit_mod.build_parser()
+    parsed_vf = kit_parser.parse_args(["verify", "--plan", str(plan2_p), "--profile", "2-dual-stock-openwrt"])
+    assert parsed_vf.plan == plan2_p
+    parsed_pr = kit_parser.parse_args(["probe", "--plan", str(plan2_p), "--profile", "2-dual-stock-openwrt"])
+    assert parsed_pr.plan == plan2_p
+
+    # Explicit missing/malformed --plan to verify_environment MUST fail closed (never silently fall back to _b/_a)
+    from verify_e2e import verify_environment
+
+    with pytest.raises(FileNotFoundError, match="Requested --plan file does not exist"):
+        verify_environment(plan_path=tmp_path / "does_not_exist_plan.json")

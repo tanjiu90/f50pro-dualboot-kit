@@ -254,9 +254,17 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
 
     plan_file = out_dir / "flash_plan.json"
     a_stage = plan.get("android_a_stage") or {}
+    android_slot = str(plan.get("android_slot") or "a")
+    openwrt_slot = str(plan.get("openwrt_slot") or ("b" if android_slot == "a" else "a"))
+    tos_key = str(a_stage.get("trustos_part") or f"trustos_{android_slot}")
+    ib_key = str(a_stage.get("init_boot_part") or f"init_boot_{android_slot}")
     report["build"] = {
         "kit_protocol_version": KIT_PROTOCOL_VERSION,
         "profile": plan["profile"],
+        "android_slot": android_slot,
+        "openwrt_slot": openwrt_slot,
+        "initramfs_retargeted_for_slot_a": bool(plan.get("initramfs_retargeted_for_slot_a", False)),
+        "slot_layout_verification_note": plan.get("slot_layout_verification_note"),
         "total_brom_write_bytes": plan["total_brom_write_bytes"],
         "flash_plan": str(plan_file),
         "plan_sha256": _sha256_plan_file(plan_file),
@@ -264,8 +272,13 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "board_id": (plan.get("device_identity") or {}).get("board_id"),
         "android_a_stage": {
             "apply_from_openwrt": bool(a_stage.get("apply_from_openwrt")),
-            "trustos_a_bytes": int((a_stage.get("trustos_a") or {}).get("size_bytes") or 0),
-            "init_boot_a_bytes": int((a_stage.get("init_boot_a") or {}).get("size_bytes") or 0),
+            "android_slot": android_slot,
+            "trustos_part": tos_key,
+            "init_boot_part": ib_key,
+            f"{tos_key}_bytes": int((a_stage.get(tos_key) or {}).get("size_bytes") or 0),
+            f"{ib_key}_bytes": int((a_stage.get(ib_key) or {}).get("size_bytes") or 0),
+            "trustos_a_bytes": int((a_stage.get("trustos_a") or a_stage.get(tos_key) or {}).get("size_bytes") or 0),
+            "init_boot_a_bytes": int((a_stage.get("init_boot_a") or a_stage.get(ib_key) or {}).get("size_bytes") or 0),
         }
         if a_stage
         else None,
@@ -307,6 +320,7 @@ def run_online_probe(args: argparse.Namespace) -> dict[str, Any]:
         check_openclash=args.openclash,
         serial=args.adb_serial,
         out_path=_rel(args.out) if args.out else None,
+        plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
     )
     return {
         "mode": "online_readonly_probe",
@@ -608,6 +622,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         check_openclash=args.openclash,
         serial=args.adb_serial,
         out_path=work_dir / "final_verify_report.json",
+        plan_path=out_dir / "flash_plan.json",
     )
     write_json(work_dir / "auto_execution_report.json", steps)
     return steps
@@ -642,7 +657,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--authorize-device-reboot", action="store_true", help="Explicitly authorize entering SPRD4:AutoD and rebooting the target device")
     p_bak.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_bak.add_argument("--webui-password")
-    p_bak.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    p_bak.add_argument("--webui-host", default="auto")
     p_bak.add_argument("--openwrt-host", default="192.168.77.1")
     p_bak.add_argument("--adb-serial")
     p_bak.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
@@ -669,6 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
     p_pr.add_argument("--openclash", action="store_true")
     p_pr.add_argument("--adb-serial")
+    p_pr.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
     p_pr.add_argument("--backup-dir", type=Path)
     p_pr.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_pr.add_argument("--out", type=Path)
@@ -690,7 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl.add_argument("--plan", type=Path, required=True)
     p_fl.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_fl.add_argument("--webui-password")
-    p_fl.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    p_fl.add_argument("--webui-host", default="auto")
     p_fl.add_argument("--openwrt-host", default="192.168.77.1")
     p_fl.add_argument("--adb-serial")
     p_fl.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
@@ -704,7 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--plan", type=Path, required=True)
     p_rb.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_rb.add_argument("--webui-password")
-    p_rb.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    p_rb.add_argument("--webui-host", default="auto")
     p_rb.add_argument("--openwrt-host", default="192.168.77.1")
     p_rb.add_argument("--adb-serial")
     p_rb.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
@@ -756,6 +772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
     p_vf.add_argument("--openclash", action="store_true")
     p_vf.add_argument("--adb-serial")
+    p_vf.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
     p_vf.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_vf.add_argument("--out", type=Path)
     p_vf.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
@@ -772,7 +789,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--usb-dev")
     p_au.add_argument("--adb-serial")
     p_au.add_argument("--webui-password")
-    p_au.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    p_au.add_argument("--webui-host", default="auto")
     p_au.add_argument("--openwrt-host", default="192.168.77.1")
     p_au.add_argument("--wifi-ssid", default="F50Pro-OpenWrt")
     p_au.add_argument("--wifi-password")
@@ -994,6 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
             check_openclash=args.openclash,
             serial=args.adb_serial,
             out_path=_rel(args.out) if args.out else None,
+            plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
         )
         if out.get("overall_status") != "PASS":
             exit_code = 1

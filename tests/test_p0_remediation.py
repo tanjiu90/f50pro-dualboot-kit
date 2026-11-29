@@ -1214,7 +1214,7 @@ def test_multi_transport_reboot_and_delayed_webui_retry(
         spawn_idx["i"] += 1
         return p
 
-    def _delayed_webui(pw: str, host: str = ""):
+    def _delayed_webui(pw: str, host: str = "", *, timeout: float = 2.5):
         webui_calls["n"] += 1
         if webui_calls["n"] < 3:
             return None

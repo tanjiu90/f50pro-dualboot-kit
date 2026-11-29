@@ -29,6 +29,7 @@ from gui.diagnostics import (  # noqa: E402
     check_native_tool_path_compat,
     detect_usb_device_state,
     diagnose_failure,
+    discover_stock_webui_host,
     ensure_adb_pubkey,
     extract_last_json_object,
     inspect_unisoc_drivers,
@@ -352,6 +353,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self.custom_mirror_var = tk.StringVar(value="")
             self.profile_var = tk.StringVar(value="3-dual-full")
             self.openclash_var = tk.BooleanVar(value=True)
+            self.webui_host_var = tk.StringVar(value="auto")
+            self._detected_webui_host = ""
+            self._webui_host_edit_seq = 0
+            self._webui_pw_test_seq = 0
+            self._setting_webui_host_prog = False
+            self.webui_host_var.trace_add("write", self._on_webui_host_var_changed)
             self.webui_pw_var = tk.StringVar(value="")
             self.wifi_ssid_var = tk.StringVar(value="F50Pro-OpenWrt")
             self.auto_wifi_pw_var = tk.BooleanVar(value=True)
@@ -385,6 +392,15 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 custom = self.custom_mirror_var.get().strip()
                 mirror_prefix = normalize_mirror_prefix(custom) if custom else preset_val
 
+            webui_host_raw = self.webui_host_var.get().strip() or "auto"
+            scripts_dir = bundled_kit_root() / "scripts"
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            from brom_backup import normalize_webui_host
+
+            # Validate early, then pass raw validated input so bare IP (e.g. 192.168.10.1) keeps :8080 -> :80 fallback.
+            normalize_webui_host(webui_host_raw)
+            webui_host = webui_host_raw
             webui_pw = self.webui_pw_var.get()  # Preserve exact password characters (no .strip())
             wifi_pw = self.wifi_pw_var.get()
             custom_root_pw = self.custom_root_pw_var.get()
@@ -395,6 +411,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 "offline": offline,
                 "profile": self.profile_var.get(),
                 "openclash": bool(self.openclash_var.get()),
+                "webui_host": webui_host,
                 "webui_pw": webui_pw,
                 "wifi_ssid": wifi_ssid,
                 "auto_wifi_pw": bool(self.auto_wifi_pw_var.get()),
@@ -698,13 +715,22 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             c2.pack(fill="x", pady=(0, 10))
             ttk.Label(c2.inner, text="2. 密码与备份路径设置（凭据全程经匿名管道传递，杜绝公共弱默认 Wi-Fi 密码）", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
 
+            r0 = tk.Frame(c2.inner, bg=PALETTE["card"])
+            r0.pack(fill="x", pady=4)
+            ttk.Label(r0, text="原厂后台地址 (留空或 auto 自动识别)：", style="Card.TLabel", width=30).pack(side="left")
+            self.webui_host_entry = ttk.Entry(r0, textvariable=self.webui_host_var, width=24)
+            self.webui_host_entry.pack(side="left", padx=(0, 8))
+            ttk.Button(r0, text="自动探测 IP", style="Action.TButton", command=self._action_detect_webui_host).pack(side="left", padx=(0, 6))
+            self.webui_host_status = tk.Label(r0, text="自动识别修改后的原厂 IP（如 192.168.10.1）", bg=PALETTE["card"], fg=PALETTE["muted"], font=("Microsoft YaHei UI", 9))
+            self.webui_host_status.pack(side="left")
+
             r1 = tk.Frame(c2.inner, bg=PALETTE["card"])
             r1.pack(fill="x", pady=4)
-            ttk.Label(r1, text="原厂后台密码 (192.168.0.1:8080)：", style="Card.TLabel", width=30).pack(side="left")
+            ttk.Label(r1, text="原厂后台管理员密码：", style="Card.TLabel", width=30).pack(side="left")
             self.webui_pw_entry = ttk.Entry(r1, textvariable=self.webui_pw_var, show="*", width=24)
             self.webui_pw_entry.pack(side="left", padx=(0, 8))
             ttk.Button(r1, text="立即验证密码（不重启）", style="Action.TButton", command=self._action_test_webui_pw).pack(side="left", padx=(0, 6))
-            self.webui_pw_status = tk.Label(r1, text="机身背面贴纸密码", bg=PALETTE["card"], fg=PALETTE["muted"], font=("Microsoft YaHei UI", 9))
+            self.webui_pw_status = tk.Label(r1, text="机身背面贴纸密码或已改密码", bg=PALETTE["card"], fg=PALETTE["muted"], font=("Microsoft YaHei UI", 9))
             self.webui_pw_status.pack(side="left")
 
             r2 = tk.Frame(c2.inner, bg=PALETTE["card"])
@@ -850,10 +876,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
             c2 = self._make_card(pad)
             c2.pack(fill="x", pady=(0, 10))
-            ttk.Label(c2.inner, text="2. 受控切回原厂安卓 (_a 槽) / 排障工具", style="Title.TLabel").pack(anchor="w", pady=(0, 6))
+            ttk.Label(c2.inner, text="2. 受控切回原厂安卓槽位 / 排障工具", style="Title.TLabel").pack(anchor="w", pady=(0, 6))
             d2 = tk.Label(
                 c2.inner,
-                text="平时切回原厂安卓只需长按机身按键 5 秒；若进不去系统，「受控切回原厂安卓」会绑定预览哈希并在同一 SPRD4 会话内校验本机备份、GPT、设备身份、写前槽位状态与读回 SHA-256 后再重启。",
+                text="平时切回原厂安卓只需长按机身按键 5 秒；若进不去系统，「受控切回原厂安卓」会按本机备份槽位（_a 或 OTA 后的 _b）绑定预览哈希，在同一 SPRD4 会话内校验备份、GPT、设备身份、写前槽位与读回 SHA-256 后再重启。",
                 bg=PALETTE["card"],
                 fg=PALETTE["muted"],
                 font=("Microsoft YaHei UI", 9),
@@ -865,7 +891,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self._dynamic_wrap_labels.append((d2, 90))
             row2 = tk.Frame(c2.inner, bg=PALETTE["card"])
             row2.pack(fill="x")
-            ttk.Button(row2, text="受控切回原厂安卓 (_a)", style="Action.TButton", command=self._action_rollback_a).pack(side="left", padx=(0, 8))
+            ttk.Button(row2, text="受控切回原厂安卓", style="Action.TButton", command=self._action_rollback_a).pack(side="left", padx=(0, 8))
             ttk.Button(row2, text="重装展锐 WinUSB 驱动 (--force --all)", command=self._action_install_drivers).pack(side="left", padx=(0, 8))
             ttk.Button(row2, text="导出脱敏诊断报告 (.txt)", command=self._action_export_diag).pack(side="left")
 
@@ -977,6 +1003,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             elif action == "focus_webui_password":
                 self.nb.select(self.tab_cfg)
                 self.webui_pw_entry.focus_set()
+            elif action == "refresh_radar":
+                self._trigger_radar_now()
             elif action == "repair_usb_network":
                 self._action_repair_usb_net()
             elif action == "generate_adb_key":
@@ -1048,22 +1076,33 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             if self._radar_running:
                 return
             self._radar_running = True
+            cur_webui_host = self.webui_host_var.get().strip() or "auto"
+            host_seq = self._webui_host_edit_seq
 
             def worker() -> None:
                 try:
-                    info = detect_usb_device_state(probe_network=True)
+                    info = detect_usb_device_state(probe_network=True, webui_host=cur_webui_host)
                 except Exception as exc:
                     info = {"state": "query_error", "query_ok": False, "present_modes": [], "label": f"USB 检测异常: {exc}", "issues": []}
                 finally:
                     self._radar_running = False
-                self._post_ui("call", lambda: self._apply_usb_radar(info))
+                self._post_ui("call", lambda: self._apply_usb_radar(info, host_seq=host_seq))
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _apply_usb_radar(self, info: dict[str, Any]) -> None:
+        def _apply_usb_radar(self, info: dict[str, Any], *, host_seq: int | None = None) -> None:
             self.last_usb_state = info
             state = info.get("state")
             issues = info.get("issues") or []
+            det_host = str(info.get("webui_host") or "")
+            if det_host and (host_seq is None or self._webui_host_edit_seq == host_seq):
+                self._detected_webui_host = det_host
+                if hasattr(self, "webui_host_status"):
+                    cur_val = self.webui_host_var.get().strip().lower()
+                    if cur_val in ("", "auto"):
+                        self.webui_host_status.configure(text=f"✓ 已自动识别：{det_host}", fg=PALETTE["ok_fg"])
+                    else:
+                        self.webui_host_status.configure(text=f"当前使用：{det_host}", fg=PALETTE["ok_fg"])
             has_err = any(i.get("severity") == "error" for i in issues)
             wrong_model = any(i.get("code") == "WRONG_DEVICE_MODEL" for i in issues)
 
@@ -1462,15 +1501,70 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
             self._launch_bg_task("正在生成 ADB RSA 密钥...", task)
 
+        def _on_webui_host_var_changed(self, *_args: Any) -> None:
+            if not self._setting_webui_host_prog:
+                self._webui_host_edit_seq += 1
+
+        def _action_detect_webui_host(self) -> None:
+            start_seq = self._webui_host_edit_seq
+            self.webui_host_status.configure(text="正在探测 VID_19D2 网卡网关...", fg=PALETTE["info_fg"])
+
+            def worker() -> None:
+                res = discover_stock_webui_host(timeout=1.4)
+
+                def finish() -> None:
+                    host = str(res.get("host") or "")
+                    src = str(res.get("source") or "")
+                    if res.get("found") and host:
+                        self._detected_webui_host = host
+                        if self._webui_host_edit_seq == start_seq:
+                            self._setting_webui_host_prog = True
+                            try:
+                                self.webui_host_var.set(host)
+                            finally:
+                                self._setting_webui_host_prog = False
+                            self.webui_host_status.configure(text=f"✓ 已自动识别并填入：{host}", fg=PALETTE["ok_fg"])
+                            self.log_ui(f"[OK] 自动探测到原厂 F50 Pro 管理后台：{host}（来源：{src}）", "OK")
+                        else:
+                            self.log_ui(
+                                f"[INFO] 自动探测完成（{host}），因你在探测期间已手动修改地址，保留你的当前输入未覆盖。",
+                                "INFO",
+                            )
+                    else:
+                        if self._webui_host_edit_seq == start_seq:
+                            if res.get("reason") == "ambiguous_multiple_devices":
+                                self.webui_host_status.configure(text="检测到多台中兴设备，请手动填入目标 IP", fg=PALETTE["warn_fg"])
+                            else:
+                                self.webui_host_status.configure(text=f"未连上（候选 {host}），可手填实际 IP", fg=PALETTE["warn_fg"])
+                        self.log_ui(
+                            f"[WARN] 自动探测未连上原厂后台（{res.get('detail') or '已尝试：' + ', '.join(res.get('candidates_tried') or [])}）。"
+                            "若已修改后台 IP 且电脑未设为 DHCP，请直接手动输入如 192.168.10.1:8080。",
+                            "WARN",
+                        )
+
+                self._post_ui("call", finish)
+
+            threading.Thread(target=worker, daemon=True).start()
+
         def _action_test_webui_pw(self) -> None:
             pw = self.webui_pw_var.get()
+            host = self.webui_host_var.get().strip() or "auto"
+            self._webui_pw_test_seq += 1
+            req_seq = self._webui_pw_test_seq
+            req_host_seq = self._webui_host_edit_seq
             self.webui_pw_status.configure(text="验证中...", fg=PALETTE["info_fg"])
 
             def worker() -> None:
-                res = test_webui_password(pw)
+                res = test_webui_password(pw, host=host)
 
                 def finish() -> None:
+                    if req_seq != self._webui_pw_test_seq or self._webui_host_edit_seq != req_host_seq:
+                        return
+                    resolved = str(res.get("resolved_host") or "")
                     if res.get("ok"):
+                        if resolved and self.webui_host_var.get().strip().lower() in ("", "auto"):
+                            self._detected_webui_host = resolved
+                            self.webui_host_status.configure(text=f"✓ 已自动识别：{resolved}", fg=PALETTE["ok_fg"])
                         self.webui_pw_status.configure(text="✓ 密码验证通过", fg=PALETTE["ok_fg"])
                         self.log_ui(f"[OK] {res['message']}", "OK")
                     else:
@@ -1537,6 +1631,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     str(bdir),
                     "--tools-dir",
                     str(cfg["tools_dir"]),
+                    "--webui-host",
+                    cfg["webui_host"],
                     "--authorize-device-reboot",
                 ]
                 secrets_payload: dict[str, str] | None = None
@@ -1611,13 +1707,29 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     for o in ops
                 )
                 a_stage = bld.get("android_a_stage") or {}
+                android_slot = str(bld.get("android_slot") or "a")
+                openwrt_slot = str(bld.get("openwrt_slot") or ("b" if android_slot == "a" else "a"))
                 a_stage_txt = ""
                 if a_stage.get("apply_from_openwrt"):
-                    t_mb = round(int(a_stage.get("trustos_a_bytes") or 0) / (1024 * 1024), 2)
-                    i_mb = round(int(a_stage.get("init_boot_a_bytes") or 0) / (1024 * 1024), 2)
-                    a_stage_txt = f"\n• 方案 3 二阶段安卓 _a 写入（OpenWrt 启动后经读回核验写入）：trustos_a ({t_mb} MiB)、init_boot_a ({i_mb} MiB)"
+                    t_part = str(a_stage.get("trustos_part") or f"trustos_{android_slot}")
+                    i_part = str(a_stage.get("init_boot_part") or f"init_boot_{android_slot}")
+                    t_mb = round(int(a_stage.get(f"{t_part}_bytes") or a_stage.get("trustos_a_bytes") or 0) / (1024 * 1024), 2)
+                    i_mb = round(int(a_stage.get(f"{i_part}_bytes") or a_stage.get("init_boot_a_bytes") or 0) / (1024 * 1024), 2)
+                    a_stage_txt = f"\n• 方案 3 二阶段安卓 _{android_slot} 写入（OpenWrt 启动后经读回核验写入）：{t_part} ({t_mb} MiB)、{i_part} ({i_mb} MiB)"
+                if prof == "1-android-ufi":
+                    slot_note = f"仅对活动原厂安卓 _{android_slot} 槽执行 Root / UFI-TOOLS 写入（不触碰对面 _{openwrt_slot} 槽）"
+                elif prof == "3-dual-full":
+                    slot_note = (
+                        f"一阶段 BROM 将 OpenWrt 写入对面 _{openwrt_slot} 槽（原厂安卓 _{android_slot} 槽暂不改） -> "
+                        f"二阶段待 OpenWrt 启动校验通过后再对安卓 _{android_slot} 槽写入 Root"
+                    )
+                else:
+                    slot_note = f"原厂安卓 _{android_slot} 槽保持原样不改 -> OpenWrt 写入对面 _{openwrt_slot} 槽"
+                if prof != "1-android-ufi" and openwrt_slot == "a":
+                    slot_note += "\n• ⚠️ 检测到本机 OTA 后安卓位于 _b 槽：已自动启用对称 B→A 映射并重打包 initramfs（注入 slot_b 回退与 slot_a 试启块）；该对称布局已完成离线校验但尚缺实机 B28 复测，请务必保管好原厂备份！"
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验 B28=6 / B15=1）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
+                tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}
                 approved = {
                     "profile": prof,
                     "session_dir": str(cfg["session_dir"]),
@@ -1625,15 +1737,19 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     "kit_root": str(cfg["kit_root"]),
                     "plan_sha256": plan_sha,
                     "unit_identity_sha256": unit_sha,
+                    "android_slot": android_slot,
+                    "openwrt_slot": openwrt_slot,
+                    "slot_note": slot_note,
                     "board_note": board_note,
                     "android_a_stage_summary": a_stage_txt,
-                    "trustos_offset": ((ins.get("trustos_a") or {}).get("patch_code_offset")),
+                    "trustos_offset": tos_active.get("patch_code_offset"),
                     "write_mb": write_mb,
                     "operations": ops,
                 }
                 summary = (
                     f"离线干跑预览通过（可安全进入步骤 C）\n\n"
                     f"• 刷机方案：{prof}\n"
+                    f"• 槽位布局：{slot_note}\n"
                     f"• 主板变体 (board_id)：{board_note}\n"
                     f"• 本机指纹摘要：{unit_sha[:16]}...\n"
                     f"• 计划哈希 (plan_sha256)：{plan_sha[:16]}...\n"
@@ -1707,6 +1823,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             confirm_msg = (
                 f"即将按已批准的干跑计划正式刷入，请核对最终绑定信息：\n\n"
                 f"• 刷机方案：{cur_prof}\n"
+                f"• 槽位布局：{ap.get('slot_note', '原厂安卓 _a -> OpenWrt _b')}\n"
                 f"• 主板变体：{ap.get('board_note', 'MU3356')}\n"
                 f"• 离线 OpenClash：{'是' if (cur_oc and cur_prof != '1-android-ufi') else '否'}\n"
                 f"• 本机指纹摘要：{ap['unit_identity_sha256'][:16]}...\n"
@@ -1732,6 +1849,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     str(cfg["tools_dir"]),
                     "--cache-dir",
                     str(cfg["cache_dir"]),
+                    "--webui-host",
+                    cfg["webui_host"],
                     "--reuse-backup",
                     "--expected-plan-sha256",
                     approved_sha,
@@ -1843,7 +1962,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         def _action_probe(self) -> None:
             def task(cfg: dict[str, Any]) -> None:
                 cred_file = cfg["session_dir"] / "build" / "openwrt-credentials.json"
+                plan_file = cfg["session_dir"] / "build" / "flash_plan.json"
                 args = ["probe", "--profile", cfg["profile"], "--tools-dir", str(cfg["tools_dir"])]
+                if plan_file.is_file():
+                    args += ["--plan", str(plan_file)]
                 secrets_payload: dict[str, str] | None = None
                 if cred_file.is_file():
                     args += ["--credentials-file", str(cred_file)]
@@ -1874,6 +1996,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         build_worker_command("--run-host-network", cfg["kit_root"], sub), cfg=cfg, timeout_sec=90.0
                     ),
                     snapshot_path=snap,
+                    webui_host=cfg["webui_host"],
                 )
                 if not res.get("ok"):
                     raise RuntimeError(str(res.get("error") or "USB 网卡修复未通过核验"))
@@ -1941,10 +2064,11 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             def ask_user_after_idle(info: dict[str, Any]) -> None:
                 p_sha = str(info["plan_sha256"])
                 r_sha = str(info["rollback_sha256"])
+                t_slot = str(info.get("target_slot") or "_a")
                 ok = messagebox.askyesno(
-                    "确认执行受控切回原厂安卓 (_a)",
+                    f"确认执行受控切回原厂安卓 ({t_slot})",
                     f"已通过受控回退干跑校验：\n\n"
-                    f"• 目标分区：misc 偏移 2048（仅 32 字节 BCAB，目标槽位 _a）\n"
+                    f"• 目标分区：misc 偏移 2048（仅 32 字节 BCAB，目标槽位 {t_slot}）\n"
                     f"• 本机设备指纹：{str(info.get('unit_identity_sha256') or '')[:16]}...\n"
                     f"• 计划摘要 (plan_sha256)：{p_sha[:16]}...\n"
                     f"• 回退块摘要 (rollback_sha256)：{r_sha[:16]}...\n\n"
@@ -1974,6 +2098,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     str(plan_path),
                     "--tools-dir",
                     str(cfg["tools_dir"]),
+                    "--webui-host",
+                    cfg["webui_host"],
                     "--expected-plan-sha256",
                     expected_plan_sha,
                     "--expected-rollback-sha256",
@@ -2031,7 +2157,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     lambda: messagebox.showinfo(
                         "受控回退指令已发送",
                         "已通过全部身份、写前状态与读回校验，并已确认发送重启指令（reset_sent=true）。\n"
-                        "请等待约 25 秒，待顶部 USB 雷达显示「原厂安卓 (19D2:0246)」且可打开 http://192.168.0.1:8080 即确认成功启动回原厂安卓。",
+                        "请等待约 25 秒，待顶部 USB 雷达显示「原厂安卓 (19D2:0246)」且可访问原厂管理后台即确认成功启动回原厂安卓。",
                     ),
                 )
 

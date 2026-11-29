@@ -1,6 +1,6 @@
 # 中兴 F50 Pro (MU3356) 双系统工具包 · 零基础小白保姆级使用教程
 
-> **适用工具版本**：`f50pro-dualboot-kit v1.1.4`
+> **适用工具版本**：`f50pro-dualboot-kit v1.1.5`
 >
 > **适用机型**：**中兴 F50 Pro（型号 `MU3356` / 展锐 `UMS9632` / 出厂 Android 15）**
 >
@@ -75,16 +75,16 @@
 ### 第 1 步：打开 PowerShell 并下载代码
 
 1. 按键盘 `Win + S`，搜索 **`PowerShell`**，右键选择 **“以管理员身份运行”**（因为第 3 步装 USB 驱动需要管理员权限）。
-2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.1.4`，勿直接拉取可变 `main` 分支）：
+2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.1.5`，勿直接拉取可变 `main` 分支）：
 
 ```powershell
 mkdir D:\f50pro-kit -Force
 cd D:\f50pro-kit
-git clone --branch v1.1.4 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 ```
 
-*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.1.4` 下载 `f50pro-dualboot-kit-v1.1.4-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
+*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.1.5` 下载 `f50pro-dualboot-kit-v1.1.5-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
 
 ### 第 2 步：运行一键引导脚本（创建 Python 环境 + 按需下载资源包）
 
@@ -343,13 +343,21 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 1. **运行驱动脚本提示 `No matching device found`**：
    - 这是缺少 `--all` 参数导致的（正常开机的 F50 Pro 是 `19D2:0246`，不会在安装驱动时显示 `1782:4D00`）。
    - 请在**管理员 PowerShell** 中运行 `.\scripts\install_unisoc_drivers.bat`（它会先按 `assets\release-manifest.json` 认证驱动安装器哈希，再以 `--force --all` 预装，并在装完后复核 Windows 驱动库中同时存在 `1782:4D00` 与 `1782:4D03` WinUSB INF 且无实机冲突绑定；**切勿仅凭安装器打印 `Success` 就判定生效**）。
-2. **正常开机插电脑就识别不到（打不开 `http://192.168.0.1:8080`，设备管理器没反应）**：
-   - **优先换数据线和 USB 口**：很多纯充电线或双头 Type-C 线不支持高速数据；换一根确认能给手机传数据的 **USB-A 转 Type-C 线**，直插台式机**主板后置 USB 口**（不要走扩展坞/前置面板）。
-   - **检查设备管理器 RNDIS 驱动**：正常开机插上电脑应出现 `VID_19D2&PID_0246`（Remote NDIS 网卡）。若出现带黄色感叹号的未知设备/RNDIS，右键 **更新驱动程序 -> 浏览我的电脑 -> 让我从计算机上的可用驱动程序列表中选取 -> 网络适配器 -> Microsoft -> 基于远程 NDIS 的 Internet 共享设备**。
-3. **驱动已装仍卡在 `Waiting for boot_diag`**：
-   - 确认你的 `--webui-password` 输入正确（如果输入错误脚本会立刻报 `WebUIAuthError` 退出）；
+2. **正常开机插电脑连不上管理后台（修改过原厂 IP 或设备管理器没出网卡）**：
+   - **修改过原厂后台 IP（非 `192.168.0.1`）**：`v1.1.5+` 默认开启 **`VID_19D2` 网卡网关自动识别**（`--webui-host auto`），图形助手在「② 方案与密码设置」还支持点击「自动探测 IP」或直接手动填写你的实际地址（如 `192.168.10.1:8080`）；命令行可加 `--webui-host http://<你的IP>:8080`。
+   - **优先换数据线和 USB 口**：很多纯充电线不支持高速数据；换一根确认能给手机传数据的 **USB-A 转 Type-C 或双 C 数据线**，直插台式机**主板后置 USB 口**（不要走扩展坞/前置面板）。
+   - **检查设备管理器 RNDIS 驱动**：正常开机插上电脑应出现 `VID_19D2&PID_0246`（Remote NDIS 网卡；仅看到「便携设备 -> MTP USB 设备」说明数据线已通，请展开「网络适配器」检查 RNDIS 或进后台把 USB 模式设为自动/RNDIS）。若 RNDIS 带黄色感叹号，右键 **更新驱动程序 -> 浏览我的电脑 -> 让我从计算机上的可用驱动程序列表中选取 -> 网络适配器 -> Microsoft -> 基于远程 NDIS 的 Internet 共享设备**。
+3. **驱动已装仍卡在 `Waiting for boot_diag`，或报错 `0x8b wrong mode`**：
+   - **报错 `0x8b wrong mode`**：上次异常中断后设备常驻在 FDL2 状态。请**彻底拔掉 F50 Pro 数据线断电等待 5 秒**，重新直插主板后置 USB 口待开机后再重试。
+   - 确认你的 `--webui-password` 输入正确（如果修改过原厂密码，请填修改后的现用密码；填错会立刻报 `WebUIAuthError` 退出）；
    - 如果电脑以前装过老版展锐串口驱动（`SPRD U2S Diag` 抢占了 `1782:4D00`），可用 **Zadig**（`Options -> List All Devices`）在刷机窗口将 `1782:4D00` 强行替换为 **WinUSB**；
    - 若你不知道原厂 WebUI 密码（也进不去后台），可在出现 `Waiting for boot_diag` 时手动按厂商进线刷模式方式重新插拔上电。
+
+### Q2.5：升级过中兴官方 OTA，原厂安卓在 `_b` 槽怎么办？
+- `v1.1.5+` 会在离线解析备份 `misc+2048` BCAB 时**自动识别原厂安卓当前所在槽位（`_a` 或 `_b`）**：
+  - 绝不会盲目覆盖正在运行的原厂安卓 `_b` 槽；
+  - 自动执行对称 `B -> A` BSP 同步、基于 `_b` 槽派生 `trustos_a` 与镜像，并**自动重打包 OpenWrt `initramfs`**（写入 `/etc/mu300-android-slot=b` 并注入 `misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）。
+  - *诚实边界提示*：对称 `_b` 安卓 / `_a` OpenWrt 布局已完成全量离线单测与 CPIO/BCAB 字节校验，但**尚待在真实 OTA 后 B28 物理机上实测验证**，实刷前请务必确认原厂全量备份已完整保存。
 
 ### Q3：提示 `Target unit identity mismatch`（设备指纹不匹配）？
 - 说明你拿**A 机器的 `backup`** 去刷 **B 机器** 了！这是安全锁主动救了你一命——请为当前插着的设备新建一个 `--work-dir`（例如 `build\device-2`）重新备份并生成计划。

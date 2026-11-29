@@ -155,7 +155,7 @@ def _http_get_bytes(
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "f50pro-dualboot-kit-gui/1.1.4",
+            "User-Agent": "f50pro-dualboot-kit-gui/1.1.5",
             "Accept": accept,
         },
     )

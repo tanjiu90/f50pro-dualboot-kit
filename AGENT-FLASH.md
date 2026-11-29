@@ -8,11 +8,11 @@ This document defines the strict deterministic execution protocol for any AI cod
 
 1. **NEVER touch `FORBIDDEN_PARTITIONS`**: Never read-modify-write or flash `splloader`, `prodnv`, `calinv`, `ztecfg`, `ztepersist`, `persist`, `miscdata`, `super`, `userdata`, or modem NV/calibration partitions.
 2. **Mandatory Full Verified BROM Backup First**: Never proceed to `flash` or `provision` without a verified local BROM backup (`verification_report.json` with `checks_passed: true`) dumped from **this exact physical device**. Live `kit.py backup` enters `SPRD4:AutoD` and resets the device, so it explicitly requires `--authorize-device-reboot`; offline `kit.py plan` / `kit.py auto` (without `--execute`) never triggers `REBOOT_DEVICE`, downloads, or device mutations. When running full `kit.py auto --execute` without `--reuse-backup`, `backup -> inspect -> build -> flash` executes inside **one single `SPRD4:AutoD` session** (zero mid-flow reboot/USB replug), automatically rebooting via WebUI / OpenWrt SSH / ADB whenever available.
-3. **Never Flash Foreign Images (Per-Unit Identity Bound)**: Always run `kit.py inspect` and `kit.py build` against the target device's own backup so `flash_plan.json` embeds the cryptographic `unit_identity_digest` (`ztecfg`/`persist` SHA-256 + GPT), `trustos_noavb.img` derives from its own `sml_a` + `trustos_a`, and `vendor_boot_b` retains its exact DTB. `flash_images.py` refuses mismatched targets unless explicitly acknowledged.
+3. **Never Flash Foreign Images (Per-Unit Identity Bound)**: Always run `kit.py inspect` and `kit.py build` against the target device's own backup so `flash_plan.json` embeds the cryptographic `unit_identity_digest` (`ztecfg`/`persist` SHA-256 + GPT), `trustos_noavb.img` derives from its own active-slot `sml_{android}` + `trustos_{android}`, and `vendor_boot_{openwrt}` retains its exact DTB. `flash_images.py` refuses mismatched targets unless explicitly acknowledged.
 4. **Dry-Run & Failure Recovery Gate**: Execute `kit.py plan` (or `kit.py auto` **without `--execute`**) and `kit.py flash --plan ...` (without `--execute`) first, present the partition allowlist/summary, `unit_identity_digest`, detected `board_id`, and selected profile to the user, and obtain explicit approval before `--execute`. If any write/readback/GPT check fails during `flash --execute`, the tool **stops immediately without calling `reset` or switching slots** and records state in `flash_state.json` — inspect `flash_failure_report.json` before touching hardware.
 5. **Host Network & USB Mode Preservation**: Only verified F50 Pro USB interfaces (`1D6B:0104`) are isolated by `host_network.py` (using snapshots and never modifying phone USB tethering, USB-C docks, or Wi-Fi `192.168.0.1`). `provision-openwrt` preserves working USB modes (`ncm`/`ecm`/`rndis`) unless `--usb-net-mode` explicitly changes it.
 6. **Zero PII / Credentials in Commits**: Never commit anything under `build/`, `bundle-cache/`, `dist/`, `.venv/`, backup directories, `openwrt-credentials.json`, or personal subscriptions into Git.
-7. **Download Mode Boundary (`SPRD4:AutoD` vs `SPRD3`)**: `kit.py backup` and `kit.py flash` use **`SPRD4:AutoD`** (U-Boot `autodloader`), which requires intact on-device `SPL + U-Boot`. Bare-metal `SPRD3` BootROM unbricking if `SPL` or active `U-Boot` fails to load is **not bundled** (no `UMS9632` signed `FDL1/FDL2` or factory `.pac`), and `r all` does not dump `splloader_bak` (`eMMC boot1`). Verify `uboot_b` readback succeeds before switching slots.
+7. **Download Mode Boundary (`SPRD4:AutoD` vs `SPRD3`)**: `kit.py backup` and `kit.py flash` use **`SPRD4:AutoD`** (U-Boot `autodloader`), which requires intact on-device `SPL + U-Boot`. Bare-metal `SPRD3` BootROM unbricking if `SPL` or active `U-Boot` fails to load is **not bundled** (no `UMS9632` signed `FDL1/FDL2` or factory `.pac`), and `r all` does not dump `splloader_bak` (`eMMC boot1`). Verify `uboot_{openwrt}` readback succeeds before switching slots.
 
 ---
 
@@ -22,7 +22,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
 
 - **Windows PC**:
   ```powershell
-  git clone --branch v1.1.4 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   .\scripts\bootstrap.ps1 -Profile <PROFILE_ID>  # add -SkipOpenClash if unused
   .\scripts\install_unisoc_drivers.bat           # Admin once: pre-installs & verifies 1782:4D00 / 1782:4D03 WinUSB (--force --all)
@@ -31,7 +31,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
   ```
 - **Linux (`x86_64` / `arm64`) / macOS (`Universal`) / Android Termux (`arm64`)**:
   ```bash
-  git clone --branch v1.1.4 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   bash scripts/bootstrap.sh --profile <PROFILE_ID>  # add --no-openclash if unused
   .venv/bin/python -m pytest -v
@@ -83,9 +83,9 @@ Verify output JSON shows `"checks_passed": true` and `SHA256SUMS.txt` was writte
 ```
 
 Inspect `hardware_facts.json` and confirm:
-- `trustos_a.patch_code_offset` found cleanly (typically `0x981ec` on `board_id=1` 内置双 eSIM 版 or `0x9856c` on `board_id=6` 插卡版; both valid if unique match == 1).
-- `init_boot_a.sdk == "35"` (Android 15).
-- `misc.suffix == "_a"`.
+- `misc.suffix` is `"_a"` (factory default) or `"_b"` (post-OTA device); `android_slot` / `openwrt_slot` are automatically detected symmetrically so the active stock Android slot is NEVER overwritten by OpenWrt.
+- `trustos_active.patch_code_offset` found cleanly (typically `0x981ec` on `board_id=1` 内置双 eSIM 版 or `0x9856c` on `board_id=6` 插卡版; both valid if unique match == 1).
+- `init_boot_active.sdk == "35"` (Android 15).
 
 ---
 
@@ -98,7 +98,8 @@ Inspect `hardware_facts.json` and confirm:
 
 Present the dry-run JSON output to the user:
 - Profile ID (`1-android-ufi` / `2-dual-stock-openwrt` / `3-dual-full`)
-- Partition write list & total MiB (`0` writes to `FORBIDDEN_PARTITIONS`, `0` slot `_a` writes if Profile 2)
+- Active Android slot (`android_slot`) & OpenWrt target slot (`openwrt_slot`)
+- Partition write list & total MiB (`0` writes to `FORBIDDEN_PARTITIONS`, `0` writes to the active Android slot `_{android_slot}` if Profile 2)
 - Backup directory location
 
 Wait for confirmation, then proceed to Step 5.
@@ -114,7 +115,7 @@ Wait for confirmation, then proceed to Step 5.
   --execute
 ```
 
-> Pass `--spd-mode sudo` (macOS/Linux without udev) or `--spd-mode su` / `--spd-mode termux-usb` (Android Termux) matching Step 2.
+> Pass `--spd-mode sudo` (macOS/Linux without udev) or `--spd-mode su` / `--spd-mode termux-usb` (Android Termux) matching Step 2. If the stock WebUI LAN IP was customized, `--webui-host auto` (default) auto-discovers it from the `VID_19D2` USB adapter, or pass `--webui-host <IP:PORT>` explicitly.
 
 Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written partition is automatically read back and SHA-256 verified before moving `misc+2048` (`BCAB`).
 
@@ -122,7 +123,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ## Step 6: OS Provisioning
 
-### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt `_b`):
+### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `
@@ -139,10 +140,10 @@ Confirm:
 - `rootfs_grow.filesystem_bytes == 2147483648` (`2 GiB`).
 - `wifi_device == "phy0-ap0"` and `f50pro-leds` active.
 - `buttons.long_action == "system-switch"` (`5s` physical button configured).
-- Live `known-good-b-bcab.bin` captured (`suffix == "_b"`).
+- Live `known-good-{openwrt_slot}-bcab.bin` captured (`suffix == "_{openwrt_slot}"`).
 - Report saved `openwrt-credentials.json` path (NEVER paste raw secrets into Git).
 
-### If Profile `1-android-ufi` or `3-dual-full` (Android `_a`):
+### If Profile `1-android-ufi` or `3-dual-full` (Android on `_{android_slot}`):
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-android `
@@ -153,7 +154,7 @@ Confirm:
 Confirm:
 - Magisk 28103 10+1 runtime staged & SQLite policy seeded (`uid=2000` + `com.minikano.f50_sms` UID).
 - `UFI-TOOLS` `:2333` & `ttyd` `:1146` verified listening **after cold reboot**.
-- For `3-dual-full`: `/data/adb/switch-to-openwrt.sh --dry-run` succeeded and device returned cleanly to OpenWrt `_b` (unless `--stay-android` was explicitly requested).
+- For `3-dual-full`: `/data/adb/switch-to-openwrt.sh --dry-run` succeeded and device returned cleanly to OpenWrt `_{openwrt_slot}` (unless `--stay-android` was explicitly requested).
 
 ---
 
@@ -162,6 +163,7 @@ Confirm:
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py verify `
   --profile <PROFILE_ID> `
+  --plan build\device-session\build\flash_plan.json `
   --credentials-file build\device-session\build\openwrt-credentials.json `
   --openclash `
   --out build\device-session\final_verify_report.json

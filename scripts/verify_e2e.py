@@ -244,6 +244,8 @@ def evaluate_e2e_checks(
     android: dict[str, Any],
     check_openclash: bool = False,
     expected_active_os: str = "auto",
+    expected_openwrt_slot: str = "_b",
+    expected_android_slot: str = "_a",
 ) -> dict[str, Any]:
     """Classify each profile-relevant verification gate strictly as PASS, FAIL, NOT_TESTED, or NOT_APPLICABLE."""
     checks: dict[str, dict[str, Any]] = {}
@@ -299,9 +301,9 @@ def evaluate_e2e_checks(
         checks["openwrt_luci"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
         checks["openclash_9090"] = _rec("NOT_APPLICABLE", "Profile does not include OpenWrt")
     elif not test_ow:
-        checks["openwrt_ssh"] = _rec("NOT_TESTED", "Target is currently booted into Android _a")
-        checks["openwrt_slot_b"] = _rec("NOT_TESTED", "Target is currently booted into Android _a")
-        checks["openwrt_luci"] = _rec("NOT_TESTED", "Target is currently booted into Android _a")
+        checks["openwrt_ssh"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
+        checks["openwrt_slot_b"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
+        checks["openwrt_luci"] = _rec("NOT_TESTED", f"Target is currently booted into Android {expected_android_slot}")
         checks["openclash_9090"] = _rec("NOT_TESTED" if check_openclash else "NOT_APPLICABLE", "Inactive slot")
     else:
         if not ow_reachable:
@@ -317,10 +319,10 @@ def evaluate_e2e_checks(
                 "PASS" if model_ok else "FAIL",
                 f"active_os={openwrt.get('active_os')} model={model_val}" if "model" in openwrt else f"active_os={openwrt.get('active_os')}",
             )
-            slot_b_ok = openwrt.get("slot_suffix") == "_b"
+            slot_b_ok = openwrt.get("slot_suffix") == expected_openwrt_slot
             checks["openwrt_slot_b"] = _rec(
                 "PASS" if slot_b_ok else "FAIL",
-                f"slot_suffix={openwrt.get('slot_suffix', 'UNKNOWN')}",
+                f"slot_suffix={openwrt.get('slot_suffix', 'UNKNOWN')} (expected {expected_openwrt_slot})",
             )
             luci_status = openwrt.get("luci_http_status")
             luci_login = openwrt.get("luci_login_detected")
@@ -352,10 +354,10 @@ def evaluate_e2e_checks(
         checks["android_su_root"] = _rec("NOT_APPLICABLE", "Profile does not require Android root checks")
         checks["android_ufi_services"] = _rec("NOT_APPLICABLE", "Profile does not require UFI-TOOLS")
     elif not test_an:
-        checks["android_adb"] = _rec("NOT_TESTED", "Target is currently booted into OpenWrt _b")
-        checks["android_slot_a"] = _rec("NOT_TESTED", "Target is currently booted into OpenWrt _b")
-        checks["android_su_root"] = _rec("NOT_TESTED", "Target is currently booted into OpenWrt _b")
-        checks["android_ufi_services"] = _rec("NOT_TESTED", "Target is currently booted into OpenWrt _b")
+        checks["android_adb"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
+        checks["android_slot_a"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
+        checks["android_su_root"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
+        checks["android_ufi_services"] = _rec("NOT_TESTED", f"Target is currently booted into OpenWrt {expected_openwrt_slot}")
     else:
         if not an_reachable:
             checks["android_adb"] = _rec("FAIL", str(android.get("reason") or "Android ADB unreachable"))
@@ -364,8 +366,11 @@ def evaluate_e2e_checks(
             checks["android_ufi_services"] = _rec("FAIL", "Android ADB unavailable")
         else:
             checks["android_adb"] = _rec("PASS", "ADB device online")
-            slot_a_ok = android.get("slot_suffix") == "_a"
-            checks["android_slot_a"] = _rec("PASS" if slot_a_ok else "FAIL", f"slot_suffix={android.get('slot_suffix')}")
+            slot_a_ok = android.get("slot_suffix") == expected_android_slot
+            checks["android_slot_a"] = _rec(
+                "PASS" if slot_a_ok else "FAIL",
+                f"slot_suffix={android.get('slot_suffix')} (expected {expected_android_slot})",
+            )
             su_ok = str(android.get("su_id", "")).strip() == "0"
             checks["android_su_root"] = _rec("PASS" if su_ok else "FAIL", f"su_id={android.get('su_id')!r}")
             ports_txt = str(android.get("ports", ""))
@@ -393,8 +398,38 @@ def verify_environment(
     check_openclash: bool = False,
     serial: str | None = None,
     out_path: Path | None = None,
+    plan_path: Path | None = None,
+    expected_openwrt_slot: str | None = None,
+    expected_android_slot: str | None = None,
 ) -> dict[str, Any]:
     """Audit host gateway isolation plus active OpenWrt and/or Android runtime health cleanly."""
+    exp_ow = expected_openwrt_slot or "_b"
+    exp_and = expected_android_slot or "_a"
+    if plan_path is not None:
+        if not plan_path.is_file():
+            raise FileNotFoundError(f"Requested --plan file does not exist: {plan_path}")
+        try:
+            plan_obj = json.loads(plan_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unable to parse --plan JSON {plan_path}: {exc}") from exc
+        if not isinstance(plan_obj, dict):
+            raise ValueError(f"Malformed --plan JSON object in {plan_path}")
+        p_and = plan_obj.get("android_slot")
+        p_ow = plan_obj.get("openwrt_slot")
+        if p_and is not None and p_and not in ("a", "b"):
+            raise ValueError(f"Invalid android_slot {p_and!r} in {plan_path}")
+        if p_ow is not None and p_ow not in ("a", "b"):
+            raise ValueError(f"Invalid openwrt_slot {p_ow!r} in {plan_path}")
+        if p_and is not None and p_ow is not None and p_and == p_ow:
+            raise ValueError(f"Conflicting identical slots ({p_and!r}) in {plan_path}")
+        if expected_openwrt_slot is None and p_ow in ("a", "b"):
+            exp_ow = f"_{p_ow}"
+        elif expected_openwrt_slot is None and p_and in ("a", "b"):
+            exp_ow = "_b" if p_and == "a" else "_a"
+        if expected_android_slot is None and p_and in ("a", "b"):
+            exp_and = f"_{p_and}"
+        elif expected_android_slot is None and p_ow in ("a", "b"):
+            exp_and = "_b" if p_ow == "a" else "_a"
     ctx = auth_context or resolve_auth_context(
         explicit_password=root_password,
         credentials_file=credentials_file,
@@ -416,6 +451,8 @@ def verify_environment(
         android=an,
         check_openclash=check_openclash,
         expected_active_os=expected_active_os,
+        expected_openwrt_slot=exp_ow,
+        expected_android_slot=exp_and,
     )
 
     report = {
@@ -441,11 +478,13 @@ def main() -> int:
     parser.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
     parser.add_argument("--openclash", action="store_true")
     parser.add_argument("--adb-serial")
+    parser.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
 
     out = (args.out if args.out.is_absolute() else (REPO_ROOT / args.out)) if args.out else None
+    plan_p = (args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)) if args.plan else None
     cred = (
         args.credentials_file
         if args.credentials_file is None or args.credentials_file.is_absolute()
@@ -461,6 +500,7 @@ def main() -> int:
         check_openclash=args.openclash,
         serial=args.adb_serial,
         out_path=out,
+        plan_path=plan_p,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep["overall_status"] == "PASS" else 1

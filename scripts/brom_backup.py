@@ -9,14 +9,17 @@ import argparse
 import hashlib
 import http.client
 import http.cookiejar
+import ipaddress
 import json
 import os
+import plistlib
 import queue
 import re
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -107,41 +110,647 @@ CHSIZE_OR_TRIM_PARTITIONS = frozenset({
 })
 
 
+DEFAULT_WEBUI_HOST = "http://192.168.0.1:8080"
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 class WebUIAuthError(RuntimeError):
     """Raised when stock ZTE WebUI explicitly rejects credentials."""
 
 
+def _is_allowed_lan_ipv4(host: str) -> bool:
+    """Allow only local LAN / link-local / loopback / CGNAT IPv4 addresses for stock WebUI (blocks off-LAN SSRF)."""
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_multicast or str(ip) == "255.255.255.255":
+        return False
+    return bool(ip.is_private or ip.is_link_local or ip.is_loopback or (ip in _CGNAT_NET))
+
+
+def normalize_webui_host(raw: str | None) -> str:
+    """Validate and normalize a ZTE stock WebUI URL or return 'auto' for automatic VID_19D2 gateway discovery."""
+    raw_s = "" if raw is None else str(raw)
+    if any(ord(ch) < 0x20 or ch == "\x7f" for ch in raw_s):
+        raise ValueError(f"Invalid WebUI host (contains control characters): {raw!r}")
+    text = raw_s.strip()
+    if not text or text.lower() == "auto":
+        return "auto"
+    if any(ch.isspace() for ch in text):
+        raise ValueError(f"Invalid WebUI host (contains whitespace): {raw!r}")
+    candidate = text if "://" in text else f"http://{text}"
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported WebUI URL scheme {parsed.scheme!r}; use http:// or https://")
+    if parsed.username or parsed.password:
+        raise ValueError("WebUI URL must not embed credentials")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"WebUI URL must be host[:port] without path/query: {raw!r}")
+    hostname = parsed.hostname or ""
+    if not _is_allowed_lan_ipv4(hostname):
+        raise ValueError(
+            f"WebUI host must be a private/LAN IPv4 address (e.g. 192.168.0.1 or 192.168.10.1:8080), got {hostname!r}"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid WebUI port in {raw!r}") from exc
+    if port is None:
+        port = 8080 if parsed.scheme == "http" else 443
+    elif not (1 <= port <= 65535):
+        raise ValueError(f"WebUI port out of range: {port}")
+    return f"{parsed.scheme}://{hostname}:{port}"
+
+
+def _infer_subnet_gateway_ip(ip_str: str, prefix_len: int | None = 24) -> str | None:
+    try:
+        ip = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return None
+    if ip.is_link_local or ip.is_loopback or ip.is_unspecified:
+        return None
+    pfx = 24 if prefix_len is None else int(prefix_len)
+    if not (8 <= pfx <= 30):
+        return None
+    net = ipaddress.IPv4Network(f"{ip}/{pfx}", strict=False)
+    gw = ipaddress.IPv4Address(int(net.network_address) + 1)
+    if gw == ip or not _is_allowed_lan_ipv4(str(gw)):
+        return None
+    return str(gw)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse ALL HTTP 3xx redirects on ZTE stock WebUI endpoints to prevent off-LAN SSRF or credential leaks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError(f"Refused HTTP {code} redirect on stock WebUI endpoint")
+
+
+class _BoundHTTPHandler(urllib.request.HTTPHandler):
+    """HTTP handler optionally bound to a correlated VID_19D2 USB adapter local IPv4 address."""
+
+    def __init__(self, source_ip: str | None = None) -> None:
+        super().__init__()
+        self._source_ip = source_ip
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        if self._source_ip:
+            return self.do_open(http.client.HTTPConnection, req, source_address=(self._source_ip, 0))
+        return self.do_open(http.client.HTTPConnection, req)
+
+
+def _build_webui_opener(
+    jar: http.cookiejar.CookieJar | None = None,
+    *,
+    source_ip: str | None = None,
+) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = [
+        _BoundHTTPHandler(source_ip=source_ip),
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    ]
+    if jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(jar))
+    return urllib.request.build_opener(*handlers)
+
+
+def candidate_explicit_webui_urls(raw_host: str) -> list[str]:
+    """Return ordered validated base URLs for an explicit WebUI host (bare IP tries :8080 then :80)."""
+    norm = normalize_webui_host(raw_host)
+    if norm == "auto":
+        return []
+    raw_text = (raw_host or "").strip()
+    parsed_raw = urllib.parse.urlparse(raw_text if "://" in raw_text else f"http://{raw_text}")
+    base = norm.rstrip("/")
+    urls = [base]
+    if parsed_raw.port is None and base.startswith("http://") and base.endswith(":8080"):
+        urls.append(base[:-5] + ":80")
+    return urls
+
+
+def _pick_local_ip_for_gateway(gw_ip: str, local_nets: list[tuple[str, ipaddress.IPv4Network]]) -> str | None:
+    try:
+        gw_addr = ipaddress.IPv4Address(gw_ip)
+    except ValueError:
+        return None
+    for lip, net in local_nets:
+        if gw_addr in net:
+            return lip
+    return local_nets[0][0] if local_nets else None
+
+
+def _append_adapter_candidates(
+    found: list[dict[str, Any]],
+    seen_keys: set[tuple[str, str]],
+    *,
+    adapter_id: str,
+    gateways: list[str],
+    addr_prefixes: list[tuple[str, int | None]],
+) -> None:
+    """Append gateway & subnet .1 candidates for one VID_19D2 adapter without collapsing distinct same-IP adapters."""
+    local_nets: list[tuple[str, ipaddress.IPv4Network]] = []
+    for lip, pfx in addr_prefixes:
+        try:
+            addr = ipaddress.IPv4Address(lip)
+            if addr.is_link_local or addr.is_loopback or addr.is_unspecified:
+                continue
+            net = ipaddress.IPv4Network(f"{addr}/{24 if pfx is None else int(pfx)}", strict=False)
+            local_nets.append((str(addr), net))
+        except Exception:
+            continue
+    nets_only = [n for _, n in local_nets]
+    for gw in gateways:
+        gws = str(gw).strip()
+        key = (adapter_id, gws)
+        if _is_allowed_lan_ipv4(gws) and key not in seen_keys:
+            seen_keys.add(key)
+            found.append(
+                {
+                    "adapter_id": adapter_id,
+                    "gateway_ip": gws,
+                    "source": "vid_19d2_gateway",
+                    "local_ip": _pick_local_ip_for_gateway(gws, local_nets),
+                    "networks": nets_only,
+                }
+            )
+    for lip, pfx in addr_prefixes:
+        inferred = _infer_subnet_gateway_ip(lip, pfx)
+        key = (adapter_id, inferred or "")
+        if inferred and key not in seen_keys:
+            seen_keys.add(key)
+            found.append(
+                {
+                    "adapter_id": adapter_id,
+                    "gateway_ip": inferred,
+                    "source": "vid_19d2_subnet",
+                    "local_ip": _pick_local_ip_for_gateway(inferred, local_nets),
+                    "networks": nets_only,
+                }
+            )
+
+
+def _discover_zte_adapter_records_windows(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    """Query ONLY live ZTE VID_19D2 network adapters on Windows for gateway, subnet .1, and local source IP."""
+    ps = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$out = @(); "
+        "$ads = @(Get-NetAdapter | Where-Object { $_.PnPDeviceID -match 'VID_19D2' -and $_.Status -eq 'Up' }); "
+        "foreach ($a in $ads) { "
+        "  $cfg = Get-NetIPConfiguration -InterfaceIndex $a.ifIndex; "
+        "  $gws = @(); "
+        "  if ($cfg -and $cfg.IPv4DefaultGateway) { "
+        "    foreach ($g in @($cfg.IPv4DefaultGateway)) { if ($g.NextHop) { $gws += [string]$g.NextHop } } "
+        "  }; "
+        "  $ips = @(); "
+        "  foreach ($ip in @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4)) { "
+        "    if ($ip.IPAddress) { $ips += [pscustomobject]@{ip=[string]$ip.IPAddress; prefix=[int]$ip.PrefixLength} } "
+        "  }; "
+        "  $out += [pscustomobject]@{id=[string]$a.ifIndex; pnp=[string]$a.PnPDeviceID; gws=$gws; ips=$ips} "
+        "}; "
+        "if ($out.Count -eq 0) { '[]' } else { $out | ConvertTo-Json -Compress -Depth 4 }"
+    )
+    try:
+        # Clear inherited PSModulePath so Windows PowerShell 5.1 works cleanly even when launched from PowerShell 7 (pwsh).
+        clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, min(6.0, timeout_sec)),
+            env=clean_env,
+            **win_no_window_kwargs(),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        parsed = json.loads(res.stdout.strip())
+        rows = parsed if isinstance(parsed, list) else [parsed]
+    except Exception:
+        return []
+    found: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        adapter_id = str(row.get("id") or row.get("pnp") or f"win_{idx}")
+        gws = [str(g).strip() for g in (row.get("gws") or []) if str(g).strip()]
+        addr_prefixes: list[tuple[str, int | None]] = []
+        for ip_rec in row.get("ips") or []:
+            if isinstance(ip_rec, dict) and ip_rec.get("ip"):
+                addr_prefixes.append((str(ip_rec["ip"]).strip(), ip_rec.get("prefix")))
+        _append_adapter_candidates(found, seen_keys, adapter_id=adapter_id, gateways=gws, addr_prefixes=addr_prefixes)
+    return found
+
+
+def _discover_zte_gateway_ips_windows() -> list[tuple[str, str]]:
+    return [(r["gateway_ip"], r["source"]) for r in _discover_zte_adapter_records_windows()]
+
+
+def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    """Query ONLY ZTE VID 19d2 USB network interfaces on Linux for gateway, subnet .1, and local source IP."""
+    sys_net = Path("/sys/class/net")
+    if not sys_net.is_dir():
+        return []
+    zte_ifaces: list[str] = []
+    for entry in sorted(sys_net.iterdir()):
+        dev = entry / "device"
+        if not dev.exists():
+            continue
+        try:
+            cur = dev.resolve()
+        except OSError:
+            continue
+        for _ in range(6):
+            vf = cur / "idVendor"
+            if vf.is_file():
+                try:
+                    if vf.read_text(encoding="ascii", errors="ignore").strip().lower() == "19d2":
+                        zte_ifaces.append(entry.name)
+                except OSError:
+                    pass
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    found: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    cmd_to = max(0.8, min(3.0, timeout_sec))
+    for iface in zte_ifaces:
+        addr_prefixes: list[tuple[str, int | None]] = []
+        gws: list[str] = []
+        try:
+            r_ip = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "dev", iface],
+                capture_output=True,
+                text=True,
+                timeout=cmd_to,
+            )
+            for m in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)\b", r_ip.stdout or ""):
+                addr_prefixes.append((m.group(1), int(m.group(2))))
+        except Exception:
+            pass
+        try:
+            r_rt = subprocess.run(
+                ["ip", "-4", "route", "show", "dev", iface],
+                capture_output=True,
+                text=True,
+                timeout=cmd_to,
+            )
+            for m in re.finditer(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)\b", r_rt.stdout or ""):
+                gws.append(m.group(1))
+        except Exception:
+            pass
+        _append_adapter_candidates(found, seen_keys, adapter_id=iface, gateways=gws, addr_prefixes=addr_prefixes)
+    return found
+
+
+def _discover_zte_gateway_ips_linux() -> list[tuple[str, str]]:
+    return [(r["gateway_ip"], r["source"]) for r in _discover_zte_adapter_records_linux()]
+
+
+def _parse_macos_ioreg_vid19d2_bsd_names(plist_bytes: bytes) -> list[str]:
+    """Extract descendant BSD interface names (enX) under ZTE (idVendor=0x19d2/6610) nodes from `ioreg -a` XML plist."""
+    try:
+        root = plistlib.loads(plist_bytes)
+    except Exception:
+        return []
+    bsd_names: list[str] = []
+
+    def _collect_bsd(node: Any) -> None:
+        if isinstance(node, dict):
+            bn = node.get("BSD Name")
+            if isinstance(bn, str) and re.fullmatch(r"en\d+", bn):
+                bsd_names.append(bn)
+            for ch in node.get("IORegistryEntryChildren") or []:
+                _collect_bsd(ch)
+        elif isinstance(node, list):
+            for item in node:
+                _collect_bsd(item)
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            vid = node.get("idVendor")
+            if vid == 6610 or (isinstance(vid, str) and vid.strip().lower() in ("6610", "0x19d2")):
+                _collect_bsd(node)
+                return
+            for ch in node.get("IORegistryEntryChildren") or []:
+                _walk(ch)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(root)
+    return list(dict.fromkeys(bsd_names))
+
+
+def _discover_zte_adapter_records_macos(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    """Query ZTE USB network interfaces on macOS via `ioreg -a` plist + `ipconfig` for router, subnet .1, and source IP."""
+    found: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    cmd_to = max(0.8, min(4.0, timeout_sec))
+    try:
+        r_io = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"], capture_output=True, timeout=cmd_to)
+        bsd_devs = _parse_macos_ioreg_vid19d2_bsd_names(r_io.stdout or b"")
+        for dev in bsd_devs:
+            r_ip = subprocess.run(["ipconfig", "getifaddr", dev], capture_output=True, text=True, timeout=min(2.0, cmd_to))
+            lip = (r_ip.stdout or "").strip()
+            r_gw = subprocess.run(["ipconfig", "getoption", dev, "router"], capture_output=True, text=True, timeout=min(2.0, cmd_to))
+            gw = (r_gw.stdout or "").strip()
+            _append_adapter_candidates(
+                found,
+                seen_keys,
+                adapter_id=dev,
+                gateways=[gw] if gw else [],
+                addr_prefixes=[(lip, 24)] if lip else [],
+            )
+    except Exception:
+        pass
+    return found
+
+
+def _discover_zte_gateway_ips_macos() -> list[tuple[str, str]]:
+    return [(r["gateway_ip"], r["source"]) for r in _discover_zte_adapter_records_macos()]
+
+
+def _discover_zte_adapter_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    plat = detect_host_platform()
+    if plat == "win64":
+        return _discover_zte_adapter_records_windows(timeout_sec=timeout_sec)
+    if plat.startswith("linux"):
+        return _discover_zte_adapter_records_linux(timeout_sec=timeout_sec)
+    if plat == "macos":
+        return _discover_zte_adapter_records_macos(timeout_sec=timeout_sec)
+    return []
+
+
+def _lookup_vid19d2_source_ip(target_ip: str, *, timeout_sec: float = 2.0) -> str | None:
+    """Return the local IPv4 address of the single correlated VID_19D2 USB adapter owning target_ip's route, if any."""
+    try:
+        t_addr = ipaddress.IPv4Address(target_ip)
+    except ValueError:
+        return None
+    snap = _discover_zte_adapter_records(timeout_sec=timeout_sec)
+    direct = [str(r["local_ip"]) for r in snap if r.get("gateway_ip") == target_ip and r.get("local_ip")]
+    uniq_direct = list(dict.fromkeys(direct))
+    if len(uniq_direct) == 1:
+        return uniq_direct[0]
+    if len(uniq_direct) > 1:
+        return None
+    subnet_lips: list[str] = []
+    for rec in snap:
+        lip = rec.get("local_ip")
+        if not lip:
+            continue
+        for net in rec.get("networks") or []:
+            if t_addr in net:
+                subnet_lips.append(str(lip))
+                break
+    uniq_sub = list(dict.fromkeys(subnet_lips))
+    return uniq_sub[0] if len(uniq_sub) == 1 else None
+
+
+def discover_zte_webui_candidates() -> list[tuple[str, str]]:
+    """Return ordered (ipv4, source) candidate gateways strictly from correlated VID_19D2 adapters + default fallback."""
+    recs = _discover_zte_adapter_records()
+    cands: list[tuple[str, str]] = [(str(r["gateway_ip"]), str(r["source"])) for r in recs]
+    seen = {ip for ip, _ in cands}
+    if "192.168.0.1" not in seen:
+        cands.append(("192.168.0.1", "default_fallback"))
+    return cands
+
+
+_ORIG_DISCOVER_WEBUI_CANDIDATES = discover_zte_webui_candidates
+
+
+def _resolve_discovery_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    """Thread-safe local adapter discovery preserving per-adapter local_ip (and honoring mocked discover_zte_webui_candidates)."""
+    if discover_zte_webui_candidates is not _ORIG_DISCOVER_WEBUI_CANDIDATES:
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(discover_zte_webui_candidates()):
+            if len(item) >= 3:
+                ip, src, lip = str(item[0]), str(item[1]), (str(item[2]) if item[2] else None)
+            else:
+                ip, src, lip = str(item[0]), str(item[1]), None
+            out.append({"adapter_id": f"mock_{idx}", "gateway_ip": ip, "source": src, "local_ip": lip, "networks": []})
+        return out
+    recs = _discover_zte_adapter_records(timeout_sec=timeout_sec)
+    if not any(r.get("gateway_ip") == "192.168.0.1" for r in recs):
+        recs.append({"adapter_id": "default_fallback", "gateway_ip": "192.168.0.1", "source": "default_fallback", "local_ip": None, "networks": []})
+    return recs
+
+
+def probe_zte_webui_host(
+    host: str,
+    *,
+    timeout: float = 1.5,
+    require_mu3356: bool = False,
+    source_ip: str | None = None,
+) -> dict[str, Any] | None:
+    """Read-only probe verifying a candidate URL serves ZTE goform JSON (blocks proxy & HTTP redirects)."""
+    norm = normalize_webui_host(host)
+    if norm == "auto":
+        return None
+    base = norm.rstrip("/")
+    opener = _build_webui_opener(source_ip=source_ip)
+    req = urllib.request.Request(
+        f"{base}/goform/goform_get_cmd_process?isTest=false&multi_data=1&cmd=LD,model_name,cr_version,hardware_version,wa_inner_version",
+        headers={"Referer": f"{base}/index.html"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return None
+        model = str(data.get("model_name") or "").strip().upper()
+        ver = str(data.get("cr_version") or "").strip()
+        has_ld = bool(str(data.get("LD") or "").strip())
+        if require_mu3356:
+            return data if (has_ld and model == "MU3356") else None
+        # When require_mu3356=False (identity radar), keep non-LD ZTE appliances with model_name visible to WRONG_DEVICE_MODEL.
+        if model or (has_ld and ver):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def discover_zte_webui_host(
+    *,
+    timeout: float = 1.2,
+    deadline_sec: float = 4.0,
+    require_mu3356: bool = True,
+) -> dict[str, Any]:
+    """Auto-discover stock ZTE F50 Pro (MU3356) WebUI URL with strict deadline, thread-safe VID_19D2 binding, and ambiguity check."""
+    deadline = time.monotonic() + max(0.5, deadline_sec)
+    recs = _resolve_discovery_records(timeout_sec=max(0.5, min(3.0, deadline - time.monotonic())))
+    vid_recs = [r for r in recs if r.get("source") != "default_fallback"]
+    fallback_recs = [r for r in recs if r.get("source") == "default_fallback"]
+    tried: list[str] = []
+
+    def _probe_group(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        for rec in group:
+            ip = str(rec["gateway_ip"])
+            source = str(rec["source"])
+            src_ip = str(rec["local_ip"]) if rec.get("local_ip") else None
+            for port in (8080, 80):
+                rem = deadline - time.monotonic()
+                if rem <= 0.05:
+                    return matches
+                url = f"http://{ip}:{port}"
+                tried.append(url)
+                kwargs: dict[str, Any] = {"timeout": min(timeout, rem), "require_mu3356": require_mu3356}
+                if src_ip:
+                    kwargs["source_ip"] = src_ip
+                info = probe_zte_webui_host(url, **kwargs)
+                if info is not None:
+                    matches.append(
+                        {
+                            "found": True,
+                            "host": url,
+                            "gateway_ip": ip,
+                            "source": source,
+                            "source_ip": src_ip,
+                            "adapter_id": rec.get("adapter_id"),
+                            "probe_info": info,
+                            "candidates_tried": list(tried),
+                        }
+                    )
+                    # Stop trying :80 for this adapter once :8080 succeeded
+                    break
+            if time.monotonic() >= deadline:
+                break
+        return matches
+
+    # Prefer correlated VID_19D2 USB adapters; check all VID_19D2 adapters (including same-IP duplicates) to fail closed.
+    vid_matches = _probe_group(vid_recs)
+    if len(vid_matches) == 1:
+        vid_matches[0]["candidates_tried"] = tried
+        return vid_matches[0]
+    if len(vid_matches) > 1:
+        hosts_str = ", ".join(
+            f"{m['host']} (via {m['source_ip']})" if m.get("source_ip") else m["host"] for m in vid_matches
+        )
+        return {
+            "found": False,
+            "reason": "ambiguous_multiple_devices",
+            "host": vid_matches[0]["host"],
+            "gateway_ip": vid_matches[0]["gateway_ip"],
+            "source": "ambiguous_vid_19d2",
+            "source_ip": None,
+            "probe_info": None,
+            "candidates_tried": tried,
+            "matched_hosts": [m["host"] for m in vid_matches],
+            "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
+        }
+
+    # Only fall back to factory 192.168.0.1 if no VID_19D2 adapter responded.
+    fb_matches = _probe_group(fallback_recs)
+    if len(fb_matches) == 1:
+        fb_matches[0]["candidates_tried"] = tried
+        return fb_matches[0]
+
+    preferred = recs[0] if recs else {"gateway_ip": "192.168.0.1", "source": "default_fallback", "local_ip": None}
+    preferred_ip = str(preferred["gateway_ip"])
+    return {
+        "found": False,
+        "host": f"http://{preferred_ip}:8080",
+        "gateway_ip": preferred_ip,
+        "source": str(preferred["source"]),
+        "source_ip": str(preferred["local_ip"]) if preferred.get("local_ip") else None,
+        "probe_info": None,
+        "candidates_tried": tried,
+    }
+
+
+def resolve_webui_host(host: str | None = "auto", *, timeout: float = 1.2, deadline_sec: float = 4.0) -> str:
+    """Resolve 'auto' to the live VID_19D2 MU3356 WebUI URL, or validate and normalize an explicit LAN URL."""
+    norm = normalize_webui_host(host)
+    if norm == "auto":
+        return str(discover_zte_webui_host(timeout=timeout, deadline_sec=deadline_sec, require_mu3356=True)["host"])
+    return norm
+
+
 def _zte_webui_login_session(
     password: str,
-    host: str = "http://192.168.0.1:8080",
+    host: str = "auto",
     *,
     timeout: float = 3.0,
 ) -> tuple[urllib.request.OpenerDirector | None, dict[str, Any]]:
-    """Shared ZTE stock WebUI goform SHA-256 challenge/LOGIN helper used by BOTH password test and live reboot."""
+    """Shared ZTE stock WebUI goform SHA-256 challenge/LOGIN helper (blocks redirects & non-MU3356 appliances)."""
     if password == "":
         return None, {"ok": False, "reason": "empty", "detail": "Empty WebUI password."}
+
+    source_ip: str | None = None
+    try:
+        norm_in = normalize_webui_host(host)
+        if norm_in == "auto":
+            disc = discover_zte_webui_host(timeout=min(timeout, 1.2), deadline_sec=min(max(timeout, 2.0), 4.0), require_mu3356=True)
+            resolved_host = str(disc["host"])
+            source_ip = str(disc["source_ip"]) if disc.get("source_ip") else None
+            if not disc.get("found"):
+                reason = str(disc.get("reason") or "unreachable")
+                detail = str(
+                    disc.get("detail")
+                    or f"No verified MU3356 stock WebUI responded (tried: {', '.join(disc.get('candidates_tried') or [])})"
+                )
+                return None, {
+                    "ok": False,
+                    "reason": reason,
+                    "resolved_host": resolved_host,
+                    "detail": detail,
+                }
+            candidate_bases = [resolved_host.rstrip("/")]
+        else:
+            candidate_bases = candidate_explicit_webui_urls(host)
+            resolved_host = candidate_bases[0]
+            target_ip = urllib.parse.urlparse(resolved_host).hostname or ""
+            source_ip = _lookup_vid19d2_source_ip(target_ip, timeout_sec=min(timeout, 2.0))
+    except ValueError as exc:
+        return None, {"ok": False, "reason": "invalid_host", "detail": str(exc)}
 
     def sha_u(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest().upper()
 
     jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPCookieProcessor(jar),
-    )
-    base = host.rstrip("/")
-    try:
-        req1 = urllib.request.Request(
-            f"{base}/goform/goform_get_cmd_process?isTest=false&multi_data=1&cmd=loginfo,LD,RD,model_name,wa_inner_version,cr_version",
-            headers={"Referer": f"{base}/index.html"},
-        )
-        with opener.open(req1, timeout=timeout) as resp:
-            info = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:
-        return None, {"ok": False, "reason": "unreachable", "detail": str(exc)}
+    opener = _build_webui_opener(jar, source_ip=source_ip)
+    base = candidate_bases[0]
+    info: Any = None
+    last_exc: Exception | None = None
+    for cand_base in candidate_bases:
+        try:
+            req1 = urllib.request.Request(
+                f"{cand_base}/goform/goform_get_cmd_process?isTest=false&multi_data=1&cmd=loginfo,LD,RD,model_name,wa_inner_version,cr_version",
+                headers={"Referer": f"{cand_base}/index.html"},
+            )
+            with opener.open(req1, timeout=timeout) as resp:
+                info = json.loads(resp.read(65536).decode("utf-8", "replace"))
+            base = cand_base
+            resolved_host = cand_base
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        return None, {"ok": False, "reason": "unreachable", "resolved_host": resolved_host, "detail": str(last_exc)}
 
     if not isinstance(info, dict) or not info.get("LD"):
-        return None, {"ok": False, "reason": "invalid_response", "detail": "missing LD challenge"}
+        return None, {"ok": False, "reason": "invalid_response", "resolved_host": resolved_host, "detail": "missing LD challenge"}
+
+    # Verify target is actually an F50 Pro (MU3356) BEFORE submitting password hash or triggering REBOOT_DEVICE.
+    model_name = str(info.get("model_name") or "").strip()
+    if model_name.upper() != "MU3356":
+        return None, {
+            "ok": False,
+            "reason": "wrong_model",
+            "resolved_host": resolved_host,
+            "model_name": model_name,
+            "detail": f"Refusing WebUI auth against non-MU3356 endpoint (model_name={model_name!r})",
+        }
 
     login_hash = sha_u(sha_u(password) + str(info["LD"]))
     body = urllib.parse.urlencode({"isTest": "false", "goformId": "LOGIN", "password": login_hash}).encode("utf-8")
@@ -156,25 +765,26 @@ def _zte_webui_login_session(
     )
     try:
         with opener.open(req2, timeout=timeout) as resp:
-            res = json.loads(resp.read().decode("utf-8", "replace"))
+            res = json.loads(resp.read(65536).decode("utf-8", "replace"))
     except Exception as exc:
-        return None, {"ok": False, "reason": "login_error", "detail": str(exc)}
+        return None, {"ok": False, "reason": "login_error", "resolved_host": resolved_host, "detail": str(exc)}
 
     code = str(res.get("result")) if isinstance(res, dict) else ""
     if code in ("0", "4"):
         return opener, {
             "ok": True,
+            "resolved_host": resolved_host,
             "result_code": code,
-            "model_name": str(info.get("model_name") or ""),
+            "model_name": model_name,
             "cr_version": str(info.get("cr_version") or ""),
             "wa_inner_version": str(info.get("wa_inner_version") or ""),
         }
-    return None, {"ok": False, "reason": "wrong_password", "result_code": code, "raw_result": res}
+    return None, {"ok": False, "reason": "wrong_password", "resolved_host": resolved_host, "result_code": code, "raw_result": res}
 
 
 def verify_zte_webui_login(
     password: str,
-    host: str = "http://192.168.0.1:8080",
+    host: str = "auto",
     *,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
@@ -185,7 +795,9 @@ def verify_zte_webui_login(
 
 def _attempt_zte_webui_reboot_once(
     password: str,
-    host: str = "http://192.168.0.1:8080",
+    host: str = "auto",
+    *,
+    timeout: float = 2.5,
 ) -> dict[str, Any] | None:
     """Single non-blocking probe + LOGIN (via shared session helper) + REBOOT_DEVICE attempt against ZTE stock WebUI."""
     if not password:
@@ -194,20 +806,25 @@ def _attempt_zte_webui_reboot_once(
     def sha_u(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest().upper()
 
-    opener, meta = _zte_webui_login_session(password, host=host, timeout=2.5)
+    eff_timeout = max(0.5, min(3.0, timeout))
+    opener, meta = _zte_webui_login_session(password, host=host, timeout=eff_timeout)
     if meta.get("reason") == "wrong_password":
         raise WebUIAuthError(f"WebUI login failed: {meta.get('raw_result', {'result': meta.get('result_code')})}")
+    if meta.get("reason") == "invalid_host":
+        raise ValueError(str(meta.get("detail") or "Invalid WebUI host"))
+    if meta.get("reason") in ("wrong_model", "ambiguous_multiple_devices"):
+        raise RuntimeError(str(meta.get("detail") or f"WebUI safety block: {meta.get('reason')}"))
     if opener is None or not meta.get("ok"):
         return None
 
-    base = host.rstrip("/")
+    base = str(meta.get("resolved_host") or resolve_webui_host(host)).rstrip("/")
     try:
         req_rd = urllib.request.Request(
             f"{base}/goform/goform_get_cmd_process?isTest=false&multi_data=1&cmd=RD",
             headers={"Referer": f"{base}/index.html"},
         )
-        with opener.open(req_rd, timeout=2.0) as resp:
-            rd_resp = json.loads(resp.read().decode("utf-8", "replace"))
+        with opener.open(req_rd, timeout=min(2.0, eff_timeout)) as resp:
+            rd_resp = json.loads(resp.read(65536).decode("utf-8", "replace"))
         rd = rd_resp.get("RD") if isinstance(rd_resp, dict) else None
     except Exception:
         return None
@@ -225,31 +842,39 @@ def _attempt_zte_webui_reboot_once(
         },
     )
     try:
-        with opener.open(req_reb, timeout=2.5) as resp:
-            reb = json.loads(resp.read().decode("utf-8", "replace"))
+        with opener.open(req_reb, timeout=eff_timeout) as resp:
+            reb = json.loads(resp.read(65536).decode("utf-8", "replace"))
     except (OSError, http.client.HTTPException, urllib.error.URLError) as exc:
         reb = {"connection_reset_during_reboot": True, "detail": str(exc)}
-    return {"method": "webui_reboot_device", "cr_version": meta.get("cr_version"), "reboot_response": reb}
+    return {
+        "method": "webui_reboot_device",
+        "webui_host": base,
+        "cr_version": meta.get("cr_version"),
+        "reboot_response": reb,
+    }
 
 
 def trigger_zte_webui_reboot(
     password: str,
-    host: str = "http://192.168.0.1:8080",
+    host: str = "auto",
     timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
     """Authenticate against ZTE stock WebUI (goform) and issue REBOOT_DEVICE for --kickto 2 capture."""
     if not password:
         raise ValueError("Explicit --webui-password required when triggering ZTE WebUI reboot")
-
+    raw_host = (host or "").strip() or "auto"
+    norm = normalize_webui_host(raw_host)
     deadline = time.monotonic() + max(0.0, timeout_sec)
     while True:
-        res = _attempt_zte_webui_reboot_once(password, host=host)
+        rem = deadline - time.monotonic()
+        res = _attempt_zte_webui_reboot_once(password, host=raw_host, timeout=min(2.5, max(0.5, rem)))
         if res is not None:
             return res
-        if time.monotonic() >= deadline:
+        rem_after = deadline - time.monotonic()
+        if rem_after <= 0.0:
             break
-        time.sleep(1.0)
-    raise RuntimeError(f"Stock WebUI unreachable at {host}")
+        time.sleep(min(1.0, rem_after))
+    raise RuntimeError(f"Stock WebUI unreachable at {norm}")
 
 
 _REAL_WEBUI_REBOOT_FN = trigger_zte_webui_reboot
@@ -326,12 +951,13 @@ def _try_adb_reboot_once(
 def trigger_online_reboot_once(
     *,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     webui_trigger_fn: Callable[..., dict[str, Any]] | None = None,
+    timeout_budget: float | None = None,
 ) -> dict[str, Any] | None:
     """Attempt one non-blocking software reboot into SPRD4:AutoD via WebUI, OpenWrt SSH, or ADB."""
     if webui_password:
@@ -345,7 +971,8 @@ def trigger_online_reboot_once(
             except Exception:
                 pass
         else:
-            res = _attempt_zte_webui_reboot_once(webui_password, host=webui_host)
+            to = 2.5 if timeout_budget is None else max(0.5, min(2.5, timeout_budget))
+            res = _attempt_zte_webui_reboot_once(webui_password, host=webui_host, timeout=to)
             if res is not None:
                 return res
 
@@ -868,7 +1495,7 @@ class SpdSession:
         self,
         *,
         webui_password: str | None = None,
-        webui_host: str = "http://192.168.0.1:8080",
+        webui_host: str = "auto",
         openwrt_host: str = "192.168.77.1",
         auth_context: AuthContext | None = None,
         adb_serial: str | None = None,
@@ -913,6 +1540,7 @@ class SpdSession:
                         adb_serial=adb_serial,
                         tools_dir=tools_dir,
                         webui_trigger_fn=webui_trigger_fn,
+                        timeout_budget=max(0.5, min(reboot_deadline - now, deadline - now)),
                     )
                     if reboot_info is not None:
                         self.reboot_info = reboot_info
@@ -1040,7 +1668,7 @@ def open_sprd4_session(
     spd_mode: str = "auto",
     usb_dev: str | None = None,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
@@ -1110,7 +1738,7 @@ def run_brom_backup_session(
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     wait_sec: int = 120,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
@@ -1176,7 +1804,7 @@ def run_brom_backup(
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     wait_sec: int = 120,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
@@ -1336,7 +1964,7 @@ def main() -> int:
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     parser.add_argument("--wait-sec", type=int, default=120)
     parser.add_argument("--webui-password", help="Stock WebUI password for automatic REBOOT_DEVICE trigger")
-    parser.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    parser.add_argument("--webui-host", default="auto", help="Stock WebUI URL or 'auto' (auto-detects VID_19D2 gateway IP)")
     parser.add_argument("--openwrt-host", default="192.168.77.1")
     parser.add_argument("--adb-serial")
     parser.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
@@ -1345,7 +1973,7 @@ def main() -> int:
 
     out_dir = args.output_dir if args.output_dir.is_absolute() else (REPO_ROOT / args.output_dir)
     if args.verify_only:
-        res = verify_backup_dir(out_dir, require_complete_table=True)
+        res = verify_backup_dir(out_dir, require_complete_table=True, require_existing_manifest=True)
     else:
         res = run_brom_backup(
             out_dir,

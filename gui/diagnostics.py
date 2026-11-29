@@ -386,55 +386,139 @@ def _sanitize_webui_identity(raw: dict[str, Any] | None) -> dict[str, str] | Non
     return {"model_name": safe_model, "cr_version": safe_ver}
 
 
-def probe_zte_webui_identity(host: str = "http://192.168.0.1:8080", *, timeout: float = 1.8) -> dict[str, Any] | None:
-    """Read-only probe of stock ZTE WebUI identity (bypasses system HTTP proxy and validates output format)."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    url = f"{host.rstrip('/')}/goform/goform_get_cmd_process?isTest=false&multi_data=1&cmd=model_name,cr_version,hardware_version,wa_inner_version"
-    req = urllib.request.Request(url, headers={"Referer": f"{host.rstrip('/')}/index.html"})
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
-        return _sanitize_webui_identity(data)
-    except Exception:
-        return None
-
-
-def test_webui_password(password: str, host: str = "http://192.168.0.1:8080", *, timeout: float = 3.0) -> dict[str, Any]:
-    """Verify stock ZTE WebUI login password read-only using the exact shared `brom_backup.verify_zte_webui_login` logic."""
-    if password == "":
-        return {"ok": False, "reason": "empty", "message": "请先输入原厂管理后台密码（通常贴在机身背面或 192.168.0.1:8080 登录密码）。"}
-
+def _import_brom_webui_helpers():
     scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from brom_backup import verify_zte_webui_login
+    from brom_backup import (
+        candidate_explicit_webui_urls,
+        discover_zte_webui_host,
+        normalize_webui_host,
+        probe_zte_webui_host,
+        resolve_webui_host,
+        verify_zte_webui_login,
+    )
 
-    res = verify_zte_webui_login(password, host=host, timeout=timeout)
+    return (
+        discover_zte_webui_host,
+        normalize_webui_host,
+        probe_zte_webui_host,
+        resolve_webui_host,
+        verify_zte_webui_login,
+        candidate_explicit_webui_urls,
+    )
+
+
+def discover_stock_webui_host(*, timeout: float = 1.2) -> dict[str, Any]:
+    """Auto-discover stock F50 Pro WebUI URL via correlated VID_19D2 gateway (supports custom LAN IPs)."""
+    discover_fn, _, _, _, _, _ = _import_brom_webui_helpers()
+    res = discover_fn(timeout=timeout)
+    safe_probe = _sanitize_webui_identity(res.get("probe_info"))
+    return {
+        "found": bool(res.get("found")),
+        "reason": str(res.get("reason") or ""),
+        "detail": str(res.get("detail") or ""),
+        "host": str(res.get("host") or "http://192.168.0.1:8080"),
+        "gateway_ip": str(res.get("gateway_ip") or "192.168.0.1"),
+        "source": str(res.get("source") or "default_fallback"),
+        "webui_info": safe_probe,
+        "candidates_tried": list(res.get("candidates_tried") or []),
+    }
+
+
+def probe_zte_webui_identity(host: str = "auto", *, timeout: float = 1.8) -> dict[str, Any] | None:
+    """Read-only probe of stock ZTE WebUI identity (auto-discovers custom LAN IP; keeps non-MU3356 visible to guard)."""
+    discover_fn, normalize_fn, probe_fn, _, _, explicit_urls_fn = _import_brom_webui_helpers()
+    try:
+        norm = normalize_fn(host)
+    except ValueError:
+        return None
+    if norm == "auto":
+        # Allow any ZTE goform identity so non-MU3356 ZTE appliances are still flagged by WRONG_DEVICE_MODEL.
+        disc = discover_fn(timeout=min(timeout, 1.4), require_mu3356=False)
+        if not disc.get("found"):
+            return None
+        safe = _sanitize_webui_identity(disc.get("probe_info"))
+        if safe is None:
+            return None
+        safe["webui_host"] = str(disc["host"])
+        safe["webui_host_source"] = str(disc.get("source") or "default_fallback")
+        return safe
+    for cand_url in explicit_urls_fn(host):
+        data = probe_fn(cand_url, timeout=timeout, require_mu3356=False)
+        safe = _sanitize_webui_identity(data)
+        if safe is not None:
+            safe["webui_host"] = cand_url
+            safe["webui_host_source"] = "explicit"
+            return safe
+    return None
+
+
+def test_webui_password(password: str, host: str = "auto", *, timeout: float = 3.0) -> dict[str, Any]:
+    """Verify stock ZTE WebUI login password read-only using the exact shared `brom_backup.verify_zte_webui_login` logic."""
+    if password == "":
+        return {"ok": False, "reason": "empty", "message": "请先输入原厂管理后台密码（通常贴在机身背面或自己修改后的后台登录密码）。"}
+
+    _, normalize_fn, _, _, verify_fn, _ = _import_brom_webui_helpers()
+    raw_host = (host or "").strip() or "auto"
+    try:
+        norm_host = normalize_fn(raw_host)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "reason": "invalid_host",
+            "message": f"原厂后台地址格式无效：{exc}（可留空或填 auto 自动识别，或填写如 192.168.10.1:8080）。",
+        }
+
+    # Pass raw validated host so bare IPs (e.g. "192.168.10.1") preserve :8080 -> :80 retry in verify_zte_webui_login.
+    res = verify_fn(password, host=raw_host, timeout=timeout)
+    used_host = str(res.get("resolved_host") or (norm_host if norm_host != "auto" else "http://192.168.0.1:8080")).rstrip("/")
     if res.get("ok"):
         safe = _sanitize_webui_identity(res) or {"model_name": "MU3356", "cr_version": ""}
         return {
             "ok": True,
+            "resolved_host": used_host,
             "model_name": safe["model_name"],
             "cr_version": safe["cr_version"],
-            "message": f"原厂后台密码验证通过！（机型：{safe['model_name'] or 'MU3356'}，固件：{safe['cr_version']}）",
+            "message": f"原厂后台密码验证通过！（地址：{used_host}，机型：{safe['model_name'] or 'MU3356'}，固件：{safe['cr_version']}）",
         }
     reason = res.get("reason", "unknown")
+    if reason == "wrong_model":
+        return {
+            "ok": False,
+            "reason": "wrong_model",
+            "resolved_host": used_host,
+            "message": f"安全拦截：{used_host} 返回机型为 {res.get('model_name') or '未知'}（非 F50 Pro / MU3356），已拒绝提交密码。",
+        }
+    if reason == "ambiguous_multiple_devices":
+        return {
+            "ok": False,
+            "reason": "ambiguous_multiple_devices",
+            "resolved_host": used_host,
+            "message": f"检测到多个中兴管理后台同时在线，请在上方手动指定目标 F50 Pro IP 后再验证：{res.get('detail', '')}",
+        }
     if reason == "unreachable":
         return {
             "ok": False,
             "reason": "unreachable",
-            "message": f"无法连接原厂管理后台 {host.rstrip('/')}（请确认 F50 Pro 已开机插线且在原厂安卓系统）：{res.get('detail', '')}",
+            "resolved_host": used_host,
+            "message": (
+                f"无法连接原厂管理后台 {used_host}（请确认 F50 Pro 已开机插线且在原厂安卓系统；"
+                f"如已修改过后台 IP 且未自动识别，请在上方手动填入实际后台地址）：{res.get('detail', '')}"
+            ),
         }
     if reason == "wrong_password":
         return {
             "ok": False,
             "reason": "wrong_password",
-            "message": f"原厂后台密码错误（result={res.get('result_code', '')}）。请核对机身背面密码或先在浏览器打开 {host.rstrip('/')} 确认登录密码。",
+            "resolved_host": used_host,
+            "message": f"原厂后台密码错误（{used_host}，result={res.get('result_code', '')}）。请核对机身背面密码或修改后的现用密码。",
         }
     return {
         "ok": False,
         "reason": str(reason),
-        "message": f"原厂后台验证异常：{res.get('detail', reason)}",
+        "resolved_host": used_host,
+        "message": f"原厂后台验证异常（{used_host}）：{res.get('detail', reason)}",
     }
 
 
@@ -559,6 +643,8 @@ def parse_pnp_usb_devices(
                 }
             )
         safe_web = _sanitize_webui_identity(webui_info)
+        detected_host = str((webui_info or {}).get("webui_host") or "")
+        detected_src = str((webui_info or {}).get("webui_host_source") or "")
         model = str((safe_web or {}).get("model_name") or "")
         ver = str((safe_web or {}).get("cr_version") or "")
         if model and model.upper() != "MU3356":
@@ -574,16 +660,23 @@ def parse_pnp_usb_devices(
                 {
                     "code": "WEBUI_NOT_REACHABLE_YET",
                     "severity": "warn",
-                    "message": "已检测到 USB 设备 19D2:0246，但暂未连上 192.168.0.1:8080（若刚通电请等待约 20 秒，或检查代理软件/VPN 是否拦截了 192.168.0.1）。",
+                    "message": (
+                        "已检测到 USB 设备 19D2:0246，但暂未连上原厂管理后台"
+                        "（若刚通电请等待约 20 秒；若你修改过原厂后台 IP 且未自动识别，可在「② 方案与密码设置」手动填入实际 IP；"
+                        "同时检查代理软件/VPN 是否拦截局域网地址）。"
+                    ),
                 }
             )
-        label = f"已连接：F50 Pro 原厂安卓 ({model or 'MU3356'}{' · ' + ver if ver else ''})"
+        host_suffix = f" · {detected_host}" if detected_host else ""
+        label = f"已连接：F50 Pro 原厂安卓 ({model or 'MU3356'}{' · ' + ver if ver else ''}{host_suffix})"
         return {
             "state": "stock_android",
             "query_ok": query_ok,
             "present_modes": present_modes,
             "label": label,
             "webui_info": safe_web,
+            "webui_host": detected_host,
+            "webui_host_source": detected_src,
             "device_count": len(stock_devs),
             "error_codes": sorted({d["error_code"] for d in stock_devs if d["error_code"] != 0}),
             "issues": issues,
@@ -608,7 +701,7 @@ def parse_pnp_usb_devices(
     }
 
 
-def detect_usb_device_state(*, probe_network: bool = True) -> dict[str, Any]:
+def detect_usb_device_state(*, probe_network: bool = True, webui_host: str = "auto") -> dict[str, Any]:
     """Live Windows USB PnP + optional WebUI/SSH radar for F50 Pro (tracks query_ok fail-closed)."""
     devices: list[dict[str, Any]] = []
     query_ok = True
@@ -636,7 +729,7 @@ def detect_usb_device_state(*, probe_network: bool = True) -> dict[str, Any]:
         has_stock = any("VID_19D2" in str(d.get("PNPDeviceID") or d.get("InstanceId") or "").upper() for d in devices)
         has_ow = any("VID_1D6B&PID_0104" in str(d.get("PNPDeviceID") or d.get("InstanceId") or "").upper() for d in devices)
         if has_stock:
-            webui_info = probe_zte_webui_identity()
+            webui_info = probe_zte_webui_identity(host=webui_host)
         if has_ow:
             try:
                 with socket.create_connection(("192.168.77.1", 22), timeout=0.6):
@@ -689,6 +782,7 @@ def repair_usb_network_via_worker(
     snapshot_path: Path | None = None,
     usb_state: dict[str, Any] | None = None,
     probe_openwrt_mgmt_fn: Callable[[], bool] | None = None,
+    webui_host: str = "auto",
 ) -> dict[str, Any]:
     """Mode-aware USB network repair via isolated worker subprocess with nested-JSON parsing & strict postconditions."""
     notes: list[str] = []
@@ -707,12 +801,13 @@ def repair_usb_network_via_worker(
         except Exception as exc:
             notes.append(f"pnputil scan error: {exc}")
 
-    cur = usb_state if usb_state is not None else detect_usb_device_state(probe_network=True)
+    cur = usb_state if usb_state is not None else detect_usb_device_state(probe_network=True, webui_host=webui_host)
     state = cur.get("state")
 
     if state == "stock_android":
         has_err = any(i.get("code") == "STOCK_RNDIS_DRIVER_ERROR" for i in (cur.get("issues") or []))
         web = cur.get("webui_info") or {}
+        used_host = str(cur.get("webui_host") or (webui_host if webui_host != "auto" else "原厂管理后台"))
         model_ok = str(web.get("model_name") or "").upper() == "MU3356"
         rc_aud, out_aud = run_host_net_fn(["audit", "--include-zte-android"])
         aud_json = extract_last_json_object(out_aud) or {}
@@ -733,18 +828,20 @@ def repair_usb_network_via_worker(
             return {
                 "ok": True,
                 "mode": "stock_android",
+                "webui_host": used_host,
                 "correlated_stock_adapters": len(stock_up),
                 "notes": notes,
-                "message": "原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已关联在线且 192.168.0.1:8080 后台与路由审计通过。",
+                "message": f"原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已关联在线且 {used_host} 后台与路由审计通过。",
             }
         return {
             "ok": False,
             "mode": "stock_android",
+            "webui_host": used_host,
             "correlated_stock_adapters": len(stock_up),
             "notes": notes,
             "error": (
-                "原厂 19D2:0246 网卡关联、192.168.0.1:8080 后台（MU3356）或路由审计尚未全部就绪。"
-                "请更换主板后置 USB 口/数据线，或在设备管理器中将其更新为「Microsoft -> 基于远程 NDIS 的 Internet 共享设备」。"
+                f"原厂 19D2:0246 网卡关联、{used_host} 后台（MU3356）或路由审计尚未全部就绪。"
+                "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，或在设备管理器中更新为「Microsoft -> 基于远程 NDIS 的 Internet 共享设备」。"
             ),
         }
 
@@ -855,27 +952,46 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         return {
             "code": "WEBUI_BAD_PASSWORD",
             "title": "原厂管理后台密码错误",
-            "cause": "填写的 WebUI 密码被 192.168.0.1:8080 拒绝登录，脚本无法自动发重启指令进入下载模式。",
+            "cause": "填写的 WebUI 密码被原厂管理后台拒绝登录，脚本无法自动发重启指令进入下载模式。",
             "steps": [
-                "核对 F50 Pro 机身背面贴纸上的默认管理员密码，或你自己在浏览器里改过的密码。",
+                "核对 F50 Pro 机身背面贴纸上的默认管理员密码，或你自己在浏览器里改过的现用密码。",
+                "如改过后台 IP，请确认「原厂后台地址」填写正确（或留空/auto 自动识别）。",
                 "先点击密码框旁的「立即验证密码」按钮确认通过，再重新开始。",
             ],
             "fix_action": "focus_webui_password",
             "fix_label": "去核对并验证原厂密码",
         }
 
-    if "stock webui unreachable" in low or ("192.168.0.1:8080" in low and ("unreachable" in low or "timed out" in low or "refused" in low)):
+    if (
+        "stock webui unreachable" in low
+        or "invalid webui host" in low
+        or (":8080" in low and ("unreachable" in low or "timed out" in low or "refused" in low))
+    ):
         return {
             "code": "WEBUI_UNREACHABLE",
-            "title": "无法连接 F50 Pro 原厂后台 (192.168.0.1:8080)",
-            "cause": "电脑未识别到 F50 Pro 的 RNDIS USB 网卡，或数据线仅支持充电，或本机 VPN/代理软件拦截了局域网地址。",
+            "title": "无法连接 F50 Pro 原厂管理后台",
+            "cause": "电脑未识别到 F50 Pro 的 RNDIS USB 网卡，或修改过原厂后台 IP 未匹配，或数据线仅支持充电，或本机 VPN/代理软件拦截了局域网地址。",
             "steps": [
-                "换一根确认能给手机传数据的 USB-A 转 Type-C 线，直插台式机主板后置 USB 口。",
-                "点击下方「一键修复 USB 网卡」刷新设备管理器并复核 192.168.0.1:8080 连通性。",
-                "如电脑开着 Clash TUN / 全局 VPN，请先临时关闭后再重试。",
+                "如果改过 F50 Pro 原厂 IP（不再是 192.168.0.1），请切到「② 方案与密码设置」点击「自动探测 IP」或直接填入实际地址（如 192.168.10.1:8080）。",
+                "换一根确认能给手机传数据的 USB-A/双 C 数据线，直插台式机主板后置 USB 口。",
+                "点击下方「一键修复 USB 网卡」刷新设备管理器，并临时关闭 Clash TUN / 全局 VPN 后重试。",
             ],
             "fix_action": "repair_usb_network",
             "fix_label": "一键扫描并修复 USB 网卡",
+        }
+
+    if re.search(r"(?:\b0x8b\b.*\bwrong mode\b|\bwrong mode\b.*\b0x8b\b|(?:fdl|bsl|spd_dump)[^\n]*\b0x8b\b|\bwrong mode\b)", low):
+        return {
+            "code": "FDL2_STUCK_0X8B",
+            "title": "设备停留在 FDL2 状态（0x8b wrong mode），需拔线断电重启",
+            "cause": "上一次刷机/备份中途失败或退出时设备常驻在 FDL2 状态，F50 Pro 持续通电无法从头重新握手 SPRD4/BROM。",
+            "steps": [
+                "彻底拔掉 F50 Pro 的 USB 数据线，完全断电等待 5 秒以上。",
+                "重新直插电脑主板后置 USB 口，等待约 20 秒待顶部雷达识别回设备。",
+                "再重新执行原操作（不会覆盖已校验好的备份）。",
+            ],
+            "fix_action": "refresh_radar",
+            "fix_label": "断电重插后刷新设备状态",
         }
 
     if any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
@@ -885,7 +1001,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "常见原因：① 展锐 WinUSB 驱动未装或被旧串口驱动 (SPRD U2S Diag) 抢占；② 数据线/USB 口不稳定；③ 设备没有触发重启。",
             "steps": [
                 "先点下方「一键安装/修复展锐驱动」确保 1782:4D00 与 1782:4D03 已预装 WinUSB。",
-                "确认能打开 http://192.168.0.1:8080 且原厂密码验证通过；换主板后置 USB 口重试。",
+                "在「② 方案与密码设置」确认原厂后台地址（自动识别或手动 IP）与密码验证通过；换主板后置 USB 口重试。",
                 "如曾装过老版展锐串口驱动，设备重启进下载口时需在设备管理器卸载 SPRD U2S Diag 或用 Zadig 替换为 WinUSB。",
             ],
             "fix_action": "install_drivers",
@@ -918,10 +1034,10 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         return {
             "code": "FLASH_SAFE_STOP",
             "title": "刷写/读回校验中途安全暂停（未切槽、未盲目重启）",
-            "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓 _a 槽通常完好无损！",
+            "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓活动槽位通常完好无损！",
             "steps": [
                 "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
-                "排查完线材后可先重新核对干跑预览再重试，或使用「受控切回原厂安卓 (_a)」安全回退。",
+                "排查完线材后可先重新核对干跑预览再重试，或到「④ 刷后体检与受控回退」执行受控切回原厂安卓。",
             ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",

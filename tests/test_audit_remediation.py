@@ -1749,6 +1749,8 @@ def test_wifi_repeater_assets_hardening_and_provision_upload() -> None:
     assert "chmod 600" not in sh_txt  # hostapd runs as ujail -U network -G network
     assert "if (!found && iface" in sh_txt  # BusyBox awk runs END even after exit
     assert "/sys/class/ieee80211/phy0/macaddress" in sh_txt  # dynamic per-device MAC
+    assert "iface_mac()" in sh_txt and 'collides with STA' in sh_txt  # live STA vs AP MAC collision guard
+    assert 'type __ap addr "$want_mac"' in sh_txt  # explicit non-colliding AP MAC binding on aicwf_sdio
     assert "[ ! -d /sys/class/ieee80211/phy0 ]" in sh_txt  # cold-boot SDIO probe guard
     # Functions called from cmd_watchdog must return, never exit the daemon
     for fn_name in ("cmd_ensure_ap()", "cmd_fallback_ap()"):
@@ -1896,10 +1898,10 @@ def test_win64_unisoc_driver_all_flag_and_doc_sync(tmp_path: Path) -> None:
         assert r3["packs"]["host_tools_win64"]["status"] == "cached"
         assert b"--force --all" in bat_path.read_bytes()
 
-    # 3. Docs and bootstrap.ps1 stay aligned on v1.1.4 + --force --all
+    # 3. Docs and bootstrap.ps1 stay aligned on v1.1.5 + --force --all
     for rel in ("scripts/bootstrap.ps1", "docs/beginner-guide.md", "docs/recovery-and-safety.md", "AGENT-FLASH.md"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "--force --all" in txt, f"{rel} missing --force --all"
     for rel in ("README.md", "AGENT-FLASH.md", "docs/beginner-guide.md"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "--branch v1.1.4" in txt, f"{rel} not updated to --branch v1.1.4"
+        assert "--branch v1.1.5" in txt, f"{rel} not updated to --branch v1.1.5"

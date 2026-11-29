@@ -1308,20 +1308,27 @@ def verify_target_identity_with_runner(
             raise RuntimeError(f"Target unit_identity_sha256 mismatch on {context_label}")
 
     fw = identity.get("firmware_build") or {}
-    expected_vb_sha = fw.get("vendor_boot_a_sha256")
-    if expected_vb_sha:
-        bdir = plan.get("backup_dir")
-        vb_file = (Path(bdir) / "vendor_boot_a") if bdir else None
-        vb_sz = int(fw["vendor_boot_a_size_bytes"]) if fw.get("vendor_boot_a_size_bytes") else (
-            vb_file.stat().st_size if (vb_file and vb_file.is_file()) else 0
+    android_slot = str(plan.get("android_slot") or identity.get("android_slot") or fw.get("android_slot") or "a").lower()
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot in plan/identity: {android_slot!r}")
+    vb_part = "vendor_boot_a" if android_slot == "a" else "vendor_boot_b"
+    expected_vb_sha = fw.get(f"{vb_part}_sha256")
+    if not expected_vb_sha:
+        raise RuntimeError(
+            f"flash_plan.json device_identity.firmware_build is missing required {vb_part}_sha256 digest"
         )
-        if vb_sz <= 0:
-            raise RuntimeError(
-                "Unable to verify target vendor_boot_a firmware build digest: missing vendor_boot_a size in plan/backup_dir"
-            )
-        vb_out = str(exec_cmd(f"head -c {vb_sz} /dev/block/by-name/vendor_boot_a | sha256sum | cut -d' ' -f1") or "")
-        if _extract_hex64(vb_out) != str(expected_vb_sha).lower():
-            raise RuntimeError(f"Target vendor_boot_a firmware build digest mismatch on {context_label}")
+    bdir = plan.get("backup_dir")
+    vb_file = (Path(bdir) / vb_part) if bdir else None
+    vb_sz = int(fw[f"{vb_part}_size_bytes"]) if fw.get(f"{vb_part}_size_bytes") else (
+        vb_file.stat().st_size if (vb_file and vb_file.is_file()) else 0
+    )
+    if vb_sz <= 0:
+        raise RuntimeError(
+            f"Unable to verify target {vb_part} firmware build digest: missing {vb_part} size in plan/backup_dir"
+        )
+    vb_out = str(exec_cmd(f"head -c {vb_sz} /dev/block/by-name/{vb_part} | sha256sum | cut -d' ' -f1") or "")
+    if _extract_hex64(vb_out) != str(expected_vb_sha).lower():
+        raise RuntimeError(f"Target {vb_part} firmware build digest mismatch on {context_label}")
 
     return {
         "verified": True,
@@ -1632,17 +1639,21 @@ def provision_openwrt(
             if wifi_targets:
                 cred_path = str(wifi_targets[0])
 
-        # Confirm permanent boot to OpenWrt _b and snapshot exact verified BCAB block
+        # Confirm permanent boot to OpenWrt (slot _b or _a) and snapshot exact verified BCAB block
+        expected_ow_slot = str((plan_obj or {}).get("openwrt_slot") or "b")
+        expected_ow_suffix = f"_{expected_ow_slot}"
         ssh_run(ssh, "/opt/mu300/bin/mu300-next-boot linux")
         ssh_run(ssh, "dd if=/dev/block/by-name/misc bs=1 skip=2048 count=32 of=/tmp/known-good-b-bcab.bin 2>/dev/null")
         bc_bytes = sftp_get_bytes(sftp, "/tmp/known-good-b-bcab.bin")
         bc_info = parse_boot_control(b"\x00" * 2048 + bc_bytes)
-        if bc_info["suffix"] != "_b":
-            raise RuntimeError(f"Expected suffix=_b after mu300-next-boot linux, got {bc_info}")
+        if bc_info["suffix"] != expected_ow_suffix:
+            raise RuntimeError(f"Expected suffix={expected_ow_suffix} after mu300-next-boot linux, got {bc_info}")
 
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "known-good-b-bcab.bin").write_bytes(bc_bytes)
+            (out_dir / f"known-good-{expected_ow_slot}-bcab.bin").write_bytes(bc_bytes)
+            if expected_ow_slot != "b":
+                (out_dir / "known-good-openwrt-bcab.bin").write_bytes(bc_bytes)
 
         if reboot_after:
             ssh_run(ssh, "sync && reboot", check=False, timeout=5)

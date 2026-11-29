@@ -23,11 +23,11 @@ Designed for **one-click per-OS selective download & deployment** and **autonomo
 
 ## Verification & Release Readiness Status (Honest Scope: 4 Tiers Separated)
 
-> **Important integrity notice**: [assets/release-manifest.json](assets/release-manifest.json) verifies **SHA-256 file integrity** against this repository's manifest, **not** cryptographic publisher signatures (GPG / Cosign / GitHub Attestation). For reproducible flashing, clone an **explicit Release tag or commit SHA** (target release tag: **`v1.1.4`**; `v1.1.0` binary packs remain frozen and intact).
+> **Important integrity notice**: [assets/release-manifest.json](assets/release-manifest.json) verifies **SHA-256 file integrity** against this repository's manifest, **not** cryptographic publisher signatures (GPG / Cosign / GitHub Attestation). For reproducible flashing, clone an **explicit Release tag or commit SHA** (target release tag: **`v1.1.5`**; `v1.1.0` binary packs remain frozen and intact).
 
 | Scope | Compilation / Packaging | Host CLI / Unit & Fault Tests | Live USB Comm | End-to-End Hardware | Notes / Explicit Limits |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Pure-Python builder, GUI Flasher & safety guards (`v1.1.4`)** | `PASS` | `PASS` (full `pytest` fault + audit + GUI + sanitization suite) | `N/A` *(offline)* | `UNVERIFIED` *(clean Win10/11 standard-user UAC, live B28/B15 USB flash/rollback & target ucode runtime pending)* | Portable Windows GUI `F50Pro-Flasher-win64.zip` anchors startup to immutable bundled kit, enforces direct-GitHub digests + protocol/25.12.5 policy gates, binds native tool launch to manifest zip SHA-256, requires dry-run `plan_sha256` approval, generates unique per-device Wi-Fi & root keys via `--secrets-stdin`, enforces controlled `rollback-a` with write-before & `reset_sent` checks, locks flash window with bounded worker exception/timeout handling, and exports allowlist-only structured diagnostics. |
+| **Pure-Python builder, GUI Flasher & safety guards (`v1.1.5`)** | `PASS` | `PASS` (full `pytest` fault + audit + GUI + sanitization suite) | `N/A` *(offline)* | `UNVERIFIED` *(clean Win10/11 standard-user UAC, live B28/B15 USB flash/rollback, symmetric post-OTA `_b`-Android/`_a`-OpenWrt & target ucode runtime pending)* | Portable Windows GUI `F50Pro-Flasher-win64.zip` anchors startup to immutable bundled kit, enforces direct-GitHub digests + protocol/25.12.5 policy gates, auto-discovers custom stock WebUI IPs from `VID_19D2` gateway (plus editable GUI URL), detects post-OTA active Android slot (`_a` or `_b`) to avoid overwriting live Android and symmetrically retargets OpenWrt `initramfs` for slot `_a`, adds `0x8b wrong mode` FDL2 diagnostics, binds native tool launch to manifest zip SHA-256, requires dry-run `plan_sha256` approval, generates unique per-device Wi-Fi & root keys via `--secrets-stdin`, and exports allowlist-only structured diagnostics. |
 | **Windows x64 host toolkit (`v1.1.0` + P0)** | `PASS` | `PASS` (`win32` + CI `windows-latest`) | `PASS` *(upstream WinUSB)* | **`B28` VERIFIED *(upstream)*** / `UNVERIFIED` *(this CLI)* | Upstream `B28` verified full `_a`+`_b`+`5G NR SA`+Wi-Fi 6+OpenClash+5s roundtrip; refactored `kit.py` CLI awaiting authorized pilot. |
 | **`B15` (`board_id=1`, Built-in Dual eSIM)** | `PASS` *(image build parity)* | `PASS` *(DTB & offset fixture)* | `PASS` *(upstream dump)* | `PARTIAL` *(dual-boot roundtrip verified upstream)* | Upstream installed & roundtrip-switched `_b <-> _a`; **paid eSIM cellular WAN intentionally NOT tested per user decision (non-blocker)**. |
 | **Linux `x86_64` host** | `PASS` | `PASS` (CI `ubuntu-latest`) | `UNVERIFIED` *(live USB)* | `UNVERIFIED` | CI verifies `bootstrap.sh`, `preflight --strict`, offline `plan`, `spd_dump -h`, and `adb version`; physical USB flash/NCM isolation awaits live run. |
@@ -87,8 +87,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.1.4 (never mutable main for flashing); v1.1.0 binary packs remain frozen
-git clone --branch v1.1.4 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.1.5 (never mutable main for flashing); v1.1.0 binary packs remain frozen
+git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
@@ -96,8 +96,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.1.4, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.1.4 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.1.5, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```

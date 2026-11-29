@@ -19,7 +19,7 @@ exec >> "$LOG" 2>&1
 
 SLOT=$(getprop ro.boot.slot_suffix)
 echo "stage=start slot=${SLOT:-unset} magisk=$MAGISK"
-[ "$SLOT" = "_a" ] || exit 1
+[ "$SLOT" = "__ANDROID_SLOT_SUFFIX__" ] || exit 1
 [ -d /data/misc ] || exit 1
 
 mkdir -p /data/adb/magisk

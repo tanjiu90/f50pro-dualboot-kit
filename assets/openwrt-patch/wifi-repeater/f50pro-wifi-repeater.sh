@@ -13,14 +13,28 @@ log_msg() {
     logger -t f50pro-repeater "$1" 2>/dev/null || true
 }
 
+iface_mac() {
+    local dev="$1"
+    [ -n "$dev" ] && [ -r "/sys/class/net/$dev/address" ] || return 0
+    tr '[:upper:]' '[:lower:]' < "/sys/class/net/$dev/address" 2>/dev/null | tr -d ' \n\r'
+}
+
 get_macs() {
-    STA_MAC="$(tr '[:upper:]' '[:lower:]' < /sys/class/ieee80211/phy0/macaddress 2>/dev/null | tr -d ' \n\r')"
-    [ -n "$STA_MAC" ] || STA_MAC="02:f5:00:00:00:01"
-    local prefix last last_dec
+    local base_mac live_sta_dev live_sta_mac prefix last last_dec
+    base_mac="$(tr '[:upper:]' '[:lower:]' < /sys/class/ieee80211/phy0/macaddress 2>/dev/null | tr -d ' \n\r')"
+    [ -n "$base_mac" ] || base_mac="02:f5:00:00:00:01"
+    live_sta_dev="$(get_sta_iface_dev)"
+    live_sta_mac=""
+    [ -n "$live_sta_dev" ] && live_sta_mac="$(iface_mac "$live_sta_dev")"
+    STA_MAC="${live_sta_mac:-$base_mac}"
     prefix="${STA_MAC%:*}"
     last="${STA_MAC##*:}"
     last_dec=$((0x$last ^ 1))
     AP_MAC="$(printf '%s:%02x' "$prefix" "$last_dec")"
+    if [ -n "$live_sta_mac" ] && [ "$AP_MAC" = "$live_sta_mac" ]; then
+        last_dec=$((0x$last ^ 2))
+        AP_MAC="$(printf '%s:%02x' "$prefix" "$last_dec")"
+    fi
 }
 
 acquire_lock() {
@@ -230,8 +244,25 @@ _apply_hostapd_conf() {
     [ -s "$HOSTAPD_OUT" ] || return 1
     ubus call hostapd config_set '{"phy":"phy0","config":"","prev_config":""}' >/dev/null 2>&1 || true
     sleep 1
+    local want_mac cur_ap_mac
+    want_mac="$(awk -F= '/^bssid=/{print tolower($2); exit}' "$HOSTAPD_OUT" 2>/dev/null | tr -d ' \n\r')"
+    cur_ap_mac="$(iface_mac phy0-ap0)"
+    if iw dev phy0-ap0 info >/dev/null 2>&1 && [ -n "$want_mac" ] && [ -n "$cur_ap_mac" ] && [ "$cur_ap_mac" != "$want_mac" ]; then
+        ip link set phy0-ap0 down 2>/dev/null || true
+        iw dev phy0-ap0 del 2>/dev/null || true
+        sleep 1
+    fi
     if ! iw dev phy0-ap0 info >/dev/null 2>&1; then
-        iw phy phy0 interface add phy0-ap0 type __ap >/dev/null 2>&1 || return 1
+        if [ -n "$want_mac" ] && iw phy phy0 interface add phy0-ap0 type __ap addr "$want_mac" >/dev/null 2>&1; then
+            :
+        else
+            iw phy phy0 interface add phy0-ap0 type __ap >/dev/null 2>&1 || return 1
+        fi
+    fi
+    cur_ap_mac="$(iface_mac phy0-ap0)"
+    if [ -n "$want_mac" ] && [ "$cur_ap_mac" != "$want_mac" ]; then
+        ip link set phy0-ap0 down 2>/dev/null || true
+        ip link set dev phy0-ap0 address "$want_mac" 2>/dev/null || true
     fi
     ubus call hostapd config_set "{\"phy\":\"phy0\",\"config\":\"$HOSTAPD_OUT\",\"prev_config\":\"\"}" >/dev/null 2>&1 || return 1
 
@@ -324,7 +355,12 @@ cmd_ensure_ap() {
     cur_ap="$(get_ap_iface_dev)"
     if [ -n "$cur_ap" ]; then
         cur_ch="$(ap_channel "$cur_ap")"
-        if [ -n "$cur_ch" ] && [ "$cur_ch" = "$ch" ]; then
+        local cur_sta_mac cur_ap_mac
+        cur_sta_mac="$(iface_mac "$sta_dev")"
+        cur_ap_mac="$(iface_mac "$cur_ap")"
+        if [ -n "$cur_sta_mac" ] && [ "$cur_ap_mac" = "$cur_sta_mac" ]; then
+            log_msg "WARN: AP $cur_ap MAC ($cur_ap_mac) collides with STA $sta_dev MAC; recreating AP with distinct MAC"
+        elif [ -n "$cur_ch" ] && [ "$cur_ch" = "$ch" ]; then
             if [ ! -e "/sys/class/net/br-lan/brif/$cur_ap" ]; then
                 ip link set "$cur_ap" master br-lan 2>/dev/null || true
             fi
@@ -508,11 +544,14 @@ cmd_watchdog() {
             fallback_secs=0
             retry_backoff=90
             if [ -n "$ap_sec" ]; then
-                local st_ch ap_ch
+                local st_ch ap_ch st_mac ap_mac
                 st_ch="$(sta_channel "$sta_dev")"
                 ap_ch=""
                 [ -n "$ap_dev" ] && ap_ch="$(ap_channel "$ap_dev")"
-                if [ -z "$ap_dev" ] || [ -z "$ap_ch" ] || [ "$ap_ch" != "$st_ch" ] || [ ! -e "/sys/class/net/br-lan/brif/$ap_dev" ]; then
+                st_mac="$(iface_mac "$sta_dev")"
+                ap_mac=""
+                [ -n "$ap_dev" ] && ap_mac="$(iface_mac "$ap_dev")"
+                if [ -z "$ap_dev" ] || [ -z "$ap_ch" ] || [ "$ap_ch" != "$st_ch" ] || [ ! -e "/sys/class/net/br-lan/brif/$ap_dev" ] || { [ -n "$st_mac" ] && [ "$ap_mac" = "$st_mac" ]; }; then
                     cmd_ensure_ap || true
                 else
                     write_state "repeater" "ok" "$sta_ssid" "$st_ch"

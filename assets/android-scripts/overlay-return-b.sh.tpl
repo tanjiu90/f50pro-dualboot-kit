@@ -2,7 +2,7 @@
 # Bounded 480s safety rollback to verified B bootloader_control block at misc+2048.
 [ "__ENABLE_RETURN_B_TIMER__" = "1" ] || exit 0
 [ -e /dev/.f50pro-return-timer-armed ] && exit 0
-[ "$(getprop ro.boot.slot_suffix)" = "_a" ] || exit 1
+[ "$(getprop ro.boot.slot_suffix)" = "__ANDROID_SLOT_SUFFIX__" ] || exit 1
 touch /dev/.f50pro-return-timer-armed
 TASK_DIR=${0%/*}
 KEEP=/data/local/tmp/f50pro-keep-android-test

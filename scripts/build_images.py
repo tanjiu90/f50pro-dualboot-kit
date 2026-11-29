@@ -23,12 +23,17 @@ from common import (
     REPO_ROOT,
     TRUSTOS_ORIG_OPCODE,
     TRUSTOS_PATCH_OPCODE,
+    allowed_brom_ops_for_slots,
+    bsp_sync_pairs,
+    build_slot_bcab_block,
     build_trial_bcab,
     decompress_lz4_legacy,
     dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
+    opposite_slot,
     parse_avb_footer,
+    parse_boot_control,
     parse_dhtb_header,
     parse_newc_cpio,
     parse_simghdr,
@@ -113,6 +118,70 @@ def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
     return text.replace("\r\n", "\n").encode("utf-8")
 
 
+def retarget_openwrt_initramfs_for_slots(
+    ramdisk_lz4: bytes,
+    *,
+    android_slot: str,
+    openwrt_slot: str,
+    stock_android_bcab: bytes | None = None,
+) -> bytes:
+    """Retarget OpenWrt initramfs slot metadata when installing OpenWrt into slot _a (post-OTA Android on _b).
+
+    When android_slot=='a' and openwrt_slot=='b', returns the upstream initramfs bytes unmodified.
+    When android_slot=='b' and openwrt_slot=='a', updates `/etc/mu300-android-slot` to 'b' and injects
+    `/etc/misc-bc-slot-b.bin` and `/etc/misc-bc-slot-a-trial.bin` so initramfs rescue/first-boot restore
+    and `/opt/mu300/bin/mu300-next-boot` operate symmetrically on Android=_b / OpenWrt=_a.
+    """
+    if android_slot not in ("a", "b") or openwrt_slot != opposite_slot(android_slot):
+        raise ValueError(f"Invalid slot pair for initramfs retargeting: android={android_slot!r}, openwrt={openwrt_slot!r}")
+    if android_slot == "a" and openwrt_slot == "b":
+        return ramdisk_lz4
+
+    raw_cpio = decompress_lz4_legacy(ramdisk_lz4)
+    entries = parse_newc_cpio(raw_cpio)
+    by_name = {e["name"]: dict(e) for e in entries}
+    if "etc/mu300-android-slot" not in by_name:
+        raise ValueError("Upstream OpenWrt initramfs missing etc/mu300-android-slot; cannot safely retarget for slot _a")
+
+    android_bcab: bytes | None = None
+    if stock_android_bcab is not None and len(stock_android_bcab) == 32:
+        try:
+            parsed_stock = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_android_bcab)
+            if parsed_stock.get("suffix") == "_b" and (parsed_stock.get("slots", {}).get("b") or {}).get("successful"):
+                android_bcab = stock_android_bcab
+        except Exception:
+            android_bcab = None
+    if android_bcab is None:
+        android_bcab = build_slot_bcab_block("b", trial=False)
+    # Derive slot _a trial block directly from the device's stock Android _b BCAB so header/verity/reserved bytes stay aligned.
+    linux_trial_bcab = build_trial_bcab(android_bcab, "a", tries=2)
+
+    by_name["etc/mu300-android-slot"]["data"] = b"b\n"
+    by_name["etc/misc-bc-slot-b.bin"] = {"name": "etc/misc-bc-slot-b.bin", "mode": 0o100644, "data": android_bcab}
+    by_name["etc/misc-bc-slot-a-trial.bin"] = {"name": "etc/misc-bc-slot-a-trial.bin", "mode": 0o100644, "data": linux_trial_bcab}
+
+    reordered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for orig in entries:
+        nm = orig["name"]
+        reordered.append(by_name[nm])
+        seen.add(nm)
+    for extra in ("etc/misc-bc-slot-b.bin", "etc/misc-bc-slot-a-trial.bin"):
+        if extra not in seen:
+            reordered.append(by_name[extra])
+
+    rebuilt = encode_lz4_legacy_stored(encode_newc_cpio(reordered))
+    # Roundtrip verify critical slot entries
+    chk = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(rebuilt))}
+    if chk.get("etc/mu300-android-slot") != b"b\n":
+        raise RuntimeError("Initramfs retarget verification failed: etc/mu300-android-slot != 'b'")
+    if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-b.bin"])["suffix"] != "_b":
+        raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-b.bin suffix != '_b'")
+    if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-a-trial.bin"])["suffix"] != "_a":
+        raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-a-trial.bin suffix != '_a'")
+    return rebuilt
+
+
 def build_magisk_init_boot_pure_python(
     *,
     stock_init_boot: bytes,
@@ -123,8 +192,12 @@ def build_magisk_init_boot_pure_python(
     enable_return_b_timer: bool,
     env_dir: Path,
     rollback_token: str | None = None,
+    android_slot: str = "a",
 ) -> tuple[bytes, dict[str, Any]]:
-    """Patch init_boot_a with Magisk 28103 overlay cleanly using stdlib Python + AVB0 preservation."""
+    """Patch stock Android init_boot (slot _a or _b) with Magisk 28103 overlay cleanly using stdlib Python + AVB0 preservation."""
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot {android_slot!r}")
+    android_slot_suffix = f"_{android_slot}"
     page = 4096
     k_sz = struct.unpack_from("<I", stock_init_boot, 8)[0]
     r_sz = struct.unpack_from("<I", stock_init_boot, 12)[0]
@@ -150,7 +223,10 @@ def build_magisk_init_boot_pure_python(
 
     scripts_dir = ASSETS_DIR / "android-scripts"
     rc_bytes = _render_template(scripts_dir / "overlay-root.rc", {})
-    onboot_bytes = _render_template(scripts_dir / "overlay-onboot.sh.tpl", {"__USB_MODE__": usb_mode})
+    onboot_bytes = _render_template(
+        scripts_dir / "overlay-onboot.sh.tpl",
+        {"__USB_MODE__": usb_mode, "__ANDROID_SLOT_SUFFIX__": android_slot_suffix},
+    )
     effective_token = (
         (rollback_token if rollback_token is not None else secrets.token_hex(16))
         if enable_return_b_timer
@@ -161,6 +237,7 @@ def build_magisk_init_boot_pure_python(
         {
             "__ENABLE_RETURN_B_TIMER__": "1" if enable_return_b_timer else "0",
             "__ROLLBACK_TOKEN__": effective_token,
+            "__ANDROID_SLOT_SUFFIX__": android_slot_suffix,
         },
     )
 
@@ -258,8 +335,9 @@ def build_profile(
     board_id: str | None = None,
     usb_topology: dict[str, Any] | None = None,
     rollback_token: str | None = None,
+    android_slot: str = "auto",
 ) -> dict[str, Any]:
-    """Assemble offline images and strict target-bound flash_plan.json for the selected profile."""
+    """Assemble offline images and strict target-bound flash_plan.json for the selected profile (symmetric A/B aware)."""
     if profile_id not in PROFILES:
         raise ValueError(f"Unknown profile {profile_id!r}; expected one of {list(PROFILES)}")
     profile = PROFILES[profile_id]
@@ -269,6 +347,20 @@ def build_profile(
         board_id=board_id,
         usb_topology=usb_topology,
     )
+
+    detected_android_slot = str(hw["android_slot"])
+    if android_slot == "auto":
+        effective_android_slot = detected_android_slot
+    elif android_slot in ("a", "b"):
+        if android_slot != detected_android_slot:
+            raise ValueError(
+                f"Refusing to override android_slot={android_slot!r} against live backup misc active slot "
+                f"'_{detected_android_slot}' (would risk overwriting the currently running Android OS slot)."
+            )
+        effective_android_slot = android_slot
+    else:
+        raise ValueError(f"Invalid android_slot {android_slot!r}; expected 'auto', 'a', or 'b'")
+    effective_openwrt_slot = opposite_slot(effective_android_slot)
 
     stage3 = out_dir / "stage3"
     stage3.mkdir(parents=True, exist_ok=True)
@@ -282,23 +374,35 @@ def build_profile(
 
         gpt_caps = parse_partition_xml(xml_path)
 
-    sml_a = (backup_dir / "sml_a").read_bytes()
-    tos_a = (backup_dir / "trustos_a").read_bytes()
+    sml_src_part = f"sml_{effective_android_slot}"
+    tos_src_part = f"trustos_{effective_android_slot}"
+    tos_ow_part = f"trustos_{effective_openwrt_slot}"
+    boot_src_part = f"boot_{effective_android_slot}"
+    boot_ow_part = f"boot_{effective_openwrt_slot}"
+    vb_src_part = f"vendor_boot_{effective_android_slot}"
+    vb_ow_part = f"vendor_boot_{effective_openwrt_slot}"
+    ib_src_part = f"init_boot_{effective_android_slot}"
+    ib_ow_part = f"init_boot_{effective_openwrt_slot}"
+
+    sml_src = (backup_dir / sml_src_part).read_bytes()
+    tos_src = (backup_dir / tos_src_part).read_bytes()
     # Use real GPT partition capacity rather than spd_dump's potentially trimmed dump size (e.g. post-OTA).
-    tos_b_cap = gpt_caps.get("trustos_b") or (backup_dir / "trustos_b").stat().st_size
-    tos_a_cap = gpt_caps.get("trustos_a") or (backup_dir / "trustos_a").stat().st_size
+    tos_ow_cap = gpt_caps.get(tos_ow_part) or (backup_dir / tos_ow_part).stat().st_size
+    tos_and_cap = gpt_caps.get(tos_src_part) or (backup_dir / tos_src_part).stat().st_size
     if profile["openwrt"] and profile["android_root"]:
-        tos_cap = min(tos_b_cap, tos_a_cap)
+        tos_cap = min(tos_ow_cap, tos_and_cap)
     elif profile["android_root"]:
-        tos_cap = tos_a_cap
+        tos_cap = tos_and_cap
     else:
-        tos_cap = tos_b_cap
+        tos_cap = tos_ow_cap
     tos_noavb = derive_own_trustos_noavb(
-        sml_a, tos_a, hw["trustos_a"]["patch_code_offset"], pad_to_size=tos_cap
+        sml_src, tos_src, hw["trustos_active"]["patch_code_offset"], pad_to_size=tos_cap
     )
     tos_path = stage3 / "trustos_noavb.img"
     tos_path.write_bytes(tos_noavb)
 
+    rollback_path: Path | None = None
+    initramfs_retargeted = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
@@ -308,7 +412,7 @@ def build_profile(
             if not req.is_file():
                 raise FileNotFoundError(f"Missing OpenWrt base asset: {req}. Run fetch_assets.py first.")
 
-        for src_p, dst_p in BSP_SYNC_PAIRS_F50PRO:
+        for src_p, dst_p in bsp_sync_pairs(effective_android_slot, effective_openwrt_slot):
             sf = backup_dir / src_p
             df = backup_dir / dst_p
             if not sf.is_file() or not df.is_file():
@@ -320,44 +424,55 @@ def build_profile(
                 )
             ops.append(_op(dst_p, sf, backup_dir=backup_dir))
 
-        ops.append(_op("trustos_b", tos_path, backup_dir=backup_dir))
+        ops.append(_op(tos_ow_part, tos_path, backup_dir=backup_dir))
 
-        boot_b, _ = repack_boot_v4_with_avb(
-            (backup_dir / "boot_a").read_bytes(),
+        misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+        ram_bytes = retarget_openwrt_initramfs_for_slots(
+            ram_path.read_bytes(),
+            android_slot=effective_android_slot,
+            openwrt_slot=effective_openwrt_slot,
+            stock_android_bcab=misc_live,
+        )
+        initramfs_retargeted = effective_openwrt_slot == "a"
+        if initramfs_retargeted:
+            (stage3 / "initramfs-retargeted-slot-a.cpio.lz4").write_bytes(ram_bytes)
+
+        boot_ow, _ = repack_boot_v4_with_avb(
+            (backup_dir / boot_src_part).read_bytes(),
             kernel=k_path.read_bytes(),
-            ramdisk=ram_path.read_bytes(),
+            ramdisk=ram_bytes,
         )
-        hdr_b = bytearray(boot_b)
-        hdr_b[44:1580] = b"loglevel=5\x00".ljust(1536, b"\x00")
-        struct.pack_into("<I", hdr_b, 1580, 0)
-        boot_b_path = stage3 / "boot_b.6.12.94.img"
-        boot_b_path.write_bytes(bytes(hdr_b))
-        ops.append(_op("boot_b", boot_b_path, backup_dir=backup_dir))
+        hdr_ow = bytearray(boot_ow)
+        hdr_ow[44:1580] = b"loglevel=5\x00".ljust(1536, b"\x00")
+        struct.pack_into("<I", hdr_ow, 1580, 0)
+        boot_ow_path = stage3 / f"{boot_ow_part}.6.12.94.img"
+        boot_ow_path.write_bytes(bytes(hdr_ow))
+        ops.append(_op(boot_ow_part, boot_ow_path, backup_dir=backup_dir))
 
-        vb_b, _ = repack_vendor_boot_v4(
-            (backup_dir / "vendor_boot_a").read_bytes(),
+        vb_ow, _ = repack_vendor_boot_v4(
+            (backup_dir / vb_src_part).read_bytes(),
             F50PRO_VENDOR_BOOT_EXTRA_ARGS,
-            expected_dtb_sha256=hw["vendor_boot_a"]["dtb_sha256"],
-            ramdisk=ram_path.read_bytes(),
+            expected_dtb_sha256=hw["vendor_boot_active"]["dtb_sha256"],
+            ramdisk=ram_bytes,
         )
-        vb_b_path = stage3 / "vendor_boot_b.6.12.94.img"
-        vb_b_path.write_bytes(vb_b)
-        ops.append(_op("vendor_boot_b", vb_b_path, backup_dir=backup_dir))
+        vb_ow_path = stage3 / f"{vb_ow_part}.6.12.94.img"
+        vb_ow_path.write_bytes(vb_ow)
+        ops.append(_op(vb_ow_part, vb_ow_path, backup_dir=backup_dir))
 
         ops.append(_op("fulldumpdb", rootfs_path, backup_dir=backup_dir))
 
         empty_ram = encode_lz4_legacy_stored(encode_newc_cpio([]))
-        ib_b, _ = repack_boot_v4_with_avb((backup_dir / "init_boot_a").read_bytes(), ramdisk=empty_ram)
-        ib_b_path = stage3 / "init_boot_b.img"
-        ib_b_path.write_bytes(ib_b)
-        ops.append(_op("init_boot_b", ib_b_path, method="w_force", backup_dir=backup_dir))
+        ib_ow, _ = repack_boot_v4_with_avb((backup_dir / ib_src_part).read_bytes(), ramdisk=empty_ram)
+        ib_ow_path = stage3 / f"{ib_ow_part}.img"
+        ib_ow_path.write_bytes(ib_ow)
+        ops.append(_op(ib_ow_part, ib_ow_path, method="w_force", backup_dir=backup_dir))
 
-        misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-        trial_b = build_trial_bcab(misc_live, "b", tries=3)
-        trial_b_path = stage3 / "misc_trial_b.bin"
-        trial_b_path.write_bytes(trial_b)
-        (stage3 / "misc_rollback_a.bin").write_bytes(misc_live)
-        ops.append(_op("misc", trial_b_path, method="wof", offset=MISC_BC_OFFSET, backup_dir=backup_dir))
+        trial_ow = build_trial_bcab(misc_live, effective_openwrt_slot, tries=3)
+        trial_ow_path = stage3 / f"misc_trial_{effective_openwrt_slot}.bin"
+        trial_ow_path.write_bytes(trial_ow)
+        rollback_path = stage3 / f"misc_rollback_{effective_android_slot}.bin"
+        rollback_path.write_bytes(misc_live)
+        ops.append(_op("misc", trial_ow_path, method="wof", offset=MISC_BC_OFFSET, backup_dir=backup_dir))
 
     if profile["android_root"]:
         apk_path = tools_dir / "android-pkgs" / "Magisk-canary-28103.apk"
@@ -368,15 +483,16 @@ def build_profile(
         key_line, key_sha = validate_adb_pubkey(adb_pubkey_path)
         chosen_usb = usb_mode or profile["default_usb_mode"] or "charging,adb"
 
-        # Compute expected good OpenWrt _b BCAB block if OpenWrt is part of this profile
-        known_b_bcab: bytes | None = None
+        # Compute expected good OpenWrt BCAB block if OpenWrt is part of this profile
+        known_ow_bcab: bytes | None = None
         if profile["openwrt"]:
-            # Live OpenWrt sets successful=1, tries=6, priority=15 for slot b (raw 0xef or 0x6f? note misc-bc-slot-b has successful=0x80)
-            # We pre-seed trial _b here, and provision_android uses live runtime /run or misc+2048 read from OpenWrt!
             misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-            known_b_bcab = build_trial_bcab(misc_live, "b", tries=6)
-            known_b_path = stage3 / "known-good-b-bcab.bin"
-            known_b_path.write_bytes(known_b_bcab)
+            known_ow_bcab = build_trial_bcab(misc_live, effective_openwrt_slot, tries=6)
+            known_ow_path = stage3 / f"known-good-{effective_openwrt_slot}-bcab.bin"
+            known_ow_path.write_bytes(known_ow_bcab)
+            if effective_openwrt_slot != "b":
+                # Keep compatibility path alongside slot-named file for downstream tooling
+                (stage3 / "known-good-openwrt-bcab.bin").write_bytes(known_ow_bcab)
 
         # Reuse existing rollback_token ONLY when retrying an unfinished deployment (same out_dir + profile +
         # backup manifest + usb_mode + adb_pubkey, AND token was NOT already disarmed on the device) so
@@ -406,6 +522,7 @@ def build_profile(
                 if (
                     isinstance(prev_plan, dict)
                     and prev_plan.get("profile") == profile_id
+                    and prev_plan.get("android_slot", "a") == effective_android_slot
                     and prev_plan.get("backup_sha256sums_sha256") == cur_sums_sha
                     and isinstance(prev_stage, dict)
                     and prev_stage.get("usb_mode") == chosen_usb
@@ -417,59 +534,82 @@ def build_profile(
             except Exception:
                 pass
 
-        magisk_dir = stage3 / "magisk-a"
+        magisk_dir = stage3 / ("magisk-a" if effective_android_slot == "a" else f"magisk-{effective_android_slot}")
         cand_ib, ib_meta = build_magisk_init_boot_pure_python(
-            stock_init_boot=(backup_dir / "init_boot_a").read_bytes(),
+            stock_init_boot=(backup_dir / ib_src_part).read_bytes(),
             magisk_apk_path=apk_path,
             adb_key_line=key_line,
-            known_good_b_bcab=known_b_bcab,
+            known_good_b_bcab=known_ow_bcab,
             usb_mode=chosen_usb,
             enable_return_b_timer=bool(profile["openwrt"]),
             env_dir=magisk_dir / "magisk-env",
             rollback_token=effective_rollback_token,
+            android_slot=effective_android_slot,
         )
-        ib_a_path = magisk_dir / "init_boot_a.magisk-28103.img"
-        ib_a_path.write_bytes(cand_ib)
+        ib_and_path = magisk_dir / f"{ib_src_part}.magisk-28103.img"
+        ib_and_path.write_bytes(cand_ib)
 
         if profile_id == "1-android-ufi":
-            # Profile 1 touches ONLY Android _a directly via BROM spd_dump
-            ops.append(_op("trustos_a", tos_path, backup_dir=backup_dir))
-            ops.append(_op("init_boot_a", ib_a_path, backup_dir=backup_dir))
+            # Profile 1 touches ONLY the active stock Android slot directly via BROM spd_dump
+            ops.append(_op(tos_src_part, tos_path, backup_dir=backup_dir))
+            ops.append(_op(ib_src_part, ib_and_path, backup_dir=backup_dir))
         else:
-            # Profile 3 boots OpenWrt _b first via BROM, then safely writes _a from OpenWrt root
+            # Profile 3 boots OpenWrt first via BROM, then safely writes active Android slot from OpenWrt root
             android_stage = {
                 "apply_from_openwrt": True,
+                "android_slot": effective_android_slot,
+                "openwrt_slot": effective_openwrt_slot,
+                "trustos_part": tos_src_part,
+                "init_boot_part": ib_src_part,
+                "magisk_env_dir": str(magisk_dir / "magisk-env"),
                 "usb_mode": chosen_usb,
                 "adb_pubkey_sha256": key_sha,
                 "rollback_token": ib_meta.get("rollback_token", ""),
-                "trustos_a": {
+                tos_src_part: {
                     "file": str(tos_path),
                     "size_bytes": len(tos_noavb),
                     "sha256": sha256_bytes(tos_noavb),
-                    "expected_stock_first_bytes": (backup_dir / "trustos_a").stat().st_size,
-                    "expected_stock_sha256": sha256_file(backup_dir / "trustos_a"),
+                    "expected_stock_first_bytes": (backup_dir / tos_src_part).stat().st_size,
+                    "expected_stock_sha256": sha256_file(backup_dir / tos_src_part),
                 },
-                "init_boot_a": {
-                    "file": str(ib_a_path),
+                ib_src_part: {
+                    "file": str(ib_and_path),
                     "size_bytes": len(cand_ib),
                     "sha256": sha256_bytes(cand_ib),
-                    "expected_stock_sha256": sha256_file(backup_dir / "init_boot_a"),
+                    "expected_stock_sha256": sha256_file(backup_dir / ib_src_part),
                     "meta": ib_meta,
                 },
             }
 
     sums_path = backup_dir / "SHA256SUMS.txt"
+    touches_a = profile["android_root"] if effective_android_slot == "a" else profile["openwrt"]
+    touches_b = profile["openwrt"] if effective_android_slot == "a" else profile["android_root"]
     plan = {
-        "plan_version": 2,
+        "plan_version": 3,
         "profile": profile_id,
         "profile_name": profile["name"],
+        "android_slot": effective_android_slot,
+        "openwrt_slot": effective_openwrt_slot,
+        "initramfs_retargeted_for_slot_a": initramfs_retargeted,
+        "slot_layout_verification_note": (
+            "Standard Android _a / OpenWrt _b layout."
+            if effective_android_slot == "a"
+            else "Symmetric post-OTA Android _b / OpenWrt _a layout (BSP B->A + retargeted initramfs); offline-verified, physical B28 live hardware test pending."
+        ),
         "backup_dir": str(backup_dir),
         "backup_sha256sums_sha256": sha256_file(sums_path) if sums_path.is_file() else None,
         "out_dir": str(out_dir),
+        "rollback_file": str(rollback_path) if rollback_path is not None else None,
         "device_identity": hw["device_identity"],
-        "allowed_operations_policy": PROFILE_ALLOWED_BROM_OPS[profile_id],
-        "touches_slot_a": profile["touches_slot_a"],
-        "touches_slot_b": profile["touches_slot_b"],
+        "allowed_operations_policy": allowed_brom_ops_for_slots(
+            profile_id,
+            android_slot=effective_android_slot,
+            openwrt_slot=effective_openwrt_slot,
+        ),
+        "touches_android_slot": bool(profile["android_root"]),
+        "touches_openwrt_slot": bool(profile["openwrt"]),
+        "touches_slot_a": bool(touches_a),
+        "touches_slot_b": bool(touches_b),
         "operations": ops,
         "total_brom_write_bytes": sum(o["size_bytes"] for o in ops),
         "android_a_stage": android_stage,

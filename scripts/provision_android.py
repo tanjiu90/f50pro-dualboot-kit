@@ -20,7 +20,10 @@ from common import (
     PROFILE_ALLOWED_OPENWRT_STAGE_OPS,
     REPO_ROOT,
     AuthContext,
+    allowed_openwrt_stage_ops,
     compute_unit_identity_digest,
+    opposite_slot,
+    parse_boot_control,
     read_json,
     resolve_auth_context,
     resolve_tool,
@@ -74,8 +77,14 @@ def _su(adb_exe: Path, script: str, *, serial: str | None = None, check: bool = 
     return _adb(adb_exe, ["shell", f"{su_bin} -c {shlex.quote(script)}"], serial=serial, check=check, timeout=timeout)
 
 
-def wait_for_adb_slot_a(adb_exe: Path, *, timeout: int = 150, serial: str | None = None) -> str:
-    """Wait for USB or TCP ADB online on slot _a with sys.boot_completed=1."""
+def wait_for_adb_slot_a(
+    adb_exe: Path,
+    *,
+    timeout: int = 150,
+    serial: str | None = None,
+    expected_slot: str = "_a",
+) -> str:
+    """Wait for USB or TCP ADB online on the active Android slot (_a or _b) with sys.boot_completed=1."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if serial and ":" in serial:
@@ -96,12 +105,12 @@ def wait_for_adb_slot_a(adb_exe: Path, *, timeout: int = 150, serial: str | None
         if res.returncode == 0 and res.stdout.strip() == "device":
             slot = _adb(adb_exe, ["shell", "getprop", "ro.boot.slot_suffix"], serial=serial, check=False)
             booted = _adb(adb_exe, ["shell", "getprop", "sys.boot_completed"], serial=serial, check=False)
-            if slot == "_a" and booted == "1":
+            if slot == expected_slot and booted == "1":
                 uid = _su(adb_exe, "id -u", serial=serial, check=False)
                 if uid.strip() == "0":
                     return slot
         time.sleep(2.5)
-    raise TimeoutError("Timed out waiting for rooted Android _a over ADB")
+    raise TimeoutError(f"Timed out waiting for rooted Android {expected_slot} over ADB")
 
 
 def _verify_openwrt_target_identity(
@@ -110,68 +119,13 @@ def _verify_openwrt_target_identity(
     *,
     confirm_weak_identity: bool = False,
 ) -> dict[str, Any]:
-    """Verify the running OpenWrt device matches flash_plan.json device_identity before touching slot _a."""
-    identity = plan.get("device_identity")
-    if not identity or not isinstance(identity, dict):
-        raise RuntimeError("Flash plan missing target device_identity binding; refusing to write slot _a from OpenWrt")
-
-    unit_specs = identity.get("unit_identity_partitions") or {}
-    if identity.get("identity_strength") != "strong" or not unit_specs or not identity.get("unit_identity_sha256"):
-        if not confirm_weak_identity:
-            raise RuntimeError(
-                "Target device identity is weak/insufficient; refusing automatic slot _a write from OpenWrt."
-            )
-
-    if identity.get("board_id"):
-        _, bid_out, _ = ssh_run(
-            ssh,
-            "cat /proc/driver/board_id 2>/dev/null || sed -n 's/.*zteboot\\.zte_boardid=\\([0-9]*\\).*/\\1/p' /proc/cmdline 2>/dev/null || true",
-            check=False,
-        )
-        live_bid = bid_out.strip()
-        if not live_bid or str(live_bid) != str(identity["board_id"]):
-            raise RuntimeError(f"Target board_id mismatch or unreadable on OpenWrt: plan={identity['board_id']} vs live={live_bid!r}")
-
-    live_part_records: dict[str, dict[str, Any]] = {}
-    for pname, spec in sorted(unit_specs.items()):
-        if not re.fullmatch(r"[A-Za-z0-9_]+", pname):
-            raise ValueError(f"Unsafe identity partition name: {pname!r}")
-        sz = int(spec["size_bytes"])
-        dev = f"/dev/block/by-name/{pname}"
-        _, sha_out, _ = ssh_run(ssh, f"head -c {sz} {dev} | sha256sum | cut -d' ' -f1")
-        digest = sha_out.strip().lower()
-        if len(digest) != 64 or digest != str(spec["sha256"]).lower():
-            raise RuntimeError(
-                f"Target device identity mismatch on OpenWrt '{pname}': connected unit does NOT match flash_plan.json"
-            )
-        live_part_records[pname] = {"size_bytes": sz, "sha256": digest}
-
-    if unit_specs:
-        live_unit = compute_unit_identity_digest(live_part_records)
-        if live_unit["unit_identity_sha256"] != identity["unit_identity_sha256"]:
-            raise RuntimeError("Target unit_identity_sha256 mismatch on OpenWrt")
-
-    fw = identity.get("firmware_build") or {}
-    expected_vb_sha = fw.get("vendor_boot_a_sha256")
-    if expected_vb_sha:
-        bdir = plan.get("backup_dir")
-        vb_file = (Path(bdir) / "vendor_boot_a") if bdir else None
-        vb_sz = int(fw["vendor_boot_a_size_bytes"]) if fw.get("vendor_boot_a_size_bytes") else (
-            vb_file.stat().st_size if (vb_file and vb_file.is_file()) else 0
-        )
-        if vb_sz <= 0:
-            raise RuntimeError(
-                "Unable to verify target vendor_boot_a firmware build digest: missing vendor_boot_a size in plan/backup_dir"
-            )
-        _, vb_out, _ = ssh_run(ssh, f"head -c {vb_sz} /dev/block/by-name/vendor_boot_a | sha256sum | cut -d' ' -f1")
-        if vb_out.strip().lower() != str(expected_vb_sha).lower():
-            raise RuntimeError("Target vendor_boot_a firmware build digest mismatch on OpenWrt")
-
-    return {
-        "verified": True,
-        "verified_sources": sorted(live_part_records.keys()),
-        "unit_identity_sha256": identity.get("unit_identity_sha256"),
-    }
+    """Delegate OpenWrt target identity verification to the shared single-source verifier in provision_openwrt.py."""
+    return verify_target_identity_with_runner(
+        lambda cmd: ssh_run(ssh, cmd, check=False)[1],
+        plan,
+        confirm_weak_identity=confirm_weak_identity,
+        context_label="OpenWrt",
+    )
 
 
 def apply_slot_a_from_openwrt(
@@ -212,9 +166,12 @@ def apply_slot_a_from_openwrt(
         raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
     # Phase 0 (offline pre-check): validate BOTH non-empty local artifacts before touching SSH or any device block.
+    android_slot = str(stage.get("android_slot") or plan.get("android_slot") or "a")
+    allowed_stage = allowed_openwrt_stage_ops(android_slot)
+    stage_parts = (f"trustos_{android_slot}", f"init_boot_{android_slot}")
     staged_payloads: dict[str, tuple[dict[str, Any], bytes]] = {}
-    for part in ("trustos_a", "init_boot_a"):
-        if part not in PROFILE_ALLOWED_OPENWRT_STAGE_OPS or part not in stage:
+    for part in stage_parts:
+        if part not in allowed_stage or part not in stage:
             raise ValueError(f"Disallowed or missing stage partition: {part}")
         spec = stage[part]
         payload = Path(spec["file"]).read_bytes()
@@ -246,7 +203,7 @@ def apply_slot_a_from_openwrt(
 
         results: dict[str, Any] = {}
         to_write: list[tuple[str, dict[str, Any], bytes]] = []
-        for part in ("trustos_a", "init_boot_a"):
+        for part in stage_parts:
             spec, payload = staged_payloads[part]
             dev = f"/dev/block/by-name/{part}"
 
@@ -262,7 +219,8 @@ def apply_slot_a_from_openwrt(
             if len(payload) > live_cap:
                 raise ValueError(f"Staged {part} ({len(payload)} B) exceeds live block device capacity ({live_cap} B)")
 
-            _, cur_sha, _ = ssh_run(ssh, f"head -c {spec['size_bytes']} {dev} | sha256sum | cut -d' ' -f1")
+            part_sz = int(spec["size_bytes"])
+            _, cur_sha, _ = ssh_run(ssh, f"head -c {part_sz} {dev} | sha256sum | cut -d' ' -f1")
             cur_sha = cur_sha.strip().lower()
             if cur_sha == str(spec["sha256"]).lower():
                 results[part] = {"status": "already_written", "sha256": cur_sha}
@@ -300,8 +258,9 @@ def apply_slot_a_from_openwrt(
             # Phase 3: write & readback-verify only after every precheck & upload succeeded.
             for part, spec, remote_img in staged_remote:
                 dev = f"/dev/block/by-name/{part}"
+                part_sz = int(spec["size_bytes"])
                 ssh_run(ssh, f"dd if={remote_img} of={dev} bs=65536 conv=fsync && sync", timeout=90)
-                _, rb_sha, _ = ssh_run(ssh, f"head -c {spec['size_bytes']} {dev} | sha256sum | cut -d' ' -f1")
+                _, rb_sha, _ = ssh_run(ssh, f"head -c {part_sz} {dev} | sha256sum | cut -d' ' -f1")
                 rb_sha = rb_sha.strip().lower()
                 if rb_sha != str(spec["sha256"]).lower():
                     raise RuntimeError(f"Readback SHA mismatch writing {dev} from OpenWrt: {rb_sha} != {spec['sha256']}")
@@ -337,6 +296,14 @@ def provision_android(
     plan = read_json(plan_path)
     profile_id = plan["profile"]
     out_dir = Path(plan["out_dir"])
+    android_slot = str(plan.get("android_slot") or "a").lower()
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot in plan: {android_slot!r}")
+    openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot)).lower()
+    if openwrt_slot != opposite_slot(android_slot):
+        raise ValueError(f"Invalid openwrt_slot={openwrt_slot!r} for android_slot={android_slot!r}")
+    android_suffix = f"_{android_slot}"
+    openwrt_suffix = f"_{openwrt_slot}"
     adb_exe = resolve_tool("adb", tools_dir)
 
     cred_path = credentials_file
@@ -363,7 +330,7 @@ def provision_android(
         )
         time.sleep(8)
 
-    wait_for_adb_slot_a(adb_exe, timeout=180, serial=serial)
+    wait_for_adb_slot_a(adb_exe, timeout=180, serial=serial, expected_slot=android_suffix)
     if serial is None:
         # Pin the exact ADB serial immediately so subsequent commands cannot drift to a second device plugged in mid-run.
         detected_ser = _adb(adb_exe, ["get-serialno"], check=False).strip()
@@ -387,7 +354,11 @@ def provision_android(
     switched_to_openwrt = False
     try:
         # 1. Stage complete Magisk 10+1 runtime in /data/adb/magisk
-        env_dir = out_dir / "stage3" / "magisk-a" / "magisk-env"
+        stage_cfg = plan.get("android_a_stage") if isinstance(plan.get("android_a_stage"), dict) else {}
+        env_dir_raw = stage_cfg.get("magisk_env_dir")
+        env_dir = Path(env_dir_raw) if env_dir_raw else (out_dir / "stage3" / f"magisk-{android_slot}" / "magisk-env")
+        if not env_dir.is_dir():
+            env_dir = out_dir / "stage3" / "magisk-a" / "magisk-env"
         manifest = read_json(env_dir / "manifest.json")
         _su(adb_exe, "mkdir -p /data/adb/magisk /data/adb/service.d && chmod 700 /data/adb", serial=serial)
         for item in manifest["files"]:
@@ -475,10 +446,24 @@ def provision_android(
 
         if dual_boot:
             keys_bin = tools_dir / "openwrt-base" / "mu300-keys"
-            live_bc = out_dir / "known-good-b-bcab.bin"
+            live_bc = out_dir / f"known-good-{openwrt_slot}-bcab.bin"
             if not live_bc.is_file():
-                live_bc = out_dir / "stage3" / "known-good-b-bcab.bin"
-            # Normalize CRLF -> LF before pushing shell scripts to Android /system/bin/sh.
+                live_bc = out_dir / "stage3" / f"known-good-{openwrt_slot}-bcab.bin"
+            if not live_bc.is_file():
+                raise FileNotFoundError(
+                    f"Missing slot-matched known-good-{openwrt_slot}-bcab.bin in {out_dir} or {out_dir / 'stage3'}; "
+                    "re-run provision-openwrt so the verified OpenWrt boot-control block is captured before installing switch-to-openwrt.sh."
+                )
+            bc_bytes = live_bc.read_bytes()
+            if len(bc_bytes) != 32:
+                raise ValueError(f"Invalid {live_bc.name} length: expected 32 bytes, got {len(bc_bytes)}")
+            bc_meta = parse_boot_control(b"\x00" * 2048 + bc_bytes)
+            if bc_meta.get("suffix") != openwrt_suffix:
+                raise ValueError(
+                    f"Refusing to install mismatched boot-control block {live_bc}: "
+                    f"suffix={bc_meta.get('suffix')!r} (expected {openwrt_suffix!r})"
+                )
+            # Normalize CRLF -> LF and substitute active slot layout before pushing to Android /system/bin/sh.
             tmp_key_dm = out_dir / "stage3" / "ufi-key-daemon.sh"
             tmp_sw = out_dir / "stage3" / "switch-to-openwrt.sh"
             tmp_key_dm.write_text(
@@ -486,11 +471,14 @@ def provision_android(
                 encoding="utf-8",
                 newline="\n",
             )
-            tmp_sw.write_text(
-                (scr_dir / "switch-to-openwrt.sh").read_text(encoding="utf-8").replace("\r\n", "\n"),
-                encoding="utf-8",
-                newline="\n",
+            sw_txt = (
+                (scr_dir / "switch-to-openwrt.sh")
+                .read_text(encoding="utf-8")
+                .replace("\r\n", "\n")
+                .replace("__ANDROID_SLOT_SUFFIX__", android_suffix)
+                .replace("__OPENWRT_SLOT_SUFFIX__", openwrt_suffix)
             )
+            tmp_sw.write_text(sw_txt, encoding="utf-8", newline="\n")
             _adb(adb_exe, ["push", str(keys_bin), "/data/local/tmp/mu300-keys"], serial=serial)
             _adb(adb_exe, ["push", str(tmp_key_dm), "/data/local/tmp/ufi-key-daemon.sh"], serial=serial)
             _adb(adb_exe, ["push", str(tmp_sw), "/data/local/tmp/switch-to-openwrt.sh"], serial=serial)
@@ -520,7 +508,7 @@ def provision_android(
         pre_boot_id = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False).strip()
         _adb(adb_exe, ["reboot"], serial=serial, check=True)
         time.sleep(10)
-        wait_for_adb_slot_a(adb_exe, timeout=180, serial=serial)
+        wait_for_adb_slot_a(adb_exe, timeout=180, serial=serial, expected_slot=android_suffix)
         verify_target_identity_with_runner(
             lambda cmd: _su(adb_exe, cmd, serial=serial, check=False),
             plan,
@@ -601,9 +589,10 @@ def provision_android(
         rollback_token = ""
         stage_info = plan.get("android_a_stage")
         if isinstance(stage_info, dict):
+            ib_key = str(stage_info.get("init_boot_part") or f"init_boot_{android_slot}")
             rollback_token = str(
                 stage_info.get("rollback_token")
-                or (stage_info.get("init_boot_a") or {}).get("meta", {}).get("rollback_token")
+                or (stage_info.get(ib_key) or stage_info.get("init_boot_a") or {}).get("meta", {}).get("rollback_token")
                 or ""
             ).strip()
         if rollback_token:

@@ -19,6 +19,8 @@
   ```
 - **旧版 `v1.0.0` / `v1.1.0` / `v1.1.1` 注意**：若使用的是旧版包内未带 `--all` 的 `.bat`，在设备未处于 `1782:4D00` BROM 模式时会输出 `No matching device found` 且不会安装驱动；请显式补加 `--force --all unisoc_drivers.txt` 或改用 Zadig。
 - **Linux / macOS / Android Termux 主控说明**：详见 [docs/multi-platform-host.md](multi-platform-host.md)（Linux `udev` 规则、macOS `sudo` 权限与 Android Termux `--spd-mode su` vs `--usb-fd` 边界）。
+- **失败后常驻 FDL2（`0x8b wrong mode`）**：若前一次 `spd_dump` 操作异常中断，F50 Pro 在持续供电下可能停留在 FDL2 模式，导致下次握手报 `0x8b wrong mode`。只需**彻底拔掉 USB 线断电等待 5 秒**，重新插回主板后置 USB 口即可恢复正常。
+- **OTA 后原厂安卓位于 `_b` 槽的对称布局说明**：升级过官方 OTA 的设备原厂安卓可能位于 `_b` 槽（`misc suffix=_b`）。`v1.1.5+` 自动识别并保护当前活动安卓槽位，将 OpenWrt 对称构建到对面 `_a` 槽（并自动重打包 `initramfs` 注入 `/etc/mu300-android-slot=b`、`misc-bc-slot-b.bin` 与 `misc-bc-slot-a-trial.bin`）；`rollback-a` 也会自动读取 `flash_plan.json` 切回对应的原厂安卓槽位（`_a` 或 `_b`）。
 
 ---
 
@@ -67,7 +69,7 @@
   ```
 
 ### 场景 B：完整还原到刷机前出厂状态（必须以已执行计划派生清单并遵循受控门禁）
-**重要说明**：完整出厂还原必须**从本次刷机的 `flash_plan.json` 派生全部已修改分区清单**——除 `trustos_a`、`init_boot_a`、`trustos_b`、`boot_b`、`vendor_boot_b`、`init_boot_b`、`fulldumpdb` 与 `misc+2048` 外，**还包含 `BSP_SYNC_PAIRS_F50PRO` 同步过的全部 `_b` 槽 BSP 目标分区（`sml_b`、`teecfg_b`、`uboot_b`、`l_fixnv2` 等，详见 `flash_plan.json["operations"]`）**；同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
+**重要说明**：完整出厂还原必须**从本次刷机的 `flash_plan.json` 派生全部已修改分区清单**——除目标槽位的 `trustos`、`init_boot`、`boot`、`vendor_boot`、`fulldumpdb` 与 `misc+2048` 外，**还包含 `bsp_sync_pairs` 同步过的全部对面槽 BSP 目标分区（`uboot`、`sml`、`teecfg`、`dtbo`、`vbmeta*`、`logo`、`fbootlogo`，详见 `flash_plan.json["operations"]`）**；同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
 
 安全执行顺序：
 1. **先切回并验证原厂安卓 `_a`**：优先使用受控命令 `kit.py rollback-a --plan ... --expected-plan-sha256 ... --expected-rollback-sha256 ... --execute`（在同一 `SPRD4` 会话内完成 GPT、本机身份、写前槽位状态与读回校验后重启，并确认原厂安卓 `19D2:0246` 与 `http://192.168.0.1:8080` 恢复在线）。

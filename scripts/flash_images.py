@@ -27,7 +27,9 @@ from common import (
     PROFILES,
     REPO_ROOT,
     AuthContext,
+    allowed_brom_ops_for_slots,
     compute_unit_identity_digest,
+    opposite_slot,
     parse_boot_control,
     read_json,
     resolve_tool,
@@ -45,10 +47,12 @@ def _token(val: object) -> str:
 
 
 def validate_plan_safety(plan: dict[str, Any]) -> None:
-    """Enforce profile allowlists, forbidden partitions, bounds, and artifact digests before hardware access."""
+    """Enforce profile allowlists, symmetric A/B slot bounds, forbidden partitions, and artifact digests."""
     prof_id = plan["profile"]
     prof = PROFILES[prof_id]
-    allowlist = PROFILE_ALLOWED_BROM_OPS[prof_id]
+    android_slot = str(plan.get("android_slot") or "a")
+    openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot))
+    allowlist = allowed_brom_ops_for_slots(prof_id, android_slot=android_slot, openwrt_slot=openwrt_slot)
 
     part_caps: dict[str, int] | None = None
     bdir = plan.get("backup_dir")
@@ -66,8 +70,10 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
         part = op["partition"]
         if part in FORBIDDEN_PARTITIONS:
             raise ValueError(f"Forbidden partition in plan: {part}")
-        if not prof["touches_slot_a"] and part.endswith("_a"):
-            raise ValueError(f"Profile {prof_id} forbids touching slot _a ({part})")
+        if not prof["android_root"] and part.endswith(f"_{android_slot}"):
+            raise ValueError(f"Profile {prof_id} forbids touching slot _{android_slot} (active stock Android: {part})")
+        if not prof["openwrt"] and part.endswith(f"_{openwrt_slot}"):
+            raise ValueError(f"Profile {prof_id} forbids touching slot _{openwrt_slot} ({part})")
         if part not in allowlist:
             raise ValueError(f"Partition '{part}' is not in profile '{prof_id}' explicit allowlist")
         spec = allowlist[part]
@@ -213,15 +219,20 @@ def _verify_live_target_identity(
         if live_unit["unit_identity_sha256"] != identity["unit_identity_sha256"]:
             raise RuntimeError("Target unit_identity_sha256 mismatch against bound flash plan")
 
-    # Cross-check immutable stock firmware partition (vendor_boot_a is untouched across all 3 profiles)
+    # Cross-check immutable stock firmware partition (vendor_boot_{android_slot} derived strictly from validated slot literal)
     fw = identity.get("firmware_build") or {}
-    expected_vb_sha = fw.get("vendor_boot_a_sha256")
+    android_slot = str(plan.get("android_slot") or identity.get("android_slot") or fw.get("android_slot") or "a")
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot in plan/identity: {android_slot!r}")
+    vb_part = "vendor_boot_a" if android_slot == "a" else "vendor_boot_b"
+    expected_vb_sha = fw.get(f"{vb_part}_sha256")
     if expected_vb_sha:
-        vb_sz = (Path(plan["backup_dir"]) / "vendor_boot_a").stat().st_size
-        vb_raw = sess.read_part("vendor_boot_a", vb_sz, "_vendor_boot_a_id_probe.bin")
-        sess.safe_unlink("_vendor_boot_a_id_probe.bin")
+        vb_sz = (Path(plan["backup_dir"]) / vb_part).stat().st_size
+        probe_fn = f"_{vb_part}_id_probe.bin"
+        vb_raw = sess.read_part(vb_part, vb_sz, probe_fn)
+        sess.safe_unlink(probe_fn)
         if sha256_bytes(vb_raw) != expected_vb_sha:
-            raise RuntimeError("Target vendor_boot_a firmware build digest mismatch against backup/plan")
+            raise RuntimeError(f"Target {vb_part} firmware build digest mismatch against backup/plan")
 
     return {
         "verified": True,
@@ -236,7 +247,7 @@ def execute_flash(
     *,
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
@@ -320,7 +331,6 @@ def execute_flash(
     # can never leave a stale success checkpoint eligible for --resume.
     (run_dir / "flash_result.json").unlink(missing_ok=True)
     prefer_var = "termux-usb" if spd_mode == "termux-usb" else ("su" if spd_mode == "su" else None)
-    spd_dump = resolve_tool("spd_dump", tools_dir, prefer_variant=prefer_var)
     expected_xml = parse_partition_xml(backup_dir / "partition_list.xml")
 
     sess: Any = active_session
@@ -329,6 +339,7 @@ def execute_flash(
         if getattr(sess, "work_dir", None) != run_dir and hasattr(sess, "switch_dir"):
             sess.switch_dir(run_dir)
     else:
+        spd_dump = resolve_tool("spd_dump", tools_dir, prefer_variant=prefer_var)
         try:
             sess, _ = open_sprd4_session(
                 spd_dump,
@@ -366,8 +377,12 @@ def execute_flash(
             (run_dir / "flash_result.json").unlink(missing_ok=True)
             raise RuntimeError(fail_state["error"]) from exc
 
+    android_slot = str(plan.get("android_slot") or "a")
+    openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot))
+    ow_init_boot_part = f"init_boot_{openwrt_slot}"
+
     w_ops = [o for o in plan["operations"] if o["op"] in ("w", "w_force")]
-    w_ops.sort(key=lambda o: (o["partition"] == "init_boot_b", o["partition"] == "fulldumpdb"))
+    w_ops.sort(key=lambda o: (o["partition"] == ow_init_boot_part, o["partition"] == "fulldumpdb"))
     wof_ops = [o for o in plan["operations"] if o["op"] == "wof"]
     ordered_ops = [*w_ops, *wof_ops]
 
@@ -393,7 +408,29 @@ def execute_flash(
             live_usb_topology=usb_topology,
         )
 
-        # Write full partitions first (fulldumpdb before init_boot_b, init_boot_b uses w_force + guard)
+        # Pre-write live misc BCAB slot check BEFORE the first full-partition write (protects against post-backup OTA slot switches).
+        failed_stage = "precheck_misc_slot"
+        stock_misc_p = backup_dir / "misc"
+        if not stock_misc_p.is_file():
+            raise FileNotFoundError(f"Backup missing required misc partition image for pre-write slot check: {stock_misc_p}")
+        stock_misc_bytes = stock_misc_p.read_bytes()
+        live_misc_pre = sess.read_part("misc", len(stock_misc_bytes), "misc_id_probe_slot.bin")
+        sess.safe_unlink("misc_id_probe_slot.bin")
+        live_bcab_pre = parse_boot_control(live_misc_pre)
+        expected_and_suffix = f"_{android_slot}"
+        if not allow_dirty_target:
+            if live_bcab_pre.get("suffix") != expected_and_suffix:
+                raise RuntimeError(
+                    f"Live misc+2048 active slot ({live_bcab_pre.get('suffix')!r}) differs from plan's "
+                    f"expected Android slot ({expected_and_suffix!r}); re-backup and rebuild plan before flashing "
+                    "(or pass --allow-dirty-target only if intentionally re-flashing)."
+                )
+            if len(stock_misc_bytes) >= MISC_BC_OFFSET + 32 and live_misc_pre[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] != stock_misc_bytes[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]:
+                raise RuntimeError(
+                    "Live misc+2048 BCAB changed since backup was captured; refusing stale plan before any partition write."
+                )
+
+        # Write full partitions first (fulldumpdb before init_boot_<openwrt_slot>, which uses w_force + guard)
         for op in w_ops:
             part = op["partition"]
             fpath = Path(op["file"])
@@ -584,7 +621,7 @@ def execute_rollback_a(
     *,
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     webui_password: str | None = None,
-    webui_host: str = "http://192.168.0.1:8080",
+    webui_host: str = "auto",
     openwrt_host: str = "192.168.77.1",
     auth_context: AuthContext | None = None,
     adb_serial: str | None = None,
@@ -623,29 +660,47 @@ def execute_rollback_a(
     cov = bak_rep.get("backup_coverage") or {}
     if not cov.get("flashed_targets_and_boot_slots_covered", False):
         raise ValueError(f"Backup missing required boot/target partition coverage before rollback: {cov}")
+    android_slot = str(plan.get("android_slot") or "a")
+    openwrt_slot = str(plan.get("openwrt_slot") or opposite_slot(android_slot))
+    target_suffix = f"_{android_slot}"
+    openwrt_suffix = f"_{openwrt_slot}"
+
     verified_parts = set(bak_rep.get("verified_partitions") or [])
-    for req_p in ("misc", "splloader", "trustos_a", "boot_a", "vendor_boot_a", "init_boot_a"):
+    for req_p in (
+        "misc",
+        "splloader",
+        f"trustos_{android_slot}",
+        f"boot_{android_slot}",
+        f"vendor_boot_{android_slot}",
+        f"init_boot_{android_slot}",
+    ):
         if req_p not in verified_parts:
             raise ValueError(f"Backup missing verified {req_p!r}; refusing controlled rollback.")
     if sha256_file(sums_path) != expected_sums_sha:
         raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
-    rollback_bin = out_dir / "stage3" / "misc_rollback_a.bin"
+    rollback_bin = (
+        Path(plan["rollback_file"])
+        if plan.get("rollback_file")
+        else (out_dir / "stage3" / f"misc_rollback_{android_slot}.bin")
+    )
     if not rollback_bin.is_file():
         raise FileNotFoundError(f"Missing verified rollback block: {rollback_bin}")
     rb_data = rollback_bin.read_bytes()
     if len(rb_data) != 32:
-        raise ValueError(f"Invalid misc_rollback_a.bin length: {len(rb_data)} != 32")
+        raise ValueError(f"Invalid rollback block length: {len(rb_data)} != 32")
 
     stock_misc = (backup_dir / "misc").read_bytes()
     if len(stock_misc) < 2080:
         raise ValueError(f"Backup misc partition too small: {len(stock_misc)} B")
     stock_bcab = stock_misc[2048:2080]
     if rb_data != stock_bcab:
-        raise ValueError("misc_rollback_a.bin does not match verified stock backup misc[2048:2080]")
+        raise ValueError(f"{rollback_bin.name} does not match verified stock backup misc[2048:2080]")
     bcab_info = parse_boot_control(b"\x00" * 2048 + rb_data)
-    if bcab_info.get("suffix") != "_a":
-        raise ValueError(f"Refusing rollback block whose BCAB target suffix is {bcab_info.get('suffix')!r}, not '_a'")
+    if bcab_info.get("suffix") != target_suffix:
+        raise ValueError(
+            f"Refusing rollback block whose BCAB target suffix is {bcab_info.get('suffix')!r}, not {target_suffix!r}"
+        )
     rb_sha = sha256_bytes(rb_data)
     if expected_rollback_sha256 and rb_sha != expected_rollback_sha256:
         raise ValueError(
@@ -663,7 +718,7 @@ def execute_rollback_a(
             "offset": 2048,
             "size_bytes": 32,
             "rollback_sha256": rb_sha,
-            "target_slot": "_a",
+            "target_slot": target_suffix,
         }
 
     run_dir = out_dir / "rollback-run"
@@ -712,30 +767,37 @@ def execute_rollback_a(
         live_bcab = parse_boot_control(before_full)
         live_slice = before_full[2048:2080]
         if live_slice == rb_data:
-            method = "already_slot_a"
+            method = f"already_slot_{android_slot}"
         else:
             # Strict write-before baseline check (Android bootloader_control layout):
-            #   blk[0:4]   = slot_suffix (must be b"_b\x00\x00")
+            #   blk[0:4]   = slot_suffix (must be the OpenWrt slot suffix, e.g. b"_b\x00\x00" or b"_a\x00\x00")
             #   blk[4:12]  = BCAB magic + version + nb_slot + recovery_tries/reserved (must match stock rb_data[4:12])
-            #   blk[12:14] = slot_a metadata (verity byte blk[13] must match stock rb_data[13])
-            #   blk[14:16] = slot_b metadata (tries/successful transitions permitted; priority >= slot_a)
+            #   android verity byte (blk[13] for _a, blk[15] for _b) must match stock rb_data
+            #   OpenWrt slot metadata (tries/successful transitions permitted; priority >= Android slot)
             #   blk[16:28] = reserved tail (must match stock rb_data[16:28])
             #   blk[28:32] = CRC32 (already verified by parse_boot_control)
-            # No unbound local disk files are consulted.
             slots = live_bcab.get("slots") or {}
-            compatible_slot_b = (
-                live_slice[:4] == b"_b\x00\x00"
-                and live_bcab.get("suffix") == "_b"
-                and live_slice[4:12] == rb_data[4:12]
-                and live_slice[13] == rb_data[13]
-                and live_slice[16:28] == rb_data[16:28]
-                and int((slots.get("b") or {}).get("priority", 0)) >= int((slots.get("a") or {}).get("priority", 0))
+            android_verity_idx = 13 if android_slot == "a" else 15
+            expected_ow_bytes = openwrt_suffix.encode("ascii") + b"\x00\x00"
+            canonical_hdr = b"BCAB\x01\x02\x00\x00"
+            canonical_tail = b"\x00" * 12
+            hdr_ok = (live_slice[4:12] == rb_data[4:12]) or (live_slice[4:12] == canonical_hdr)
+            verity_ok = (live_slice[android_verity_idx] == rb_data[android_verity_idx]) or (live_slice[android_verity_idx] == 0)
+            tail_ok = (live_slice[16:28] == rb_data[16:28]) or (live_slice[16:28] == canonical_tail)
+            compatible_openwrt_slot = (
+                live_slice[:4] == expected_ow_bytes
+                and live_bcab.get("suffix") == openwrt_suffix
+                and hdr_ok
+                and verity_ok
+                and tail_ok
+                and int((slots.get(openwrt_slot) or {}).get("priority", 0))
+                >= int((slots.get(android_slot) or {}).get("priority", 0))
             )
-            if not allow_unexpected_misc and not compatible_slot_b:
+            if not allow_unexpected_misc and not compatible_openwrt_slot:
                 raise RuntimeError(
                     f"Unexpected live misc+2048 BCAB state before rollback (suffix={live_bcab.get('suffix')!r}, "
-                    f"sha256={sha256_bytes(live_slice)[:16]}...); refusing to overwrite unexpected boot control "
-                    "without explicit --allow-unexpected-misc."
+                    f"expected={openwrt_suffix!r}, sha256={sha256_bytes(live_slice)[:16]}...); refusing to overwrite "
+                    "unexpected boot control without explicit --allow-unexpected-misc."
                 )
             staged = run_dir / "misc_2048_rollback_verified.bin"
             staged.write_bytes(rb_data)
@@ -794,7 +856,7 @@ def main() -> int:
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     parser.add_argument("--webui-password")
-    parser.add_argument("--webui-host", default="http://192.168.0.1:8080")
+    parser.add_argument("--webui-host", default="auto")
     parser.add_argument("--openwrt-host", default="192.168.77.1")
     parser.add_argument("--adb-serial")
     parser.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])

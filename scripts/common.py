@@ -44,21 +44,40 @@ FORBIDDEN_PARTITIONS = frozenset({
     "l_cali",
 })
 
-# Exact 12 A->B stock BSP pairs mirrored to slot _b for F50 Pro MU3356:
-BSP_SYNC_PAIRS_F50PRO: tuple[tuple[str, str], ...] = (
-    ("uboot_a", "uboot_b"),
-    ("sml_a", "sml_b"),
-    ("teecfg_a", "teecfg_b"),
-    ("dtbo_a", "dtbo_b"),
-    ("vbmeta_a", "vbmeta_b"),
-    ("vbmeta_system_a", "vbmeta_system_b"),
-    ("vbmeta_vendor_a", "vbmeta_vendor_b"),
-    ("vbmeta_system_ext_a", "vbmeta_system_ext_b"),
-    ("vbmeta_product_a", "vbmeta_product_b"),
-    ("vbmeta_odm_a", "vbmeta_odm_b"),
-    ("logo_a", "logo_b"),
-    ("fbootlogo_a", "fbootlogo_b"),
+BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
+    "uboot",
+    "sml",
+    "teecfg",
+    "dtbo",
+    "vbmeta",
+    "vbmeta_system",
+    "vbmeta_vendor",
+    "vbmeta_system_ext",
+    "vbmeta_product",
+    "vbmeta_odm",
+    "logo",
+    "fbootlogo",
 )
+
+
+def opposite_slot(slot: str) -> str:
+    """Return the opposite A/B slot name ('a' <-> 'b')."""
+    if slot == "a":
+        return "b"
+    if slot == "b":
+        return "a"
+    raise ValueError(f"Unsupported A/B slot: {slot!r}; expected 'a' or 'b'")
+
+
+def bsp_sync_pairs(src_slot: str = "a", dst_slot: str = "b") -> tuple[tuple[str, str], ...]:
+    """Return the 12 exact stock BSP partition sync pairs from src_slot -> dst_slot."""
+    if src_slot not in ("a", "b") or dst_slot not in ("a", "b") or src_slot == dst_slot:
+        raise ValueError(f"Invalid BSP sync slots: {src_slot!r} -> {dst_slot!r}")
+    return tuple((f"{base}_{src_slot}", f"{base}_{dst_slot}") for base in BSP_SYNC_BASE_PARTITIONS)
+
+
+# Exact 12 A->B stock BSP pairs mirrored to slot _b for F50 Pro MU3356 (kept for compatibility):
+BSP_SYNC_PAIRS_F50PRO: tuple[tuple[str, str], ...] = bsp_sync_pairs("a", "b")
 
 # Unique 64-byte context around the 4-byte TEE AVB verdict instruction (e0031a2a -> 00008052).
 # Verified identical across MU3356 B15 (0x981ec) and MU3356 B28 (0x9856c).
@@ -118,27 +137,56 @@ SUPPORTED_BOARD_VARIANTS = {
 # Truly immutable factory partitions across OS reboots (NEVER runtime-mutable prodnv/miscdata) hashed in-memory to bind one device.
 IDENTITY_PARTITIONS: tuple[str, ...] = ("ztecfg", "persist")
 
-# Explicit per-profile operation/partition/offset/length allowlists complementing FORBIDDEN_PARTITIONS.
-_OPENWRT_SLOT_B_ALLOWLIST: dict[str, dict[str, Any]] = {
-    **{dst: {"op": "w", "offset": 0, "exact_size": None} for _, dst in BSP_SYNC_PAIRS_F50PRO},
-    "trustos_b": {"op": "w", "offset": 0, "exact_size": None},
-    "boot_b": {"op": "w", "offset": 0, "exact_size": None},
-    "vendor_boot_b": {"op": "w", "offset": 0, "exact_size": None},
-    "fulldumpdb": {"op": "w", "offset": 0, "exact_size": None},
-    "init_boot_b": {"op": "w_force", "offset": 0, "exact_size": None},
-    "misc": {"op": "wof", "offset": MISC_BC_OFFSET, "exact_size": 32},
-}
+def allowed_brom_ops_for_slots(
+    profile_id: str,
+    *,
+    android_slot: str = "a",
+    openwrt_slot: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build explicit per-profile BROM allowlist for symmetrical A/B slot layouts."""
+    if profile_id not in PROFILES:
+        raise ValueError(f"Unknown profile {profile_id!r}")
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot {android_slot!r}")
+    ow_slot = opposite_slot(android_slot) if openwrt_slot is None else openwrt_slot
+    if ow_slot != opposite_slot(android_slot):
+        raise ValueError(
+            f"android_slot ({android_slot!r}) and openwrt_slot ({ow_slot!r}) must be opposite A/B slots"
+        )
+    if profile_id == "1-android-ufi":
+        return {
+            f"trustos_{android_slot}": {"op": "w", "offset": 0, "exact_size": None},
+            f"init_boot_{android_slot}": {"op": "w", "offset": 0, "exact_size": None},
+        }
+    return {
+        **{dst: {"op": "w", "offset": 0, "exact_size": None} for _, dst in bsp_sync_pairs(android_slot, ow_slot)},
+        f"trustos_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
+        f"boot_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
+        f"vendor_boot_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
+        "fulldumpdb": {"op": "w", "offset": 0, "exact_size": None},
+        f"init_boot_{ow_slot}": {"op": "w_force", "offset": 0, "exact_size": None},
+        "misc": {"op": "wof", "offset": MISC_BC_OFFSET, "exact_size": 32},
+    }
+
+
+def allowed_openwrt_stage_ops(android_slot: str = "a") -> frozenset[str]:
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot {android_slot!r}")
+    return frozenset({f"trustos_{android_slot}", f"init_boot_{android_slot}"})
+
+
+# Explicit per-profile operation/partition/offset/length allowlists (default _a Android / _b OpenWrt):
+_OPENWRT_SLOT_B_ALLOWLIST: dict[str, dict[str, Any]] = allowed_brom_ops_for_slots(
+    "2-dual-stock-openwrt", android_slot="a", openwrt_slot="b"
+)
 
 PROFILE_ALLOWED_BROM_OPS: dict[str, dict[str, dict[str, Any]]] = {
-    "1-android-ufi": {
-        "trustos_a": {"op": "w", "offset": 0, "exact_size": None},
-        "init_boot_a": {"op": "w", "offset": 0, "exact_size": None},
-    },
+    "1-android-ufi": allowed_brom_ops_for_slots("1-android-ufi", android_slot="a", openwrt_slot="b"),
     "2-dual-stock-openwrt": dict(_OPENWRT_SLOT_B_ALLOWLIST),
     "3-dual-full": dict(_OPENWRT_SLOT_B_ALLOWLIST),
 }
 
-PROFILE_ALLOWED_OPENWRT_STAGE_OPS: frozenset[str] = frozenset({"trustos_a", "init_boot_a"})
+PROFILE_ALLOWED_OPENWRT_STAGE_OPS: frozenset[str] = allowed_openwrt_stage_ops("a")
 
 
 def is_link_or_reparse(path: Path) -> bool:
@@ -181,6 +229,7 @@ def build_backup_identity_record(
     board_id: str | None = None,
     usb_topology: dict[str, Any] | None = None,
     firmware_build: dict[str, Any] | None = None,
+    android_slot: str = "a",
 ) -> dict[str, Any]:
     """Assemble non-PII target identity record combining hashed unit partitions, GPT, firmware build, board_id, and USB topology."""
     part_records: dict[str, dict[str, Any]] = {}
@@ -196,10 +245,22 @@ def build_backup_identity_record(
     xml_path = backup_dir / "partition_list.xml"
     sums_path = backup_dir / "SHA256SUMS.txt"
 
-    fw_hashes: dict[str, Any] = {}
-    for fw_part in ("trustos_a", "vendor_boot_a", "init_boot_a", "boot_a"):
+    fw_hashes: dict[str, Any] = {
+        "android_slot": android_slot,
+        "immutable_stock_vendor_boot_part": f"vendor_boot_{android_slot}",
+    }
+    for fw_part in (
+        "trustos_a",
+        "vendor_boot_a",
+        "init_boot_a",
+        "boot_a",
+        "trustos_b",
+        "vendor_boot_b",
+        "init_boot_b",
+        "boot_b",
+    ):
         fp = backup_dir / fw_part
-        if fp.is_file():
+        if fp.is_file() and fp.stat().st_size > 0:
             fw_hashes[f"{fw_part}_sha256"] = sha256_file(fp)
             fw_hashes[f"{fw_part}_size_bytes"] = fp.stat().st_size
 
@@ -215,6 +276,7 @@ def build_backup_identity_record(
         "gpt_sha256": sha256_file(xml_path) if xml_path.is_file() else None,
         "backup_manifest_sha256": sha256_file(sums_path) if sums_path.is_file() else None,
         "backup_source": str(backup_dir.resolve()),
+        "android_slot": android_slot,
         "board_id": board_id,
         "usb_topology": usb_topology,
         "firmware_build": combined_fw,
@@ -389,6 +451,30 @@ def parse_boot_control(misc_bytes: bytes) -> dict[str, Any]:
         "crc32": f"0x{crc_stored:08x}",
         "raw_hex": blk.hex(),
     }
+
+
+def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int = 2) -> bytes:
+    """Build canonical 32-byte Android bootloader_control block matching upstream initramfs misc-bc-slot-*.bin layout.
+
+    - trial=False (Android permanent): target=(prio=15, tries=7, successful=1 -> 0xFF), other=(prio=15, tries=0, successful=0 -> 0x0F).
+    - trial=True  (Linux/OpenWrt trial): target=(prio=15, tries=tries, successful=0), other=(prio=14, tries=1, successful=1 -> 0x9E).
+    """
+    if target_slot not in ("a", "b") or not (1 <= tries <= 7):
+        raise ValueError(f"Invalid target_slot={target_slot!r} or tries={tries!r}")
+    blk = bytearray(32)
+    blk[0:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
+    blk[4:8] = b"BCAB"
+    blk[8] = 1
+    blk[9] = 2
+    active_off, other_off = (12, 14) if target_slot == "a" else (14, 12)
+    if trial:
+        blk[active_off] = 15 | (tries << 4)
+        blk[other_off] = 14 | (1 << 4) | 0x80
+    else:
+        blk[active_off] = 15 | (7 << 4) | 0x80
+        blk[other_off] = 15
+    struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
+    return bytes(blk)
 
 
 def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> bytes:
