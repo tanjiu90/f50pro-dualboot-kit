@@ -18,6 +18,45 @@ from host_network import (
 )
 from kit import main as kit_main
 from provision_android import wait_for_adb_slot_a
+from verify_e2e import verify_environment
+
+
+def test_plan_verify_skips_unrelated_android_after_openwrt_match(tmp_path: Path) -> None:
+    plan = tmp_path / "flash_plan.json"
+    write_json(plan, {"profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b"})
+    openwrt = {
+        "reachable": True, "plan_identity_verified": True, "model": "f50pro",
+        "slot_suffix": "_b", "luci_http_status": 200,
+    }
+    with (
+        patch("verify_e2e.audit_default_routes", return_value={"usb_default_route_leak": False}),
+        patch("verify_e2e._probe_openwrt", return_value=openwrt),
+        patch("verify_e2e._probe_android", side_effect=AssertionError("Unrelated ADB probe")),
+    ):
+        report = verify_environment(plan_path=plan)
+    assert report["overall_status"] == "PASS"
+    assert report["checks"]["plan_device_identity"]["status"] == "PASS"
+
+
+@pytest.mark.parametrize("live_usb_state,expected", [("charging,adb", "PASS"), ("rndis,adb", "FAIL"), ("", "FAIL")])
+def test_plan_verify_termux_checks_live_usb_state(
+    tmp_path: Path, live_usb_state: str, expected: str
+) -> None:
+    plan = tmp_path / "flash_plan.json"
+    write_json(plan, {"profile": "3-dual-full", "android_slot": "a", "openwrt_slot": "b"})
+    android = {
+        "reachable": True, "plan_identity_verified": True, "slot_suffix": "_a", "su_id": "0",
+        "ports": ":2333 :1146", "usb_config": "charging,adb", "usb_state": live_usb_state,
+    }
+    with (
+        patch("verify_e2e.audit_default_routes", return_value={
+            "usb_default_route_leak": False, "audit_incomplete": True, "usb_interface_unobserved": True,
+        }),
+        patch("verify_e2e._probe_android", return_value=android),
+        patch("verify_e2e._probe_openwrt", side_effect=AssertionError("Unexpected OpenWrt probe")),
+    ):
+        report = verify_environment(plan_path=plan, expected_active_os="android")
+    assert report["overall_status"] == expected
 
 
 def test_detect_host_platform_matrix() -> None:

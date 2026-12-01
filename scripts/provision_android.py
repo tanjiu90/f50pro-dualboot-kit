@@ -309,21 +309,9 @@ def provision_android(
         verify_backup_dir(backup_path, require_complete_table=True, require_existing_manifest=True)
         if sha256_file(backup_path / "SHA256SUMS.txt") != expected_sums:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
-    from build_images import MAGISK_ENV_SOURCES
+    from build_images import verify_magisk_runtime
 
-    runtime = plan.get("magisk_runtime") or {}
-    manifest_path = Path(runtime.get("manifest") or "")
-    if not manifest_path.is_file() or sha256_file(manifest_path) != runtime.get("sha256"):
-        raise ValueError("Magisk runtime manifest is missing or differs from the approved plan; rebuild the plan")
-    manifest = read_json(manifest_path)
-    entries = {item["name"]: item for item in manifest["files"]}
-    if set(entries) != set(MAGISK_ENV_SOURCES) or len(entries) != len(manifest["files"]):
-        raise ValueError("Magisk runtime manifest has an unexpected file set")
-    for name, (_, mode) in MAGISK_ENV_SOURCES.items():
-        item = entries[name]
-        local = manifest_path.parent / name
-        if item["mode"] != mode or not local.is_file() or local.stat().st_size != item["bytes"] or sha256_file(local) != item["sha256"]:
-            raise ValueError(f"Magisk runtime artifact failed verification: {name}")
+    manifest_path, entries = verify_magisk_runtime(plan)
     out_dir = Path(plan["out_dir"])
     android_slot = str(plan.get("android_slot") or "a").lower()
     if android_slot not in ("a", "b"):

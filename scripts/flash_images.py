@@ -28,6 +28,7 @@ from common import (
     REPO_ROOT,
     AuthContext,
     allowed_brom_ops_for_slots,
+    build_trial_bcab,
     compute_unit_identity_digest,
     opposite_slot,
     parse_boot_control,
@@ -97,9 +98,17 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
         if spec.get("exact_size") is not None and declared_sz != spec["exact_size"]:
             raise ValueError(f"Partition '{part}' requires exact length {spec['exact_size']} B, got {declared_sz}")
         if part == "misc":
-            boot_control = parse_boot_control(bytes(MISC_BC_OFFSET) + fpath.read_bytes())
-            if boot_control["suffix"] != f"_{openwrt_slot}":
-                raise ValueError(f"Boot control artifact does not select OpenWrt slot _{openwrt_slot}")
+            artifact = fpath.read_bytes()
+            boot_control = parse_boot_control(bytes(MISC_BC_OFFSET) + artifact)
+            if not bdir:
+                raise ValueError("OpenWrt trial boot requires backed-up boot control data")
+            baseline = (Path(bdir) / "misc").read_bytes()
+            stock = parse_boot_control(baseline)
+            trial = build_trial_bcab(baseline[MISC_BC_OFFSET:MISC_BC_OFFSET + 32], openwrt_slot)
+            fallback = boot_control["slots"][android_slot]
+            if (artifact != trial or stock["suffix"] != f"_{android_slot}"
+                    or not (fallback["successful"] or fallback["tries_remaining"])):
+                raise ValueError("Boot control artifact differs from the expected bootable OpenWrt trial and Android fallback")
         if part_caps is not None and part in part_caps and part_caps[part] > 0:
             if offset + declared_sz > part_caps[part]:
                 raise ValueError(
@@ -112,6 +121,10 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
 
     if bdir and not plan.get("device_identity"):
         raise ValueError("Flash plan missing mandatory device_identity target binding")
+    if prof["android_root"]:
+        from build_images import verify_magisk_runtime
+
+        verify_magisk_runtime(plan)
 
 
 class _SpdSession(SpdSession):

@@ -797,7 +797,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ttk.Label(left1, text="步骤 A：只读备份原厂启动槽及刷写目标（约 2~5 分钟）", style="Title.TLabel").pack(anchor="w")
             d1 = tk.Label(
                 left1,
-                text="读取本机全部可还原原厂分区并校验 SHA-256，备份完自动重启回原系统；若原目录已有备份将自动新建独立目录。",
+                text="读取并校验本机原厂启动槽和刷写目标。常规备份可能缺少 userdata、cache、blackbox 和 eMMC boot1。",
                 bg=PALETTE["card"],
                 fg=PALETTE["muted"],
                 font=("Microsoft YaHei UI", 9),

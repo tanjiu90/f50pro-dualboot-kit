@@ -211,15 +211,18 @@ def _probe_android(
     if adb_exe is None:
         return {"reachable": False, "slot_suffix": "UNKNOWN", "active_os": "UNKNOWN", "reason": "adb not available"}
     base = [str(adb_exe), "-s", serial] if serial else [str(adb_exe)]
-    if serial and ":" in serial:
-        subprocess.run([str(adb_exe), "connect", serial], capture_output=True, text=True, timeout=5, **win_no_window_kwargs())
-    res = subprocess.run(
-        [*base, "get-state"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        **win_no_window_kwargs(),
-    )
+    try:
+        if serial and ":" in serial:
+            subprocess.run([str(adb_exe), "connect", serial], capture_output=True, text=True, timeout=5, **win_no_window_kwargs())
+        res = subprocess.run(
+            [*base, "get-state"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            **win_no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"reachable": False, "slot_suffix": "UNKNOWN", "active_os": "UNKNOWN", "reason": "ADB transport query failed"}
     if res.returncode != 0 or res.stdout.strip() != "device":
         return {"reachable": False, "slot_suffix": "UNKNOWN", "active_os": "UNKNOWN"}
 
@@ -245,17 +248,22 @@ def _probe_android(
         ("slot_suffix", ["shell", "getprop", "ro.boot.slot_suffix"]),
         ("boot_completed", ["shell", "getprop", "sys.boot_completed"]),
         ("usb_config", ["shell", "getprop", "persist.sys.usb.config"]),
+        ("usb_state", ["shell", "getprop", "sys.usb.state"]),
         ("su_id", ["shell", f"{su_bin} -c {q_id}"]),
         ("ports", ["shell", f"{su_bin} -c {q_ports}"]),
     ):
-        r = subprocess.run(
-            [*base, *args],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            **win_no_window_kwargs(),
-        )
-        info[key] = r.stdout.strip()
+        try:
+            r = subprocess.run(
+                [*base, *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **win_no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            info[key] = r.stdout.strip()
     if info.get("slot_suffix") not in ("_a", "_b"):
         info["slot_suffix"] = "UNKNOWN"
     return info
@@ -440,6 +448,10 @@ def verify_environment(
             raise ValueError(f"Unable to parse --plan JSON {plan_path}: {exc}") from exc
         if not isinstance(plan_obj, dict):
             raise ValueError(f"Malformed --plan JSON object in {plan_path}")
+        plan_profile = plan_obj.get("profile")
+        if plan_profile not in PROFILES or (profile_id is not None and plan_profile != profile_id):
+            raise ValueError("Flash plan profile does not match the requested verification profile")
+        profile_id = plan_profile
         p_and = plan_obj.get("android_slot")
         p_ow = plan_obj.get("openwrt_slot")
         if p_and is not None and p_and not in ("a", "b"):
@@ -466,26 +478,44 @@ def verify_environment(
     except FileNotFoundError:
         adb_exe = None
 
-    include_android_usb = bool(profile_id and PROFILES.get(profile_id, {}).get("android_root"))
+    profile = PROFILES.get(profile_id) if profile_id else None
+    need_ow = (profile is None or profile["openwrt"]) and expected_active_os != "android"
+    need_an = (profile is None or profile["android_root"]) and expected_active_os != "openwrt"
+    if not (need_ow or need_an):
+        raise ValueError("Expected active OS is outside the selected profile")
+    include_android_usb = bool(profile and profile["android_root"])
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
-    ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj)
-    an = _probe_android(adb_exe, serial=serial, plan=plan_obj)
+    ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj) if need_ow else {}
+    matched_ow = ow.get("plan_identity_verified") is True
+    if need_an and not (plan_obj is not None and matched_ow and expected_active_os == "auto"):
+        an = _probe_android(adb_exe, serial=serial, plan=plan_obj)
+    else:
+        an = {}
+    matched_an = an.get("plan_identity_verified") is True
+    active_os = expected_active_os
+    if plan_obj is not None and expected_active_os == "auto" and matched_ow != matched_an:
+        active_os = "openwrt" if matched_ow else "android"
+    usb_functions = set(str(an.get("usb_config", "")).split(","))
+    active_usb_functions = set(str(an.get("usb_state", "")).split(","))
+    if (matched_an and active_os == "android" and host_routes.get("usb_interface_unobserved")
+            and usb_functions in ({"charging", "adb"}, {"adb"})
+            and active_usb_functions in ({"charging", "adb"}, {"adb"})):
+        host_routes = dict(host_routes, audit_incomplete=False, warning="", usb_interface_expected=False)
     verdict = evaluate_e2e_checks(
         profile_id=profile_id,
         host_routes=host_routes,
         openwrt=ow,
         android=an,
         check_openclash=check_openclash,
-        expected_active_os=expected_active_os,
+        expected_active_os=active_os,
         expected_openwrt_slot=exp_ow,
         expected_android_slot=exp_and,
     )
     if plan_obj is not None:
-        bound = [o.get("plan_identity_verified") for o in (ow, an) if o.get("reachable")]
-        matched = bool(bound) and all(bound)
+        matched = (matched_ow if active_os == "openwrt" else matched_an if active_os == "android" else matched_ow != matched_an)
         verdict["checks"]["plan_device_identity"] = {
             "status": "PASS" if matched else "FAIL",
-            "detail": "Reachable devices match the flash plan" if matched else "Could not establish the flash plan identity for every reachable device",
+            "detail": "Active device matches the flash plan" if matched else "Could not establish one active device matching the flash plan",
         }
         if not matched:
             verdict["overall_status"] = "FAIL"

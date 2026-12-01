@@ -8,8 +8,8 @@ This document defines the strict deterministic execution protocol for any AI cod
 
 1. **NEVER touch `FORBIDDEN_PARTITIONS`**: Never read-modify-write or flash `splloader`, `prodnv`, `calinv`, `ztecfg`, `ztepersist`, `persist`, `miscdata`, `super`, `userdata`, or modem NV/calibration partitions.
 2. **Mandatory Full Verified BROM Backup First**: Never proceed to `flash` or `provision` without a verified local BROM backup (`verification_report.json` with `checks_passed: true`) dumped from **this exact physical device**. Live `kit.py backup` enters `SPRD4:AutoD` and resets the device, so it explicitly requires `--authorize-device-reboot`; offline `kit.py plan` / `kit.py auto` (without `--execute`) never triggers `REBOOT_DEVICE`, downloads, or device mutations. When running full `kit.py auto --execute` without `--reuse-backup`, `backup -> inspect -> build -> flash` executes inside **one single `SPRD4:AutoD` session** (zero mid-flow reboot/USB replug), automatically rebooting via WebUI / OpenWrt SSH / ADB whenever available.
-3. **Never Flash Foreign Images (Per-Unit Identity Bound)**: Always run `kit.py inspect` and `kit.py build` against the target device's own backup so `flash_plan.json` embeds the cryptographic `unit_identity_digest` (`ztecfg`/`persist` SHA-256 + GPT), `trustos_noavb.img` derives from its own active-slot `sml_{android}` + `trustos_{android}`, and `vendor_boot_{openwrt}` retains its exact DTB. `flash_images.py` refuses mismatched targets unless explicitly acknowledged.
-4. **Dry-Run & Failure Recovery Gate**: Execute `kit.py plan` (or `kit.py auto` **without `--execute`**) and `kit.py flash --plan ...` (without `--execute`) first, present the partition allowlist/summary, `unit_identity_digest`, detected `board_id`, and selected profile to the user, and obtain explicit approval before `--execute`. If any write/readback/GPT check fails during `flash --execute`, the tool **stops immediately without calling `reset` or switching slots** and records state in `flash_state.json` — inspect `flash_failure_report.json` before touching hardware.
+3. **Per-Unit Identity**. Build from the target's own verified backup. The plan binds its GPT, per-unit identity hashes and stock boot artifacts. A missing or mismatched identity blocks writing.
+4. **Dry-Run & Failure Recovery**. Run `kit.py plan` and `kit.py flash --plan ...` without `--execute`. Present the partition summary, per-unit identity digest, detected board and profile. Obtain explicit approval before execution. The flasher stops without resetting on write, readback or GPT failure. If a boot-control write was attempted and its readback failed, inspect `flash_failure_report.json` and read the live boot-control block before rebooting.
 5. **Host Network & USB Mode Preservation**: Only verified F50 Pro USB interfaces (`1D6B:0104`) are isolated by `host_network.py` (using snapshots and never modifying phone USB tethering, USB-C docks, or Wi-Fi `192.168.0.1`). `provision-openwrt` preserves working USB modes (`ncm`/`ecm`/`rndis`) unless `--usb-net-mode` explicitly changes it.
 6. **Zero PII / Credentials in Commits**: Never commit anything under `build/`, `bundle-cache/`, `dist/`, `.venv/`, backup directories, `openwrt-credentials.json`, or personal subscriptions into Git.
 7. **Download Mode Boundary (`SPRD4:AutoD` vs `SPRD3`)**: `kit.py backup` and `kit.py flash` use **`SPRD4:AutoD`** (U-Boot `autodloader`), which requires intact on-device `SPL + U-Boot`. Bare-metal `SPRD3` BootROM unbricking if `SPL` or active `U-Boot` fails to load is **not bundled** (no `UMS9632` signed `FDL1/FDL2` or factory `.pac`), and `r all` does not dump `splloader_bak` (`eMMC boot1`). Verify `uboot_{openwrt}` readback succeeds before switching slots.
@@ -163,13 +163,13 @@ Confirm:
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py verify `
   --profile <PROFILE_ID> `
+  --expected-active-os <openwrt|android> `
   --plan build\device-session\build\flash_plan.json `
   --credentials-file build\device-session\build\openwrt-credentials.json `
-  --openclash `
   --out build\device-session\final_verify_report.json
 ```
 
 Verify in final output (`exit code == 0` and `overall_status == "PASS"`):
-1. `checks.host_route_isolation.status == "PASS"` (`host_routes.usb_default_route_leak == false`)
+1. `host_routes.usb_default_route_leak == false` and the route check is `PASS` for dual boot or `NOT_APPLICABLE` for Profile 1. Use `--openclash` when the selected installation includes OpenClash.
 2. Real boot evidence checked (`/proc/cmdline` or `bootargs`, never `wifi_device` spoofed as slot; inactive slot under `3-dual-full` marked `NOT_TESTED`, unused profile sides marked `NOT_APPLICABLE`)
 3. Report final summary concisely with profile, `board_id`, backup path, credentials file path (if generated), and live switch instructions (`5s` long press physical key).

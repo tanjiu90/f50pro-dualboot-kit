@@ -52,6 +52,7 @@ def run_preflight(
     adb_pubkey: Path | None = None,
     operation: str = "all",
     profile: str | None = None,
+    expected_active_os: str = "auto",
 ) -> dict[str, Any]:
     """Verify host Python modules, extracted tools, ADB RSA pubkey, and route hygiene without touching devices."""
     plat = detect_host_platform()
@@ -94,6 +95,11 @@ def run_preflight(
     elif operation in ("verify", "probe"):
         req_mods = ("paramiko",)
         req_tools = ("adb",) if (profile and need_android) else ()
+        if operation == "verify":
+            requires_adb = expected_active_os == "android" or (
+                expected_active_os == "auto" and need_android and not need_openwrt
+            )
+            req_tools = ("adb",) if requires_adb else ()
 
     missing_modules = [m for m in req_mods if not mods.get(m)]
     missing_tools = [t for t in req_tools if not tools.get(t)]
@@ -147,9 +153,13 @@ def assert_preflight_ready(
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     profile: str | None = None,
     adb_pubkey: Path | None = None,
+    expected_active_os: str = "auto",
 ) -> dict[str, Any]:
     """Fail immediately before live device actions when required host modules or tools are missing."""
-    rep = run_preflight(tools_dir=tools_dir, adb_pubkey=adb_pubkey, operation=operation, profile=profile)
+    rep = run_preflight(
+        tools_dir=tools_dir, adb_pubkey=adb_pubkey, operation=operation,
+        profile=profile, expected_active_os=expected_active_os,
+    )
     if not rep["ready"]:
         raise RuntimeError(f"Preflight check failed before {operation}: {rep['blocking_reasons']}")
     return rep
@@ -996,7 +1006,10 @@ def main(argv: list[str] | None = None) -> int:
             serial=args.adb_serial,
         )
     elif cmd == "verify":
-        assert_preflight_ready(operation="verify", tools_dir=args.tools_dir, profile=args.profile)
+        assert_preflight_ready(
+            operation="verify", tools_dir=args.tools_dir, profile=args.profile,
+            expected_active_os=args.expected_active_os,
+        )
         cred_p = _rel(args.credentials_file) if args.credentials_file else None
         auth_ctx = resolve_auth_context(
             explicit_password=args.root_password,

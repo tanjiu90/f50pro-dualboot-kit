@@ -70,6 +70,19 @@ def test_dual_boot_plan_requires_all_boot_partitions(synthetic_env: dict[str, Pa
         validate_plan_safety(plan)
 
 
+def test_missing_magisk_runtime_is_rejected_during_preview(synthetic_env: dict[str, Path]) -> None:
+    out_dir = synthetic_env["out_dir"] / "missing_runtime"
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"], profile_id="1-android-ufi", out_dir=out_dir,
+        tools_dir=synthetic_env["tools_dir"], adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    plan.pop("magisk_runtime")
+    path = out_dir / "flash_plan.json"
+    write_json(path, plan)
+    with pytest.raises(ValueError, match="Magisk runtime manifest"):
+        execute_flash(path, execute=False)
+
+
 def test_kit_cli_preflight_and_dry_run(synthetic_env: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
     """Exercise kit.py preflight, backup --verify-only, build, and flash dry-run CLI commands."""
     assert kit_main(["preflight"]) == 0

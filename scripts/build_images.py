@@ -324,6 +324,24 @@ def _op(
     return item
 
 
+def verify_magisk_runtime(plan: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    """Check the exact runtime staged by the approved plan before any device writes."""
+    runtime = plan.get("magisk_runtime") or {}
+    manifest_path = Path(runtime.get("manifest") or "")
+    if not manifest_path.is_file() or sha256_file(manifest_path) != runtime.get("sha256"):
+        raise ValueError("Magisk runtime manifest is missing or differs from the approved plan; rebuild the plan")
+    manifest = read_json(manifest_path)
+    entries = {item["name"]: item for item in manifest["files"]}
+    if set(entries) != set(MAGISK_ENV_SOURCES) or len(entries) != len(manifest["files"]):
+        raise ValueError("Magisk runtime manifest has an unexpected file set")
+    for name, (_, mode) in MAGISK_ENV_SOURCES.items():
+        item = entries[name]
+        local = manifest_path.parent / name
+        if item["mode"] != mode or not local.is_file() or local.stat().st_size != item["bytes"] or sha256_file(local) != item["sha256"]:
+            raise ValueError(f"Magisk runtime artifact failed verification: {name}")
+    return manifest_path, entries
+
+
 def build_profile(
     *,
     backup_dir: Path,

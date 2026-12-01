@@ -1202,6 +1202,7 @@ def audit_default_routes(
             info["warning"] = f"ip route inspection failed (rc4={r4.returncode}, rc6={r6.returncode})"
         elif plat == "android-arm64" and not target_names:
             info["audit_incomplete"] = True
+            info["usb_interface_unobserved"] = True
             info["warning"] = "No positively identified F50 Pro USB interface"
         return info
 
