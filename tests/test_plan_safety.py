@@ -58,6 +58,18 @@ def test_corrupted_artifact_sha_fails_dry_run(synthetic_env: dict[str, Path]) ->
         execute_flash(out_dir / "flash_plan.json", execute=False)
 
 
+def test_dual_boot_plan_requires_all_boot_partitions(synthetic_env: dict[str, Path]) -> None:
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="2-dual-stock-openwrt",
+        out_dir=synthetic_env["out_dir"] / "incomplete_plan",
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    plan["operations"] = [op for op in plan["operations"] if op["partition"] != "uboot_b"]
+    with pytest.raises(ValueError, match="Missing required.*uboot_b"):
+        validate_plan_safety(plan)
+
+
 def test_kit_cli_preflight_and_dry_run(synthetic_env: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
     """Exercise kit.py preflight, backup --verify-only, build, and flash dry-run CLI commands."""
     assert kit_main(["preflight"]) == 0

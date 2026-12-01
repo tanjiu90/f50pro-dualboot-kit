@@ -28,6 +28,7 @@ from common import (
     resolve_auth_context,
     resolve_tool,
     sha256_bytes,
+    sha256_file,
     win_no_window_kwargs,
     write_json,
 )
@@ -295,6 +296,34 @@ def provision_android(
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
     plan = read_json(plan_path)
     profile_id = plan["profile"]
+    if profile_id not in ("1-android-ufi", "3-dual-full"):
+        raise ValueError(f"Profile {profile_id!r} does not permit Android provisioning")
+    if profile_id == "1-android-ufi":
+        from brom_backup import verify_backup_dir
+
+        backup_dir = plan.get("backup_dir")
+        expected_sums = plan.get("backup_sha256sums_sha256")
+        if not backup_dir or not expected_sums:
+            raise ValueError("Android provisioning requires an approved backup manifest")
+        backup_path = Path(backup_dir)
+        verify_backup_dir(backup_path, require_complete_table=True, require_existing_manifest=True)
+        if sha256_file(backup_path / "SHA256SUMS.txt") != expected_sums:
+            raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
+    from build_images import MAGISK_ENV_SOURCES
+
+    runtime = plan.get("magisk_runtime") or {}
+    manifest_path = Path(runtime.get("manifest") or "")
+    if not manifest_path.is_file() or sha256_file(manifest_path) != runtime.get("sha256"):
+        raise ValueError("Magisk runtime manifest is missing or differs from the approved plan; rebuild the plan")
+    manifest = read_json(manifest_path)
+    entries = {item["name"]: item for item in manifest["files"]}
+    if set(entries) != set(MAGISK_ENV_SOURCES) or len(entries) != len(manifest["files"]):
+        raise ValueError("Magisk runtime manifest has an unexpected file set")
+    for name, (_, mode) in MAGISK_ENV_SOURCES.items():
+        item = entries[name]
+        local = manifest_path.parent / name
+        if item["mode"] != mode or not local.is_file() or local.stat().st_size != item["bytes"] or sha256_file(local) != item["sha256"]:
+            raise ValueError(f"Magisk runtime artifact failed verification: {name}")
     out_dir = Path(plan["out_dir"])
     android_slot = str(plan.get("android_slot") or "a").lower()
     if android_slot not in ("a", "b"):
@@ -354,19 +383,13 @@ def provision_android(
     switched_to_openwrt = False
     try:
         # 1. Stage complete Magisk 10+1 runtime in /data/adb/magisk
-        stage_cfg = plan.get("android_a_stage") if isinstance(plan.get("android_a_stage"), dict) else {}
-        env_dir_raw = stage_cfg.get("magisk_env_dir")
-        env_dir = Path(env_dir_raw) if env_dir_raw else (out_dir / "stage3" / f"magisk-{android_slot}" / "magisk-env")
-        if not env_dir.is_dir():
-            env_dir = out_dir / "stage3" / "magisk-a" / "magisk-env"
-        manifest = read_json(env_dir / "manifest.json")
         _su(adb_exe, "mkdir -p /data/adb/magisk /data/adb/service.d && chmod 700 /data/adb", serial=serial)
-        for item in manifest["files"]:
-            name = item["name"]
+        for name, item in entries.items():
             tmp_dst = f"/data/local/tmp/m_{name}"
-            _adb(adb_exe, ["push", str(env_dir / name), tmp_dst], serial=serial)
+            _adb(adb_exe, ["push", str(manifest_path.parent / name), tmp_dst], serial=serial)
             _su(
                 adb_exe,
+                f"test \"$(sha256sum < {tmp_dst} | cut -d ' ' -f 1)\" = {item['sha256']} && "
                 f"mv {tmp_dst} /data/adb/magisk/{name} && chmod {item['mode']} /data/adb/magisk/{name}",
                 serial=serial,
             )

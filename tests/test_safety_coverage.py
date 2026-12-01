@@ -81,9 +81,7 @@ def test_flash_aborts_on_wof_verify_failure(synthetic_env: dict[str, Path], tmp_
         tools_dir=synthetic_env["tools_dir"],
     )
     good_tbl = list(parse_partition_xml(synthetic_env["backup_dir"] / "partition_list.xml").items())
-    # Keep only wof op so we exercise wof check cleanly
-    plan["operations"] = [o for o in plan["operations"] if o["op"] == "wof"]
-    write_json(out_dir / "wof_only.json", plan)
+    images = {op["partition"]: Path(op["file"]) for op in plan["operations"]}
     orig_misc = (synthetic_env["backup_dir"] / "misc").read_bytes()
 
     fake_sess = MagicMock()
@@ -93,14 +91,16 @@ def test_flash_aborts_on_wof_verify_failure(synthetic_env: dict[str, Path], tmp_
     def _dev_a_identity_then_wof(part: str, sz: int, fname: str) -> bytes:
         if "_id_probe" in fname:
             return (synthetic_env["backup_dir"] / part).read_bytes()[:sz]
-        return next(misc_calls)
+        if part == "misc":
+            return next(misc_calls)
+        return images[part].read_bytes()[:sz]
 
     fake_sess.read_part.side_effect = _dev_a_identity_then_wof
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump.exe"), patch(
         "flash_images._SpdSession", return_value=fake_sess
     ):
         with pytest.raises(RuntimeError, match="Offset write safety check failed"):
-            execute_flash(out_dir / "wof_only.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+            execute_flash(out_dir / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
 
 
 def test_host_network_detects_ncm_and_rndis_route_leaks() -> None:

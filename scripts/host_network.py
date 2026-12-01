@@ -152,9 +152,9 @@ def select_target_usb_adapters(
 
         if usb_topology:
             topo_ok = True
-            if usb_topology.get("port_path") and port_path and str(usb_topology["port_path"]) != port_path:
+            if usb_topology.get("port_path") and str(usb_topology["port_path"]) != port_path:
                 topo_ok = False
-            if usb_topology.get("serial") and serial and str(usb_topology["serial"]) != serial:
+            if usb_topology.get("serial") and str(usb_topology["serial"]) != serial:
                 topo_ok = False
             if not topo_ok:
                 ignored.append({"candidate": name or bsd_dev, "reason": "USB topology/serial mismatch"})
@@ -433,10 +433,13 @@ def correlate_macos_net_candidates(
 
 def _parse_macos_default_lines(netstat_output: str) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
+    netif_column = 3
     for raw in netstat_output.splitlines():
         parts = raw.split()
-        if len(parts) >= 4 and parts[0] == "default":
-            out.append({"destination": parts[0], "gateway": parts[1], "flags": parts[2], "netif": parts[-1]})
+        if parts and parts[0] == "Destination" and "Netif" in parts:
+            netif_column = parts.index("Netif")
+        elif len(parts) > netif_column and parts[0] == "default":
+            out.append({"destination": parts[0], "gateway": parts[1], "flags": parts[2], "netif": parts[netif_column]})
     return out
 
 
@@ -456,9 +459,11 @@ def parse_macos_netstat_routes(v4_text: str, v6_text: str, target_bsd_devs: set[
 
 def _detect_macos_candidates() -> list[dict[str, Any]]:
     ord_res = _run_cmd(["networksetup", "-listnetworkserviceorder"], check=False)
-    svcs = parse_macos_network_service_order(ord_res.stdout) if ord_res.returncode == 0 else []
     usb_res = _run_cmd(["system_profiler", "SPUSBDataType", "-json"], check=False)
-    spusb = parse_macos_spusb_net_devices(usb_res.stdout) if usb_res.returncode == 0 else []
+    if ord_res.returncode or usb_res.returncode:
+        raise RuntimeError("macOS USB or network-service enumeration failed")
+    svcs = parse_macos_network_service_order(ord_res.stdout)
+    spusb = parse_macos_spusb_net_devices(usb_res.stdout)
     return correlate_macos_net_candidates(svcs, spusb)
 
 
@@ -1147,7 +1152,7 @@ def audit_default_routes(
         return info
 
     plat = detect_host_platform()
-    if plat in ("linux-x64", "linux-arm64"):
+    if plat in ("linux-x64", "linux-arm64", "android-arm64"):
         cands = _detect_linux_net_candidates()
         sel = select_target_usb_adapters(
             cands,
@@ -1195,10 +1200,16 @@ def audit_default_routes(
         if r4.returncode != 0 or r6.returncode != 0:
             info["audit_incomplete"] = True
             info["warning"] = f"ip route inspection failed (rc4={r4.returncode}, rc6={r6.returncode})"
+        elif plat == "android-arm64" and not target_names:
+            info["audit_incomplete"] = True
+            info["warning"] = "No positively identified F50 Pro USB interface"
         return info
 
     if plat == "macos":
-        cands = _detect_macos_candidates()
+        try:
+            cands = _detect_macos_candidates()
+        except (OSError, RuntimeError) as exc:
+            return {"host_platform": plat, "usb_default_route_leak": False, "audit_incomplete": True, "warning": str(exc)}
         sel = select_target_usb_adapters(
             cands,
             target_iface=target_iface,
@@ -1234,19 +1245,7 @@ def audit_default_routes(
             info["warning"] = f"netstat route inspection failed (rc4={r4.returncode}, rc6={r6.returncode})"
         return info
 
-    # Android host (Termux / rooted phone): read-only check without falsely claiming 192.168.0.1 Wi-Fi is a leak
-    routes_txt = ""
-    if shutil.which("ip"):
-        res = _run_cmd(["ip", "route", "show", "default"], check=False)
-        if res.returncode == 0:
-            routes_txt = res.stdout.strip()
-    leak = "192.168.77." in routes_txt
-    return {
-        "host_platform": plat,
-        "rooted": bool(hasattr(os, "geteuid") and os.geteuid() == 0),
-        "default_routes_text": routes_txt,
-        "usb_default_route_leak": leak,
-    }
+    return {"host_platform": plat, "usb_default_route_leak": False, "audit_incomplete": True}
 
 
 def main() -> int:

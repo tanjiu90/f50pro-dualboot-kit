@@ -936,6 +936,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
             expected_plan_sha256=args.expected_plan_sha256,
         )
+        if args.execute and out.get("reset_sent") is not True:
+            exit_code = 1
     elif cmd == "rollback-a":
         if args.execute:
             assert_preflight_ready(operation="flash", tools_dir=args.tools_dir)

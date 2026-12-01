@@ -96,11 +96,19 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
             raise ValueError(f"Size mismatch for {part}: file={actual_sz} declared={declared_sz}")
         if spec.get("exact_size") is not None and declared_sz != spec["exact_size"]:
             raise ValueError(f"Partition '{part}' requires exact length {spec['exact_size']} B, got {declared_sz}")
+        if part == "misc":
+            boot_control = parse_boot_control(bytes(MISC_BC_OFFSET) + fpath.read_bytes())
+            if boot_control["suffix"] != f"_{openwrt_slot}":
+                raise ValueError(f"Boot control artifact does not select OpenWrt slot _{openwrt_slot}")
         if part_caps is not None and part in part_caps and part_caps[part] > 0:
             if offset + declared_sz > part_caps[part]:
                 raise ValueError(
                     f"Write for '{part}' ({offset}+{declared_sz} B) exceeds GPT capacity ({part_caps[part]} B)"
                 )
+
+    missing = allowlist.keys() - {part for _, part, _ in seen_targets}
+    if missing:
+        raise ValueError(f"Missing required flash operations: {', '.join(sorted(missing))}")
 
     if bdir and not plan.get("device_identity"):
         raise ValueError("Flash plan missing mandatory device_identity target binding")
@@ -185,11 +193,11 @@ def _verify_live_target_identity(
 
     unit_specs = identity.get("unit_identity_partitions") or {}
     if identity.get("identity_strength") != "strong" or not unit_specs or not identity.get("unit_identity_sha256"):
-        if not confirm_weak_identity:
-            raise RuntimeError(
-                "Target device identity is weak/insufficient (missing non-zero per-unit calibration/identity digest). "
-                "Automatic flash refused; verify physical target manually and pass explicit confirmation if intentional."
-            )
+        legacy = " The legacy confirmation option cannot authorize writing." if confirm_weak_identity else ""
+        raise RuntimeError(
+            "Target device identity is weak/insufficient (missing non-zero per-unit calibration/identity digest). "
+            f"Capture a strongly identified backup and rebuild the plan.{legacy}"
+        )
     if live_board_id and identity.get("board_id") and str(live_board_id) != str(identity["board_id"]):
         raise RuntimeError(f"Target board_id mismatch: plan={identity['board_id']} vs live={live_board_id}")
     if live_usb_topology and identity.get("usb_topology"):
@@ -418,13 +426,12 @@ def execute_flash(
         sess.safe_unlink("misc_id_probe_slot.bin")
         live_bcab_pre = parse_boot_control(live_misc_pre)
         expected_and_suffix = f"_{android_slot}"
+        if live_bcab_pre.get("suffix") != expected_and_suffix:
+            raise RuntimeError(
+                f"Live misc+2048 active slot ({live_bcab_pre.get('suffix')!r}) differs from plan's "
+                f"expected Android slot ({expected_and_suffix!r}); re-backup and rebuild plan before flashing."
+            )
         if not allow_dirty_target:
-            if live_bcab_pre.get("suffix") != expected_and_suffix:
-                raise RuntimeError(
-                    f"Live misc+2048 active slot ({live_bcab_pre.get('suffix')!r}) differs from plan's "
-                    f"expected Android slot ({expected_and_suffix!r}); re-backup and rebuild plan before flashing "
-                    "(or pass --allow-dirty-target only if intentionally re-flashing)."
-                )
             if len(stock_misc_bytes) >= MISC_BC_OFFSET + 32 and live_misc_pre[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] != stock_misc_bytes[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]:
                 raise RuntimeError(
                     "Live misc+2048 BCAB changed since backup was captured; refusing stale plan before any partition write."
@@ -571,7 +578,7 @@ def execute_flash(
             "failed_stage": failed_stage,
             "error": str(exc),
             "reset_sent": False,
-            "slot_switched": False,
+            "slot_switched": None if failed_stage.startswith(("offset_write:", "offset_readback:")) else False,
             "auto_rollback_attempted": False,
             "verified_partitions": verified_partitions,
             "pending_operations": pending,
@@ -861,7 +868,7 @@ def main() -> int:
     parser.add_argument("--adb-serial")
     parser.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
     parser.add_argument("--usb-dev", help="Explicit Termux OTG /dev/bus/usb/XXX/YYY path for --spd-mode termux-usb")
-    parser.add_argument("--confirm-weak-identity", action="store_true", help="Explicit manual override only if unit identity partitions are absent/all-zero")
+    parser.add_argument("--confirm-weak-identity", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-dirty-target", action="store_true", help="Allow overwriting live partitions that differ from verified backup baseline")
     parser.add_argument("--board-id", help="Expected target board_id (1 or 6)")
     parser.add_argument("--execute", action="store_true", help="Actually flash device (default is dry-run)")
@@ -882,7 +889,7 @@ def main() -> int:
         board_id=args.board_id,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 1 if args.execute and res.get("reset_sent") is not True else 0
 
 
 if __name__ == "__main__":

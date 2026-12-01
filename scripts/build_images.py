@@ -584,6 +584,10 @@ def build_profile(
     sums_path = backup_dir / "SHA256SUMS.txt"
     touches_a = profile["android_root"] if effective_android_slot == "a" else profile["openwrt"]
     touches_b = profile["openwrt"] if effective_android_slot == "a" else profile["android_root"]
+    magisk_runtime = None
+    if profile["android_root"]:
+        runtime_manifest = magisk_dir / "magisk-env" / "manifest.json"
+        magisk_runtime = {"manifest": str(runtime_manifest), "sha256": sha256_file(runtime_manifest)}
     plan = {
         "plan_version": 3,
         "profile": profile_id,
@@ -613,6 +617,7 @@ def build_profile(
         "operations": ops,
         "total_brom_write_bytes": sum(o["size_bytes"] for o in ops),
         "android_a_stage": android_stage,
+        "magisk_runtime": magisk_runtime,
     }
     write_json(out_dir / "flash_plan.json", plan)
     return plan

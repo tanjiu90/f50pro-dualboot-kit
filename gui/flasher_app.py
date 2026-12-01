@@ -794,7 +794,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             r1.pack(fill="x")
             left1 = tk.Frame(r1, bg=PALETTE["card"])
             left1.pack(side="left", fill="x", expand=True)
-            ttk.Label(left1, text="步骤 A：全量只读备份原厂闪存（约 2~5 分钟，零写入风险）", style="Title.TLabel").pack(anchor="w")
+            ttk.Label(left1, text="步骤 A：只读备份原厂启动槽及刷写目标（约 2~5 分钟）", style="Title.TLabel").pack(anchor="w")
             d1 = tk.Label(
                 left1,
                 text="读取本机全部可还原原厂分区并校验 SHA-256，备份完自动重启回原系统；若原目录已有备份将自动新建独立目录。",
@@ -1639,7 +1639,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 if cfg["webui_pw"] != "":
                     args.append("--secrets-stdin")
                     secrets_payload = {"webui_password": cfg["webui_pw"]}
-                self.log_from_worker("开始只读全量备份原厂闪存（约 2~5 分钟，期间设备会自动重启进下载模式，请勿拔线）...", "INFO")
+                self.log_from_worker("开始读取原厂分区（约 2~5 分钟，期间设备会自动重启进下载模式，请勿拔线）...", "INFO")
                 rc, out = self._run_subprocess_streaming(
                     build_worker_command("--run-kit", cfg["kit_root"], args),
                     cfg=cfg,
@@ -1648,13 +1648,19 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 )
                 if rc != 0:
                     raise RuntimeError(f"原厂分区备份失败（exit={rc}）：\n{out[-1500:]}")
-                self.log_from_worker("[OK] 原厂全量备份成功并校验通过（请继续点击「② 生成并核对干跑预览」）。", "OK")
+                report = json.loads((bdir / "verification_report.json").read_text(encoding="utf-8"))
+                coverage = report.get("backup_coverage") or {}
+                if not report.get("checks_passed") or not coverage.get("flashed_targets_and_boot_slots_covered"):
+                    raise RuntimeError("备份报告未确认启动槽和刷写目标的覆盖。")
+                full = coverage.get("full_emmc_including_userdata_and_boot1_covered") is True
+                scope = "整盘覆盖已确认。" if full else "已校验启动槽和刷写目标。userdata、cache、blackbox 和 eMMC boot1 可能缺失，无法用于整盘恢复。"
+                self.log_from_worker(f"[OK] 原厂分区备份已校验。{scope}", "OK")
                 self._post_ui(
                     "call",
-                    lambda d=bdir: messagebox.showinfo("原厂备份成功", f"原厂分区已完整备份并校验通过！\n路径：{d}\n下一步请点击「② 生成并核对干跑预览」。"),
+                    lambda d=bdir, msg=scope: messagebox.showinfo("原厂分区备份已校验", f"{msg}\n路径：{d}\n下一步请点击「② 生成并核对干跑预览」。"),
                 )
 
-            self._launch_bg_task("正在全量只读备份原厂分区（切勿拔线）...", task)
+            self._launch_bg_task("正在备份原厂分区（切勿拔线）...", task)
 
         def _action_dry_run_plan(self) -> None:
             if not self._validate_common_form():

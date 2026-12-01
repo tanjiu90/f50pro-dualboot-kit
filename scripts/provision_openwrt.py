@@ -1261,10 +1261,8 @@ def verify_target_identity_with_runner(
 
     unit_specs = identity.get("unit_identity_partitions") or {}
     if identity.get("identity_strength") != "strong" or not unit_specs or not identity.get("unit_identity_sha256"):
-        if not confirm_weak_identity:
-            raise RuntimeError(
-                f"Target device identity is weak/insufficient; refusing automatic {context_label} mutation."
-            )
+        legacy = " Legacy manual confirmation cannot replace per-unit evidence." if confirm_weak_identity else ""
+        raise RuntimeError(f"Target device identity is weak/insufficient for {context_label}.{legacy}")
 
     def _extract_hex64(out: str) -> str:
         for ln in reversed(out.splitlines()):
@@ -1520,8 +1518,9 @@ def provision_openwrt(
             "uci set unisoc_modem.main.wifi_device='phy0-ap0'",
             "uci set luci.main.lang='zh_cn'",
             "uci set luci.main.mediaurlbase='/luci-static/aurora'",
-            "uci -q delete network.wan.device || true",
-            f"WIFI_SEC=default_radio0; uci -q get wireless.default_radio0 >/dev/null || WIFI_SEC=@wifi-iface[0]; uci set wireless.$WIFI_SEC.ssid={_shq(wifi_ssid)}",
+            "(uci -q delete network.wan.device || true)",
+            "{ WIFI_SEC=default_radio0; uci -q get wireless.default_radio0 >/dev/null || WIFI_SEC=@wifi-iface[0]; }",
+            f"uci set wireless.$WIFI_SEC.ssid={_shq(wifi_ssid)}",
             f"if [ -f /etc/mu300/hotspot.conf ]; then (grep -v '^SSID=' /etc/mu300/hotspot.conf; printf 'SSID=%s\\n' {_shq(wifi_ssid)}) > /tmp/hotspot.conf.new && mv /tmp/hotspot.conf.new /etc/mu300/hotspot.conf; fi",
         ]
         if effective_wifi_pw:
@@ -1536,12 +1535,12 @@ def provision_openwrt(
             "uci commit luci",
             "uci commit network",
             "uci commit wireless",
-            "/etc/init.d/f50pro-leds enable >/dev/null 2>&1 || true",
-            "/etc/init.d/f50pro-leds restart >/dev/null 2>&1 || true",
-            "/etc/init.d/mu300-sysd restart >/dev/null 2>&1 || true",
-            "/etc/init.d/rpcd restart >/dev/null 2>&1 || true",
-            "/etc/init.d/uhttpd restart >/dev/null 2>&1 || true",
-            "wifi reload >/dev/null 2>&1 || true",
+            "(/etc/init.d/f50pro-leds enable >/dev/null 2>&1 || true)",
+            "(/etc/init.d/f50pro-leds restart >/dev/null 2>&1 || true)",
+            "(/etc/init.d/mu300-sysd restart >/dev/null 2>&1 || true)",
+            "(/etc/init.d/rpcd restart >/dev/null 2>&1 || true)",
+            "(/etc/init.d/uhttpd restart >/dev/null 2>&1 || true)",
+            "(wifi reload >/dev/null 2>&1 || true)",
         ])
         wifi_err: str | None = None
         try:

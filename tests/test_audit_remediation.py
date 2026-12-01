@@ -668,14 +668,15 @@ def test_build_ota_capacity_vendor_boot_v4_and_flash_edge_cases(
 
 def test_host_network_disambiguation_snapshot_restore_and_fetch_cache_integrity(tmp_path: Path) -> None:
     """Cover empty-serial ambiguity, smart-quote PS escaping, snapshot preservation, DHCP DNS reset, tar guard, and exact cache validation."""
-    # 1. Two candidates missing serial remain ambiguous even when usb_topology specifies serial
+    # 1. A supplied serial must match concrete evidence, even when only one interface exists.
     two_no_serial = [
         {"name": "usb1", "device": "usb1", "vid": "1d6b", "pid": "0104", "serial": "", "port_path": ""},
         {"name": "usb2", "device": "usb2", "vid": "1d6b", "pid": "0104", "serial": "", "port_path": ""},
     ]
     sel = select_target_usb_adapters(two_no_serial, usb_topology={"serial": "F50-UNIT-A"})
-    assert sel["ambiguous"] is True
-    assert len(sel["targets"]) == 2
+    assert not sel["targets"]
+    single = select_target_usb_adapters(two_no_serial[:1], usb_topology={"serial": "F50-UNIT-A"})
+    assert not single["targets"]
 
     # 2. PowerShell quote escaping handles both ASCII apostrophes AND typographic smart quotes safely
     assert _ps_quote("John's Ethernet") == "'John''s Ethernet'"
@@ -1151,18 +1152,21 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         out_dir=out_wof,
         tools_dir=synthetic_env["tools_dir"],
     )
-    wof_only = [o for o in plan_w["operations"] if o["op"] == "wof"]
-    plan_w["operations"] = wof_only
-    (out_wof / "flash_plan.json").write_text(json.dumps(plan_w), encoding="utf-8")
-    trial_data = Path(wof_only[0]["file"]).read_bytes()
+    ops_by_part = {op["partition"]: Path(op["file"]) for op in plan_w["operations"]}
+    trial_data = ops_by_part["misc"].read_bytes()
     already_misc = bytearray((synthetic_env["backup_dir"] / "misc").read_bytes())
     already_misc[2048 : 2048 + 32] = trial_data
     sess_w = MagicMock()
     sess_w.table.return_value = good_tbl
     sess_w._reset_written = True
-    sess_w.read_part.side_effect = lambda p, sz, fn: (
-        (synthetic_env["backup_dir"] / p).read_bytes()[:sz] if "_id_probe" in fn else bytes(already_misc[:sz])
-    )
+    def read_already_written(part: str, size: int, filename: str) -> bytes:
+        if "_id_probe" in filename:
+            return (synthetic_env["backup_dir"] / part).read_bytes()[:size]
+        if part == "misc":
+            return bytes(already_misc[:size])
+        return ops_by_part[part].read_bytes()[:size]
+
+    sess_w.read_part.side_effect = read_already_written
     with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch(
         "flash_images._SpdSession", return_value=sess_w
     ):

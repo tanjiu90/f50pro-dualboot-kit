@@ -39,8 +39,8 @@ from common import (
     write_json,
 )
 from host_network import audit_default_routes
-from provision_android import resolve_android_su_bin
-from provision_openwrt import connect_ssh, ssh_run
+from provision_android import _adb, _su, resolve_android_su_bin
+from provision_openwrt import connect_ssh, ssh_run, verify_openwrt_target_identity, verify_target_identity_with_runner
 
 
 def _redact_secret(text: str, secret: str | None) -> str:
@@ -104,7 +104,9 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
     return out_info
 
 
-def _probe_openwrt(host: str, auth_ctx: AuthContext, check_openclash: bool) -> dict[str, Any]:
+def _probe_openwrt(
+    host: str, auth_ctx: AuthContext, check_openclash: bool, *, plan: dict[str, Any] | None = None
+) -> dict[str, Any]:
     report: dict[str, Any] = {
         "reachable": False,
         "auth_failed": False,
@@ -121,6 +123,13 @@ def _probe_openwrt(host: str, auth_ctx: AuthContext, check_openclash: bool) -> d
         return report
 
     try:
+        if plan is not None:
+            try:
+                verify_openwrt_target_identity(ssh, plan)
+                report["plan_identity_verified"] = True
+            except (ValueError, RuntimeError, OSError):
+                report.update(reachable=True, plan_identity_verified=False)
+                return report
         _, out, _ = ssh_run(
             ssh,
             "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\n' "
@@ -196,7 +205,9 @@ def _probe_openwrt(host: str, auth_ctx: AuthContext, check_openclash: bool) -> d
     return report
 
 
-def _probe_android(adb_exe: Path | None, *, serial: str | None = None) -> dict[str, Any]:
+def _probe_android(
+    adb_exe: Path | None, *, serial: str | None = None, plan: dict[str, Any] | None = None
+) -> dict[str, Any]:
     if adb_exe is None:
         return {"reachable": False, "slot_suffix": "UNKNOWN", "active_os": "UNKNOWN", "reason": "adb not available"}
     base = [str(adb_exe), "-s", serial] if serial else [str(adb_exe)]
@@ -213,6 +224,20 @@ def _probe_android(adb_exe: Path | None, *, serial: str | None = None) -> dict[s
         return {"reachable": False, "slot_suffix": "UNKNOWN", "active_os": "UNKNOWN"}
 
     info: dict[str, Any] = {"reachable": True, "active_os": "android"}
+    if plan is not None:
+        try:
+            if serial is None:
+                serial = _adb(adb_exe, ["get-serialno"]).strip()
+                if not serial or serial == "unknown" or len(serial.split()) != 1:
+                    raise RuntimeError("Unable to identify the active ADB unit")
+                base = [str(adb_exe), "-s", serial]
+            verify_target_identity_with_runner(
+                lambda cmd: _su(adb_exe, cmd, serial=serial, check=False), plan, context_label="Android ADB"
+            )
+            info["plan_identity_verified"] = True
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+            info["plan_identity_verified"] = False
+            return info
     su_bin = resolve_android_su_bin(adb_exe, serial=serial)
     q_id = shlex.quote("id -u")
     q_ports = shlex.quote("ss -tln | grep -E ':(2333|1146) ' || true")
@@ -405,6 +430,7 @@ def verify_environment(
     """Audit host gateway isolation plus active OpenWrt and/or Android runtime health cleanly."""
     exp_ow = expected_openwrt_slot or "_b"
     exp_and = expected_android_slot or "_a"
+    plan_obj = None
     if plan_path is not None:
         if not plan_path.is_file():
             raise FileNotFoundError(f"Requested --plan file does not exist: {plan_path}")
@@ -442,8 +468,8 @@ def verify_environment(
 
     include_android_usb = bool(profile_id and PROFILES.get(profile_id, {}).get("android_root"))
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
-    ow = _probe_openwrt(openwrt_host, ctx, check_openclash)
-    an = _probe_android(adb_exe, serial=serial)
+    ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj)
+    an = _probe_android(adb_exe, serial=serial, plan=plan_obj)
     verdict = evaluate_e2e_checks(
         profile_id=profile_id,
         host_routes=host_routes,
@@ -454,6 +480,15 @@ def verify_environment(
         expected_openwrt_slot=exp_ow,
         expected_android_slot=exp_and,
     )
+    if plan_obj is not None:
+        bound = [o.get("plan_identity_verified") for o in (ow, an) if o.get("reachable")]
+        matched = bool(bound) and all(bound)
+        verdict["checks"]["plan_device_identity"] = {
+            "status": "PASS" if matched else "FAIL",
+            "detail": "Reachable devices match the flash plan" if matched else "Could not establish the flash plan identity for every reachable device",
+        }
+        if not matched:
+            verdict["overall_status"] = "FAIL"
 
     report = {
         "overall_status": verdict["overall_status"],
