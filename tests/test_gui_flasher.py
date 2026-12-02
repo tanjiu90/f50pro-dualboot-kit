@@ -70,7 +70,7 @@ def _build_compat_kit_tar_bytes(
     *,
     protocol_version: int = 2,
     rootfs_name: str = "openwrt-f50pro-25.12.6-base-rootfs.ext4",
-    openwrt_base_sha: str = "729fb640e33a40cf515ff1a971f597adc452a262f8219d40b8c2a52b2c6c70dd",
+    openwrt_base_sha: str = "5b790e49f152ea3f6b452b165c830245b45b886aad66c8e1df74fe3154fdc8a9",
     extra_kit_text: str = "",
 ) -> bytes:
     buf = io.BytesIO()
@@ -81,7 +81,7 @@ def _build_compat_kit_tar_bytes(
     ).encode("utf-8")
     build_body = f'ROOTFS = "{rootfs_name}"\n'.encode("utf-8")
     manifest_body = json.dumps(
-        {"release_tag": "v1.2.0", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
+        {"release_tag": "v1.2.2", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
     flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -701,7 +701,7 @@ def test_embedded_run_kit_worker_mode() -> None:
     )
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
-    assert payload["release_tag"] == "v1.2.0"
+    assert payload["release_tag"] == "v1.2.2"
     assert len(payload["packs"]) >= 5
 
 
