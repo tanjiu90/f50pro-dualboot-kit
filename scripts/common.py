@@ -140,7 +140,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "default_usb_mode": "rndis,serial_smd,diag,adb",
     },
     "2-dual-stock-openwrt": {
-        "name": "Stock Android (Active Slot Untouched) + OpenWrt 25.12.5 (Opposite Slot)",
+        "name": "Stock Android (Active Slot Untouched) + OpenWrt 25.12.6 (Opposite Slot)",
         "touches_slot_a": False,
         "touches_slot_b": True,
         "android_root": False,
@@ -148,7 +148,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "default_usb_mode": None,
     },
     "3-dual-full": {
-        "name": "Full Dual-Boot: Android Root + UFI-TOOLS (Active Slot) + OpenWrt 25.12.5 (Opposite Slot) + 5s Switch",
+        "name": "Full Dual-Boot: Android Root + UFI-TOOLS (Active Slot) + OpenWrt 25.12.6 (Opposite Slot) + 5s Switch",
         "touches_slot_a": True,
         "touches_slot_b": True,
         "android_root": True,

@@ -28,6 +28,7 @@ from common import (
     REPO_ROOT,
     AuthContext,
     allowed_brom_ops_for_slots,
+    build_slot_bcab_block,
     build_trial_bcab,
     compute_unit_identity_digest,
     opposite_slot,
@@ -38,6 +39,42 @@ from common import (
     sha256_file,
     write_json,
 )
+
+
+def _has_ext4_magic(buf: bytes) -> bool:
+    return len(buf) >= 0x43A and buf[0x438:0x43A] == b"\x53\xef"
+
+
+def _is_expected_openwrt_bcab_drift(
+    live_slice: bytes,
+    stock_slice: bytes,
+    *,
+    android_slot: str,
+    openwrt_slot: str,
+) -> bool:
+    """Allow U-Boot active-OpenWrt tries_remaining decrement ONLY when header, tail, Android fallback & priorities match."""
+    if len(live_slice) != 32 or len(stock_slice) != 32:
+        return False
+    try:
+        live_bcab = parse_boot_control(b"\x00" * MISC_BC_OFFSET + live_slice)
+        stock_bcab = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_slice)
+    except Exception:
+        return False
+    ow_suffix = f"_{openwrt_slot}"
+    if live_bcab.get("suffix") != ow_suffix or stock_bcab.get("suffix") != ow_suffix:
+        return False
+    if live_slice[4:12] != stock_slice[4:12] or live_slice[16:28] != stock_slice[16:28]:
+        return False
+    and_slot_idx = 12 if android_slot == "a" else 14
+    and_ver_idx = and_slot_idx + 1
+    ow_slot_idx = 14 if android_slot == "a" else 12
+    ow_ver_idx = ow_slot_idx + 1
+    if live_slice[and_slot_idx] != stock_slice[and_slot_idx] or live_slice[and_ver_idx] != stock_slice[and_ver_idx]:
+        return False
+    if live_slice[ow_ver_idx] != stock_slice[ow_ver_idx]:
+        return False
+    # Priority nibble (& 0x0F) on active OpenWrt slot must remain unchanged; only tries/successful bits may change.
+    return (live_slice[ow_slot_idx] & 0x0F) == (stock_slice[ow_slot_idx] & 0x0F)
 
 
 def _token(val: object) -> str:
@@ -104,10 +141,21 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
                 raise ValueError("OpenWrt trial boot requires backed-up boot control data")
             baseline = (Path(bdir) / "misc").read_bytes()
             stock = parse_boot_control(baseline)
-            trial = build_trial_bcab(baseline[MISC_BC_OFFSET:MISC_BC_OFFSET + 32], openwrt_slot)
+            and_bootable = bool(
+                stock["slots"][android_slot]["successful"] or stock["slots"][android_slot]["tries_remaining"]
+            )
+            trial_base = (
+                baseline[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+                if (stock["suffix"] in (f"_{android_slot}", f"_{openwrt_slot}") and and_bootable)
+                else build_slot_bcab_block(android_slot, trial=False)
+            )
+            trial = build_trial_bcab(trial_base, openwrt_slot)
             fallback = boot_control["slots"][android_slot]
-            if (artifact != trial or stock["suffix"] != f"_{android_slot}"
-                    or not (fallback["successful"] or fallback["tries_remaining"])):
+            if (
+                artifact != trial
+                or stock["suffix"] not in (f"_{android_slot}", f"_{openwrt_slot}")
+                or not (fallback["successful"] or fallback["tries_remaining"])
+            ):
                 raise ValueError("Boot control artifact differs from the expected bootable OpenWrt trial and Android fallback")
         if part_caps is not None and part in part_caps and part_caps[part] > 0:
             if offset + declared_sz > part_caps[part]:
@@ -438,14 +486,24 @@ def execute_flash(
         live_misc_pre = sess.read_part("misc", len(stock_misc_bytes), "misc_id_probe_slot.bin")
         sess.safe_unlink("misc_id_probe_slot.bin")
         live_bcab_pre = parse_boot_control(live_misc_pre)
-        expected_and_suffix = f"_{android_slot}"
-        if live_bcab_pre.get("suffix") != expected_and_suffix:
+        expected_misc_suffix = str(plan.get("expected_live_misc_suffix") or f"_{android_slot}")
+        is_ow_active_plan = bool((plan.get("non_fresh_detected") or {}).get("openwrt_active_in_misc")) and (
+            expected_misc_suffix == f"_{openwrt_slot}"
+        )
+        if live_bcab_pre.get("suffix") != expected_misc_suffix:
             raise RuntimeError(
                 f"Live misc+2048 active slot ({live_bcab_pre.get('suffix')!r}) differs from plan's "
-                f"expected Android slot ({expected_and_suffix!r}); re-backup and rebuild plan before flashing."
+                f"expected slot ({expected_misc_suffix!r}); re-backup and rebuild plan before flashing."
             )
-        if not allow_dirty_target:
-            if len(stock_misc_bytes) >= MISC_BC_OFFSET + 32 and live_misc_pre[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] != stock_misc_bytes[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]:
+        if not allow_dirty_target and len(stock_misc_bytes) >= MISC_BC_OFFSET + 32:
+            live_slice = live_misc_pre[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+            stock_slice = stock_misc_bytes[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+            if live_slice != stock_slice and not (
+                is_ow_active_plan
+                and _is_expected_openwrt_bcab_drift(
+                    live_slice, stock_slice, android_slot=android_slot, openwrt_slot=openwrt_slot
+                )
+            ):
                 raise RuntimeError(
                     "Live misc+2048 BCAB changed since backup was captured; refusing stale plan before any partition write."
                 )
@@ -477,10 +535,17 @@ def execute_flash(
                 before_len = int(op.get("expected_before_size_bytes") or sz)
                 live_before_sha = sha256_bytes(existing[:before_len]) if before_len < len(existing) else existing_sha
                 if live_before_sha != exp_before:
-                    raise RuntimeError(
-                        f"Live partition {part} differs from verified backup baseline before write "
-                        f"(live={live_before_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
-                    )
+                    # Active OpenWrt mounts fulldumpdb RW as '/' between backup and flash, updating ext4 superblock/journal.
+                    rw_ext4_expected = False
+                    if part == "fulldumpdb" and is_ow_active_plan and (backup_dir / "fulldumpdb").is_file():
+                        with (backup_dir / "fulldumpdb").open("rb") as bfh:
+                            bak_hdr = bfh.read(4096)
+                        rw_ext4_expected = _has_ext4_magic(bak_hdr) and _has_ext4_magic(existing[:4096])
+                    if not rw_ext4_expected:
+                        raise RuntimeError(
+                            f"Live partition {part} differs from verified backup baseline before write "
+                            f"(live={live_before_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
+                        )
 
             failed_stage = f"stage_verified:{part}"
             # Stage verified bytes into run_dir immediately before native write so spd_dump consumes the verified copy
@@ -549,10 +614,23 @@ def execute_flash(
                         "rebuild from a complete backup or pass allow_dirty_target=True."
                     )
                 if live_slice_sha != exp_before_slice:
-                    raise RuntimeError(
-                        f"Live {part}+{offset} state differs from verified backup baseline before wof "
-                        f"(live={live_slice_sha} != backup={exp_before_slice}); pass --resume if BROM flash already succeeded or --allow-dirty-target."
+                    expected_bcab_drift = (
+                        part == "misc"
+                        and offset == MISC_BC_OFFSET
+                        and is_ow_active_plan
+                        and len(stock_misc_bytes) >= offset + sz
+                        and _is_expected_openwrt_bcab_drift(
+                            before_full[offset : offset + sz],
+                            stock_misc_bytes[offset : offset + sz],
+                            android_slot=android_slot,
+                            openwrt_slot=openwrt_slot,
+                        )
                     )
+                    if not expected_bcab_drift:
+                        raise RuntimeError(
+                            f"Live {part}+{offset} state differs from verified backup baseline before wof "
+                            f"(live={live_slice_sha} != backup={exp_before_slice}); pass --resume if BROM flash already succeeded or --allow-dirty-target."
+                        )
             staged_wof = run_dir / f"{part}_{offset}_verified.bin"
             staged_wof.write_bytes(data)
             failed_stage = f"offset_write:{part}+{offset}"
@@ -713,9 +791,15 @@ def execute_rollback_a(
     stock_misc = (backup_dir / "misc").read_bytes()
     if len(stock_misc) < 2080:
         raise ValueError(f"Backup misc partition too small: {len(stock_misc)} B")
+    stock_bcab_info = parse_boot_control(stock_misc)
     stock_bcab = stock_misc[2048:2080]
-    if rb_data != stock_bcab:
-        raise ValueError(f"{rollback_bin.name} does not match verified stock backup misc[2048:2080]")
+    expected_rb = (
+        stock_bcab
+        if stock_bcab_info.get("suffix") == target_suffix
+        else build_slot_bcab_block(android_slot, trial=False)
+    )
+    if rb_data != expected_rb:
+        raise ValueError(f"{rollback_bin.name} does not match expected Android slot rollback BCAB")
     bcab_info = parse_boot_control(b"\x00" * 2048 + rb_data)
     if bcab_info.get("suffix") != target_suffix:
         raise ValueError(

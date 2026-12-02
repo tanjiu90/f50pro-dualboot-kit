@@ -103,7 +103,7 @@ FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-FORBIDDEN_PERSONAL_POLICY_TOKENS: tuple[str, ...] = ("25.12.6", "theme-f50v3", "vowifi")
+FORBIDDEN_PERSONAL_POLICY_TOKENS: tuple[str, ...] = ("theme-f50v3", "vowifi")
 
 QUICKSTART_TXT = """============================================================
   中兴 F50 Pro (MU3356) 一键双系统刷机助手 (Windows 绿色版)
@@ -118,7 +118,7 @@ QUICKSTART_TXT = """============================================================
 
 【稳妥 3 步】
 1. 在「① 环境体检与自动拉取」点击「一键拉取并完成全部体检」
-   - 刷机脚本摘要严格直连官方 GitHub 校验并核验协议兼容与 25.12.5 公共策略；
+   - 刷机脚本摘要严格直连官方 GitHub 校验并核验协议兼容与 25.12.6 公共策略；
    - 大体积固件包支持通过国内 HTTPS 加速镜像下载，并强制与内置官方清单 SHA-256 核对；
    - 驱动安装前先绑定校验官方 zip 内的 qmk_driver_installer.exe 哈希，再以 --force --all
      预装并核验 1782:4D00 与 1782:4D03 均已入库且无实机冲突绑定。
@@ -239,7 +239,7 @@ def _audit_staged_tree_sanitization(staged_root: Path) -> None:
 
 
 def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
-    """Verify completed ZIP CRC integrity, required payload paths, public 25.12.5 manifest, and text sanitization."""
+    """Verify completed ZIP CRC integrity, required payload paths, public 25.12.6 manifest, and text sanitization."""
     with zipfile.ZipFile(output_zip, "r") as zf:
         bad_member = zf.testzip()
         if bad_member is not None:
@@ -261,8 +261,8 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
             raise RuntimeError(f"Finished ZIP missing required members: {missing}")
 
         build_py = zf.read("F50Pro-Flasher/_internal/scripts/build_images.py").decode("utf-8")
-        if "openwrt-f50pro-25.12.5-base-rootfs.ext4" not in build_py:
-            raise RuntimeError("Finished ZIP build_images.py does not pin public OpenWrt 25.12.5")
+        if "openwrt-f50pro-25.12.6-base-rootfs.ext4" not in build_py:
+            raise RuntimeError("Finished ZIP build_images.py does not pin public OpenWrt 25.12.6")
 
         violations: list[str] = []
         text_exts = {".py", ".sh", ".rpcd", ".js", ".json", ".md", ".txt", ".bat", ".ps1", ".yaml", ".yml", ".rules", ".rc", ".tpl", ".cfg", ".conf"}
@@ -281,7 +281,7 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
 
 
 def audit_source_tarball(tar_path: Path) -> dict[str, object]:
-    """Audit a release source tarball for sanitization, raw-backup absence, and public OpenWrt 25.12.5 policy."""
+    """Audit a release source tarball for sanitization, raw-backup absence, and public OpenWrt 25.12.6 policy."""
     import tarfile
 
     violations: list[str] = []
@@ -298,8 +298,8 @@ def audit_source_tarball(tar_path: Path) -> dict[str, object]:
             data = fh.read()
             if member.name.endswith("scripts/build_images.py"):
                 seen_build = True
-                if b"openwrt-f50pro-25.12.5-base-rootfs.ext4" not in data:
-                    violations.append(f"{member.name}: missing pinned public OpenWrt 25.12.5 rootfs")
+                if b"openwrt-f50pro-25.12.6-base-rootfs.ext4" not in data:
+                    violations.append(f"{member.name}: missing pinned public OpenWrt 25.12.6 rootfs")
             violations.extend(_scan_bytes_sanitization(member.name, data))
     if not seen_build:
         violations.append("Source tarball missing scripts/build_images.py")
@@ -516,7 +516,7 @@ def main() -> int:
     parser.add_argument("--metadata-out", type=Path, help="Optional JSON file to record sanitized build provenance and SHA-256")
     parser.add_argument("--patch-pubkey-hex", help="Optional 64-hex Ed25519 public key to embed in thin-shell bootstrap")
     parser.add_argument("--require-patch-pubkey", action="store_true", help="Fail closed if --patch-pubkey-hex was not provided (release CI gate)")
-    parser.add_argument("--audit-tarball", type=Path, help="Audit an existing release source .tar.gz for sanitization & 25.12.5 policy and exit")
+    parser.add_argument("--audit-tarball", type=Path, help="Audit an existing release source .tar.gz for sanitization & 25.12.6 policy and exit")
     args = parser.parse_args()
     if args.audit_tarball:
         res = audit_source_tarball(args.audit_tarball)

@@ -63,8 +63,8 @@
 | 方案名称 | 槽位 `_a`（安卓侧） | 槽位 `_b`（OpenWrt 侧） | 系统切换方式 | 适合人群 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`1-android-ufi`** | 原厂安卓 + **Magisk Root** + **UFI-TOOLS** 高级管理后台 | 不改动 | 仅使用安卓系统 | 只想给安卓 Root、开 UFI-TOOLS 后台改串/锁频/看基站信息 |
-| **`2-dual-stock-openwrt`** | **100% 原厂安卓只读不改** | 完整 **OpenWrt 25.12.5**（2 GiB 大容量、Wi-Fi 灯修复、可选 OpenClash） | OpenWrt 长按物理键 **5 秒**回原厂安卓；从原厂安卓切回 OpenWrt 需再用电脑 BROM 写入或重刷 | 想尝鲜 OpenWrt，同时希望原厂安卓槽位**一字节都不改** |
-| **`3-dual-full`** ⭐**推荐** | 安卓 + **Magisk Root** + **UFI-TOOLS** + USB 防劫持隔离 | 完整 **OpenWrt 25.12.5**（2 GiB、Wi-Fi 灯修复、可选 OpenClash） | **任意系统下长按机身物理按键 5 秒，纯硬件双向热切换 (`OpenWrt <-> Android`)** | **绝大多数玩家首选**：既要 OpenWrt 科学分流/大空间插件，又要随时一键切回 Root 安卓 |
+| **`2-dual-stock-openwrt`** | **100% 原厂安卓只读不改** | 完整 **OpenWrt 25.12.6**（2 GiB 大容量、6 核心内置模块、Wi-Fi 灯修复、支持非全新与随机槽位） | OpenWrt 长按物理键 **5 秒**回原厂安卓；从原厂安卓切回 OpenWrt 需再用电脑 BROM 写入或重刷 | 想尝鲜 OpenWrt，同时希望原厂安卓槽位**一字节都不改** |
+| **`3-dual-full`** ⭐**推荐** | 安卓 + **Magisk Root** + **UFI-TOOLS** + USB 防劫持隔离 | 完整 **OpenWrt 25.12.6**（2 GiB、6 核心内置模块、Wi-Fi 灯修复、可选 OpenClash） | **任意系统下长按机身物理按键 5 秒，纯硬件双向热切换 (`OpenWrt <-> Android`)**；自动适配随机 A/B 槽位与非全新重刷 | **绝大多数玩家首选**：既要 OpenWrt 科学分流/大空间插件，又要随时一键切回 Root 安卓 |
 
 ---
 

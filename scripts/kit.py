@@ -179,7 +179,7 @@ def _has_local_build_assets(tools_dir: Path, profile_id: str) -> bool:
         for fname in (
             "Image-6.12.94-u30pro-p1.wrapped",
             "initramfs-f50pro-generic.cpio.lz4",
-            "openwrt-f50pro-25.12.5-base-rootfs.ext4",
+            "openwrt-f50pro-25.12.6-base-rootfs.ext4",
         ):
             if not (ow / fname).is_file():
                 return False

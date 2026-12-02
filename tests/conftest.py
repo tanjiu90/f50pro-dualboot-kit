@@ -250,7 +250,7 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
             )
         )
     )
-    (ow_dir / "openwrt-f50pro-25.12.5-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
+    (ow_dir / "openwrt-f50pro-25.12.6-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
 
     # 4. Valid synthetic 524-byte ADB RSA-2048 public key
     key_bin = bytearray(524)

@@ -12,6 +12,7 @@ from common import (
     REPO_ROOT,
     TRUSTOS_AVB_SIG_OFFSET,
     TRUSTOS_AVB_SIG_ORIG,
+    TRUSTOS_PATCH_OPCODE,
     align_up,
     build_backup_identity_record,
     decompress_lz4_legacy,
@@ -123,7 +124,11 @@ def _locate_arm64_dis_avb_hits(trustos_bytes: bytes, payload_sz: int) -> list[in
                     else:
                         break
                 if ldp == 5 and any(struct.unpack_from("<I", mem, i + m)[0] == 0xD65F03C0 for m in range(24, 32, 4)):
-                    if i >= dhtb + 8 and struct.unpack_from("<H", mem, i - 4)[0] == 0x03E0 and mem[i - 7] == 0x03:
+                    if (
+                        i >= dhtb + 8
+                        and (struct.unpack_from("<H", mem, i - 4)[0] == 0x03E0 or mem[i - 4 : i] == TRUSTOS_PATCH_OPCODE)
+                        and mem[i - 7] == 0x03
+                    ):
                         c1 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0x9400)
                         c2 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0xB400)
                         if c1 and c2 and (c1 + c2 > 2):
@@ -139,33 +144,47 @@ def _locate_arm64_dis_avb(trustos_bytes: bytes, payload_sz: int) -> int | None:
 
 
 def locate_trustos_patch_offset(trustos_bytes: bytes) -> dict[str, Any]:
-    """Locate the unique AVB check instruction offset inside this device's trustos payload."""
+    """Locate the unique AVB check instruction offset inside stock or already-SML-wrapped trustos."""
     dhtb = parse_dhtb_header(trustos_bytes)
     simg = parse_simghdr(trustos_bytes, trailer_offset=dhtb["trailer_offset"])
-    payload = trustos_bytes[0x200 : 0x200 + simg["data_sz"]]
-    arm_off = _locate_arm64_dis_avb(trustos_bytes, simg["data_sz"])
+    already_sml_wrapped = simg["pay_off"] > 0x200 and simg["data_sz"] < dhtb["payload_sz"]
+    tos_scan_sz = (simg["pay_off"] - 0x200) if already_sml_wrapped else simg["data_sz"]
+    payload = trustos_bytes[0x200 : 0x200 + tos_scan_sz]
+    arm_off = _locate_arm64_dis_avb(trustos_bytes, tos_scan_sz)
     if arm_off is not None:
         return {
             "patch_code_offset": arm_off,
             "patch_code_hex": hex(arm_off),
-            "payload_size": simg["data_sz"],
+            "payload_size": tos_scan_sz,
             "method": "arm64_dis_avb",
+            "already_patched": payload[arm_off : arm_off + 4] == TRUSTOS_PATCH_OPCODE,
+            "already_sml_wrapped": already_sml_wrapped,
         }
-    hits = []
-    start = 0
-    while True:
-        idx = payload.find(TRUSTOS_AVB_SIG_ORIG, start)
-        if idx < 0:
-            break
-        hits.append(idx + TRUSTOS_AVB_SIG_OFFSET)
-        start = idx + 1
+    patched_sig = (
+        TRUSTOS_AVB_SIG_ORIG[:TRUSTOS_AVB_SIG_OFFSET]
+        + TRUSTOS_PATCH_OPCODE
+        + TRUSTOS_AVB_SIG_ORIG[TRUSTOS_AVB_SIG_OFFSET + 4 :]
+    )
+    hits: list[int] = []
+    for sig in (TRUSTOS_AVB_SIG_ORIG, patched_sig):
+        start = 0
+        while True:
+            idx = payload.find(sig, start)
+            if idx < 0:
+                break
+            off = idx + TRUSTOS_AVB_SIG_OFFSET
+            if off not in hits:
+                hits.append(off)
+            start = idx + 1
     if len(hits) != 1:
         raise ValueError(f"Expected exactly 1 trustos AVB signature match, found {len(hits)}: {hits}")
     return {
         "patch_code_offset": hits[0],
         "patch_code_hex": hex(hits[0]),
-        "payload_size": simg["data_sz"],
+        "payload_size": tos_scan_sz,
         "method": "context_signature",
+        "already_patched": payload[hits[0] : hits[0] + 4] == TRUSTOS_PATCH_OPCODE,
+        "already_sml_wrapped": already_sml_wrapped,
     }
 
 
@@ -201,6 +220,7 @@ def inspect_init_boot(ib_bytes: bytes) -> dict[str, Any]:
                     k, v = line.split("=", 1)
                     props[k.strip()] = v.strip()
     footer = parse_avb_footer(ib_bytes)
+    already_magisk = any(entry.get("name") == ".backup/init.xz" for entry in entries)
     return {
         "entry_count": len(entries),
         "avb_offset": footer["vbmeta_offset"],
@@ -209,6 +229,7 @@ def inspect_init_boot(ib_bytes: bytes) -> dict[str, Any]:
         "sdk": props.get("ro.bootimage.build.version.sdk"),
         "fingerprint": props.get("ro.bootimage.build.fingerprint"),
         "incremental": props.get("ro.bootimage.build.version.incremental"),
+        "already_magisk": already_magisk,
     }
 
 
@@ -236,6 +257,51 @@ def _file_has_nonzero_bytes(path: Path) -> bool:
     return False
 
 
+def _probe_slot_os(backup_dir: Path, slot: str) -> dict[str, Any]:
+    """Probe one physical slot (_a or _b) to determine whether it holds Android or OpenWrt."""
+    info: dict[str, Any] = {
+        "slot": slot,
+        "boot_info": None,
+        "vb_info": None,
+        "ib_info": None,
+        "ib_ok": False,
+        "is_openwrt_kernel": False,
+        "is_valid_android": False,
+    }
+    boot_p = backup_dir / f"boot_{slot}"
+    vb_p = backup_dir / f"vendor_boot_{slot}"
+    ib_p = backup_dir / f"init_boot_{slot}"
+    if boot_p.is_file():
+        try:
+            boot_info = inspect_boot_banner(boot_p.read_bytes())
+            info["boot_info"] = boot_info
+            banner_low = str(boot_info.get("kernel_banner") or "").lower()
+            info["is_openwrt_kernel"] = ("u30pro" in banner_low) or ("openwrt" in banner_low)
+        except Exception:
+            pass
+    if vb_p.is_file():
+        try:
+            info["vb_info"] = inspect_vendor_boot(vb_p.read_bytes())
+        except Exception:
+            pass
+    if ib_p.is_file():
+        try:
+            info["ib_info"] = inspect_init_boot(ib_p.read_bytes())
+            info["ib_ok"] = True
+        except Exception:
+            pass
+
+    b_ok = info["boot_info"] is not None
+    v_ok = info["vb_info"] is not None
+    i_ok = info["ib_ok"]
+    if b_ok and v_ok and i_ok and not info["is_openwrt_kernel"]:
+        vb_bc = info["vb_info"].get("bootconfig") or []
+        ib_model = (info["ib_info"] or {}).get("model")
+        if any("ums9632" in item for item in vb_bc) and ib_model == "MU3356":
+            info["is_valid_android"] = True
+    return info
+
+
 def inspect_backup_dir(
     backup_dir: Path,
     out_path: Path | None = None,
@@ -243,25 +309,29 @@ def inspect_backup_dir(
     board_id: str | None = None,
     usb_topology: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Audit a BROM backup directory, detect active stock Android slot (_a or _b), and confirm MU3356 compatibility."""
+    """Audit a BROM backup directory across arbitrary A/B and non-fresh states and confirm MU3356 compatibility."""
     misc_info = parse_boot_control((backup_dir / "misc").read_bytes())
     raw_suffix = str(misc_info.get("suffix") or "")
-    if raw_suffix == "_a":
-        android_slot = "a"
-    elif raw_suffix == "_b":
-        android_slot = "b"
-    else:
+    if raw_suffix not in ("_a", "_b"):
         raise ValueError(f"Unsupported active slot suffix in misc+2048 BCAB: {raw_suffix!r}; expected '_a' or '_b'")
+
+    slot_probes = {s: _probe_slot_os(backup_dir, s) for s in ("a", "b")}
+    android_candidates = [s for s in ("a", "b") if slot_probes[s]["is_valid_android"]]
+    if len(android_candidates) == 1:
+        android_slot = android_candidates[0]
+    else:
+        android_slot = "a" if raw_suffix == "_a" else "b"
     openwrt_slot = opposite_slot(android_slot)
+    opp_probe = slot_probes[openwrt_slot]
 
     boot_part = f"boot_{android_slot}"
     vb_part = f"vendor_boot_{android_slot}"
     ib_part = f"init_boot_{android_slot}"
     tos_part = f"trustos_{android_slot}"
 
-    boot_info = inspect_boot_banner((backup_dir / boot_part).read_bytes())
-    vb_info = inspect_vendor_boot((backup_dir / vb_part).read_bytes())
-    ib_info = inspect_init_boot((backup_dir / ib_part).read_bytes())
+    boot_info = slot_probes[android_slot]["boot_info"] or inspect_boot_banner((backup_dir / boot_part).read_bytes())
+    vb_info = slot_probes[android_slot]["vb_info"] or inspect_vendor_boot((backup_dir / vb_part).read_bytes())
+    ib_info = slot_probes[android_slot]["ib_info"] or inspect_init_boot((backup_dir / ib_part).read_bytes())
     tos_info = locate_trustos_patch_offset((backup_dir / tos_part).read_bytes())
 
     hw_ok = any("ums9632" in item for item in vb_info["bootconfig"]) and ib_info["model"] == "MU3356"
@@ -303,6 +373,16 @@ def inspect_backup_dir(
         "android_slot": android_slot,
         "openwrt_slot": openwrt_slot,
         "active_slot_from_misc": raw_suffix,
+        "non_fresh_state": {
+            "openwrt_already_present": bool(
+                opp_probe.get("is_openwrt_kernel")
+                or (opp_probe.get("ib_ok") and (opp_probe.get("ib_info") or {}).get("entry_count") == 0)
+            ),
+            "openwrt_active_in_misc": raw_suffix == f"_{openwrt_slot}",
+            "trustos_already_patched": bool(tos_info.get("already_patched")),
+            "trustos_already_sml_wrapped": bool(tos_info.get("already_sml_wrapped")),
+            "init_boot_already_magisk": bool(ib_info.get("already_magisk")),
+        },
         "device_identity": identity,
         "boot_active": boot_info,
         "vendor_boot_active": vb_info,

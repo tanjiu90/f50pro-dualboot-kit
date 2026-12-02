@@ -9,7 +9,7 @@
 | 维度 | `1-android-ufi` (配置 1) | `2-dual-stock-openwrt` (配置 2) | `3-dual-full` (配置 3 · 推荐) |
 | :--- | :--- | :--- | :--- |
 | **槽位 `_a` (Android 15)** | Rooted (`Magisk 28103`) + **UFI-TOOLS** + `ttyd :1146` + RSA ADB 授权 | **100% 原厂只读不改**（官方 OTA / 官方系统状态完整保留） | Rooted (`Magisk 28103`) + **UFI-TOOLS** + `ttyd :1146` + `charging,adb` 隔离 |
-| **槽位 `_b` (OpenWrt 25.12.5)** | 未写入 / 保持出厂状态 | 完整写入 (`Linux 6.12.94`, `2 GiB`, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) | 完整写入 (`Linux 6.12.94`, `2 GiB`, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) |
+| **槽位 `_b` (OpenWrt 25.12.6)** | 未写入 / 保持出厂状态 | 完整写入 (`Linux 6.12.94`, `2 GiB`, 6 核心内置模块, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) | 完整写入 (`Linux 6.12.94`, `2 GiB`, 6 核心内置模块, 容量界面, LED 修复, `rndis+acm`, 可选 OpenClash) |
 | **系统切换方式** | 仅 Android | `OpenWrt -> Android`: 长按机身按键 5 秒或 LuCI/命令行 `mu300-next-boot android`；进入原厂 Android 后可通过 BROM `wof` 或重刷激活 `_b` | **免拆机纯物理双向切换**: 任意系统下长按按键 **5 秒** 无缝往返 `OpenWrt <-> Android` |
 | **Android USB 模式默认** | `rndis,serial_smd,diag,adb`（可经 `--usb-mode` 调整） | 原厂默认 | `charging,adb`（隔离 Android USB 网卡，杜绝插回 Windows 时意外通过蜂窝走流量） |
 | **安全性与容错** | 纯 BROM 读取校验 | 槽位 `_a` 物理零触碰，`_b` 首次 3 次试跑失败自动回退原厂 Android | 先用 BROM 写入并跑通 OpenWrt `_b`，再在 OpenWrt 中校验写入 `_a`；`_a` 首次内置 480 秒未完成配对自动回滚至 `_b` 兜底机制 |
@@ -46,7 +46,7 @@
 
 交付结果：
 - 原厂槽位 `_a` 未改写任何字节（连 `trustos_a` / `init_boot_a` 都完全原样保留）；
-- 槽位 `_b` 写入 `25.12.5`，支持 `2 GiB` 根目录、LuCI 容量展示、Wi-Fi 灯修复、5s 长按回退原厂 Android。
+- 槽位 `_b` 写入 `25.12.6`，支持 `2 GiB` 根目录、6 大核心内置模块（蜂窝核心/UI、在线扩展商店、系统升级、按键灯控、Wi-Fi 中继）、5s 长按回退原厂 Android，以及非全新/随机 A/B 槽位识别。
 
 ---
 

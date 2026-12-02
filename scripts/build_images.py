@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import lzma
 import re
 import secrets
 import shutil
@@ -87,11 +88,13 @@ def derive_own_trustos_noavb(
     sml_dhtb = parse_dhtb_header(sml_trim)
     parse_simghdr(sml_trim, trailer_offset=sml_dhtb["trailer_offset"])
     tos_dhtb = parse_dhtb_header(tos_trim)
-    parse_simghdr(tos_trim, trailer_offset=tos_dhtb["trailer_offset"])
+    tos_simg = parse_simghdr(tos_trim, trailer_offset=tos_dhtb["trailer_offset"])
 
-    tos_pay_sz = tos_dhtb["payload_sz"]
+    already_sml_wrapped = tos_simg["pay_off"] > 0x200 and tos_simg["data_sz"] < tos_dhtb["payload_sz"]
+    tos_pay_sz = (tos_simg["pay_off"] - 0x200) if already_sml_wrapped else tos_dhtb["payload_sz"]
     tos_code = bytearray(tos_trim[0x200 : 0x200 + tos_pay_sz])
-    if tos_code[patch_code_offset : patch_code_offset + 4] != TRUSTOS_ORIG_OPCODE:
+    orig_insn = bytes(tos_code[patch_code_offset : patch_code_offset + 4])
+    if orig_insn not in (TRUSTOS_ORIG_OPCODE, TRUSTOS_PATCH_OPCODE):
         raise ValueError(f"Unexpected instruction at 0x{patch_code_offset:x}")
     tos_code[patch_code_offset : patch_code_offset + 4] = TRUSTOS_PATCH_OPCODE
 
@@ -1352,8 +1355,31 @@ def build_magisk_init_boot_pure_python(
     stock_cpio_raw = decompress_lz4_legacy(stock_init_boot[r_off : r_off + r_sz])
     stock_entries = parse_newc_cpio(stock_cpio_raw)
     dedup = {e["name"]: dict(e) for e in stock_entries}
-    stock_init_bytes = dedup["init"]["data"]
+    if ".backup/init.xz" in dedup:
+        stock_init_bytes = lzma.decompress(dedup[".backup/init.xz"]["data"])
+    else:
+        stock_init_bytes = dedup["init"]["data"]
     stock_sha1 = hashlib.sha1(stock_init_boot).hexdigest()
+    if ".backup/.magisk" in dedup:
+        mag_txt = dedup[".backup/.magisk"]["data"].decode("utf-8", errors="replace")
+        m_sha = re.search(r"^SHA1=([0-9a-fA-F]{40})$", mag_txt, flags=re.M)
+        if m_sha:
+            stock_sha1 = m_sha.group(1).lower()
+    strip_names: set[str] = set()
+    if ".backup/.rmlist" in dedup:
+        for raw_nm in dedup[".backup/.rmlist"]["data"].split(b"\x00"):
+            nm = raw_nm.decode("utf-8", errors="replace").strip("/")
+            if nm:
+                strip_names.add(nm)
+    for k in list(dedup):
+        if (
+            k in strip_names
+            or k == ".backup"
+            or k.startswith(".backup/")
+            or k == "overlay.d"
+            or k.startswith("overlay.d/")
+        ):
+            del dedup[k]
 
     env_dir.mkdir(parents=True, exist_ok=True)
     env_files = []
@@ -1566,13 +1592,31 @@ def build_profile(
     tos_path = stage3 / "trustos_noavb.img"
     tos_path.write_bytes(tos_noavb)
 
+    misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+    misc_live_info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + misc_live)
+    canonical_and_bcab = build_slot_bcab_block(effective_android_slot, trial=False)
+    and_slot_bootable = bool(
+        misc_live_info["slots"][effective_android_slot]["successful"]
+        or misc_live_info["slots"][effective_android_slot]["tries_remaining"]
+    )
+    rollback_bcab = (
+        misc_live
+        if (misc_live_info.get("suffix") == f"_{effective_android_slot}" and and_slot_bootable)
+        else canonical_and_bcab
+    )
+    trial_base = (
+        misc_live
+        if (misc_live_info.get("suffix") in (f"_{effective_android_slot}", f"_{effective_openwrt_slot}") and and_slot_bootable)
+        else canonical_and_bcab
+    )
+
     rollback_path: Path | None = None
     initramfs_retargeted = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
         ram_path = owrt_pack / "initramfs-f50pro-generic.cpio.lz4"
-        rootfs_path = owrt_pack / "openwrt-f50pro-25.12.5-base-rootfs.ext4"
+        rootfs_path = owrt_pack / "openwrt-f50pro-25.12.6-base-rootfs.ext4"
         for req in (k_path, ram_path, rootfs_path):
             if not req.is_file():
                 raise FileNotFoundError(f"Missing OpenWrt base asset: {req}. Run fetch_assets.py first.")
@@ -1591,12 +1635,11 @@ def build_profile(
 
         ops.append(_op(tos_ow_part, tos_path, backup_dir=backup_dir))
 
-        misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
         ram_bytes = retarget_openwrt_initramfs_for_slots(
             ram_path.read_bytes(),
             android_slot=effective_android_slot,
             openwrt_slot=effective_openwrt_slot,
-            stock_android_bcab=misc_live,
+            stock_android_bcab=rollback_bcab,
         )
         initramfs_retargeted = effective_openwrt_slot == "a"
         if initramfs_retargeted:
@@ -1634,11 +1677,11 @@ def build_profile(
         ib_ow_path.write_bytes(bytes(ib_ow_buf))
         ops.append(_op(ib_ow_part, ib_ow_path, method="w_force", backup_dir=backup_dir))
 
-        trial_ow = build_trial_bcab(misc_live, effective_openwrt_slot, tries=3)
+        trial_ow = build_trial_bcab(trial_base, effective_openwrt_slot, tries=3)
         trial_ow_path = stage3 / f"misc_trial_{effective_openwrt_slot}.bin"
         trial_ow_path.write_bytes(trial_ow)
         rollback_path = stage3 / f"misc_rollback_{effective_android_slot}.bin"
-        rollback_path.write_bytes(misc_live)
+        rollback_path.write_bytes(rollback_bcab)
         ops.append(_op("misc", trial_ow_path, method="wof", offset=MISC_BC_OFFSET, backup_dir=backup_dir))
 
     if profile["android_root"]:
@@ -1653,8 +1696,7 @@ def build_profile(
         # Compute expected good OpenWrt BCAB block if OpenWrt is part of this profile
         known_ow_bcab: bytes | None = None
         if profile["openwrt"]:
-            misc_live = (backup_dir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
-            known_ow_bcab = build_trial_bcab(misc_live, effective_openwrt_slot, tries=6)
+            known_ow_bcab = build_trial_bcab(trial_base, effective_openwrt_slot, tries=6)
             known_ow_path = stage3 / f"known-good-{effective_openwrt_slot}-bcab.bin"
             known_ow_path.write_bytes(known_ow_bcab)
             if effective_openwrt_slot != "b":
@@ -1775,6 +1817,8 @@ def build_profile(
         "profile_name": profile["name"],
         "android_slot": effective_android_slot,
         "openwrt_slot": effective_openwrt_slot,
+        "expected_live_misc_suffix": str(hw.get("active_slot_from_misc") or f"_{effective_android_slot}"),
+        "non_fresh_detected": hw.get("non_fresh_state"),
         "initramfs_retargeted_for_slot_a": initramfs_retargeted,
         "slot_opposite_coprocessor_populated": opp_coproc,
         "slot_layout_verification_note": slot_note,

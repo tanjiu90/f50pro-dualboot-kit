@@ -1187,12 +1187,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         (
             "3-dual-full",
             "⭐ 方案 3：双系统全功能（最推荐）",
-            "当前原厂活动安卓槽（Magisk Root + UFI-TOOLS + 防劫持）+ 对面空闲槽 OpenWrt 25.12.5（自动适配 _a/_b · 2GB 扩容 + Wi-Fi 中继 + 5 秒按键双向热切换）",
+            "当前原厂活动安卓槽（Magisk Root + UFI-TOOLS + 防劫持）+ 对面空闲槽 OpenWrt 25.12.6（自动适配 _a/_b · 6 核心内置模块 + 2GB 扩容 + Wi-Fi 中继 + 5 秒按键切换 + 非全新设备重刷）",
         ),
         (
             "2-dual-stock-openwrt",
             "方案 2：原厂安卓零改动 + OpenWrt",
-            "当前原厂活动安卓槽 100% 保持原厂不动；OpenWrt 25.12.5 装在对面空闲槽（自动适配 _a/_b · 长按按键 5 秒切回原厂安卓）",
+            "当前原厂活动安卓槽 100% 保持原厂不动；OpenWrt 25.12.6 装在对面空闲槽（自动适配 _a/_b · 6 核心内置模块 · 支持非全新设备重刷 · 长按 5 秒回原厂安卓）",
         ),
         (
             "1-android-ufi",
@@ -1459,7 +1459,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ).pack(anchor="w")
             tk.Label(
                 left_h,
-                text="支持中兴 F50 Pro (MU3356 · 已实测 B15/B28 · B16 支持备份与干跑兼容核验) · 纯净 OpenWrt 25.12.5 · 官方验签与热更新",
+                text="支持中兴 F50 Pro (MU3356 · 已实测 B15/B28 · 支持非全新与随机 A/B 槽位) · OpenWrt 25.12.6 模块化底座 · 官方验签与热更新",
                 bg=PALETTE["header"],
                 fg="#94A3B8",
                 font=("Microsoft YaHei UI", 9),
@@ -1668,7 +1668,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
             c1 = self._make_card(pad)
             c1.pack(fill="x", pady=(0, 10))
-            ttk.Label(c1.inner, text="1. GitHub 拉取源（摘要直连官方 GitHub 校验并检查协议兼容与 25.12.5 公共策略）", style="Title.TLabel").pack(anchor="w")
+            ttk.Label(c1.inner, text="1. GitHub 拉取源（摘要直连官方 GitHub 校验并检查协议兼容与 25.12.6 公共策略）", style="Title.TLabel").pack(anchor="w")
 
             row1 = tk.Frame(c1.inner, bg=PALETTE["card"])
             row1.pack(fill="x", pady=(8, 4))

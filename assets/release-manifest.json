@@ -1,12 +1,12 @@
 {
-  "release_tag": "v1.1.0",
+  "release_tag": "v1.2.0",
   "github_repo": "tanjiu90/f50pro-dualboot-kit",
-  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.1.0",
+  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.2.0",
   "packs": {
     "openwrt_base": {
-      "filename": "f50pro-base-openwrt-25.12.5-pack.tar.xz",
-      "bytes": 26065368,
-      "sha256": "ebd302a22b3542057913d499390990f1ca1aeb87bd85d0b37024a77c2ba522b1",
+      "filename": "f50pro-base-openwrt-25.12.6-pack.tar.xz",
+      "bytes": 26511904,
+      "sha256": "729fb640e33a40cf515ff1a971f597adc452a262f8219d40b8c2a52b2c6c70dd",
       "platforms": [
         "all"
       ],
@@ -14,9 +14,9 @@
         "2-dual-stock-openwrt",
         "3-dual-full"
       ],
-      "description": "OpenWrt 25.12.5 base ext4 rootfs, Linux 6.12.94 kernel, initramfs, and mu300-keys",
+      "description": "OpenWrt 25.12.6 modular base ext4 rootfs (6 core addons pre-enabled), Linux 6.12.94 kernel, initramfs, and mu300-keys",
       "contains": [
-        "openwrt-f50pro-25.12.5-base-rootfs.ext4",
+        "openwrt-f50pro-25.12.6-base-rootfs.ext4",
         "Image-6.12.94-u30pro-p1.wrapped",
         "initramfs-f50pro-generic.cpio.lz4",
         "mu300-keys"

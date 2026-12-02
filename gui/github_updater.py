@@ -26,9 +26,9 @@ GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest
 
 KIT_MIN_PROTOCOL_VERSION = 2
 KIT_MAX_PROTOCOL_VERSION = 2
-EXPECTED_OPENWRT_ROOTFS = "openwrt-f50pro-25.12.5-base-rootfs.ext4"
-PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "ebd302a22b3542057913d499390990f1ca1aeb87bd85d0b37024a77c2ba522b1"
-FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = ("25.12.6", "theme-f50v3", "vowifi")
+EXPECTED_OPENWRT_ROOTFS = "openwrt-f50pro-25.12.6-base-rootfs.ext4"
+PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "729fb640e33a40cf515ff1a971f597adc452a262f8219d40b8c2a52b2c6c70dd"
+FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = ("theme-f50v3", "vowifi")
 
 PRESET_MIRRORS: tuple[tuple[str, str], ...] = (
     ("直连 GitHub (推荐有代理/海外)", ""),
@@ -474,7 +474,7 @@ def verify_kit_compatibility(
     allow_openwrt_base_sha256: str | None = None,
     verified_blobs: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
-    """Ensure a kit tree implements exact supported GUI worker protocol (AST-checked) AND pins public OpenWrt 25.12.5 pack."""
+    """Ensure a kit tree implements exact supported GUI worker protocol (AST-checked) AND pins public OpenWrt 25.12.6 pack."""
     import ast
 
     kit_py = kit_root / "scripts" / "kit.py"
@@ -547,7 +547,7 @@ def verify_kit_compatibility(
     combined_low = (kit_txt + "\n" + build_txt + "\n" + manifest_raw).lower()
     for bad in FORBIDDEN_PERSONAL_MARKERS:
         if bad in combined_low:
-            raise ValueError(f"Kit violates pure public 25.12.5 policy (matched {bad!r})")
+            raise ValueError(f"Kit violates pure public 25.12.6 policy (matched {bad!r})")
 
     return {"protocol_version": proto_ver, "openwrt_rootfs": EXPECTED_OPENWRT_ROOTFS, "openwrt_base_sha256": got_ow_sha}
 
