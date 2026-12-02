@@ -24,7 +24,7 @@ from common import (
     parse_newc_cpio,
 )
 from conftest import make_synthetic_boot_v4, make_synthetic_vendor_boot_v4
-from flash_images import execute_flash, execute_rollback_a, validate_plan_safety
+from flash_images import _is_expected_openwrt_boot_log_drift, execute_flash, execute_rollback_a, validate_plan_safety
 from inspect_backup import inspect_backup_dir
 
 
@@ -308,3 +308,99 @@ def test_non_fresh_swapped_slots_b_android_a_openwrt(synthetic_env: dict[str, Pa
     assert parse_boot_control(b"\x00" * MISC_BC_OFFSET + re_ents["etc/misc-bc-slot-b.bin"])["suffix"] == "_b"
     assert parse_boot_control(b"\x00" * MISC_BC_OFFSET + re_ents["etc/misc-bc-slot-a-trial.bin"])["suffix"] == "_a"
     assert execute_rollback_a(out2 / "flash_plan.json", tools_dir=tools_dir, execute=False)["target_slot"] == "_b"
+
+
+def test_openwrt_boot_tail_log_drift_guard(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """Allow MU300-PERSIST-BEGIN log writes at boot_<ow>+0x3000000 while rejecting kernel/footer/unmarked writes."""
+    bdir = tmp_path / "boot_log_bdir"
+    tools_dir = tmp_path / "tools_bl"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    shutil.copytree(synthetic_env["tools_dir"], tools_dir)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    _install_openwrt_slot_and_retarget_tools(bdir, tools_dir, android_slot="a", openwrt_slot="b")
+
+    # Resize backup boot_a & boot_b to 49 MiB (0x3100000 > 0x3000000 log offset) to match MiB XML cleanly
+    full_sz = 49 << 20
+    (bdir / "boot_a").write_bytes(
+        make_synthetic_boot_v4(
+            encode_lz4_legacy_stored(encode_newc_cpio([])),
+            kernel=b"KERN" * 256,
+            total_size=full_sz,
+        )
+    )
+    ow_banner = b"Linux version 6.12.94-u30pro-p1 (openwrt@builder) #1 SMP\x00"
+    bak_boot = bytearray(
+        make_synthetic_boot_v4(
+            encode_lz4_legacy_stored(encode_newc_cpio([])),
+            kernel=ow_banner.ljust(1024, b"\x00"),
+            total_size=full_sz,
+        )
+    )
+    (bdir / "boot_b").write_bytes(bytes(bak_boot))
+    xml_p = bdir / "partition_list.xml"
+    xml_txt = xml_p.read_text(encoding="utf-8")
+    xml_txt = xml_txt.replace('<Partition id="boot_a" size="2"/>', '<Partition id="boot_a" size="49"/>')
+    xml_txt = xml_txt.replace('<Partition id="boot_b" size="2"/>', '<Partition id="boot_b" size="49"/>')
+    xml_p.write_text(xml_txt, encoding="utf-8")
+    _rehash_backup(bdir)
+
+    live_good = bytearray(bak_boot)
+    marker = b"MU300-PERSIST-BEGIN uptime=99\nstage=switch-root\n"
+    live_good[0x3000000 : 0x3000000 + len(marker)] = marker
+    assert _is_expected_openwrt_boot_log_drift(bytes(live_good), bytes(bak_boot)) is True
+
+    # Negative 1: kernel byte tamper before 0x3000000
+    live_bad_kern = bytearray(live_good)
+    live_bad_kern[4096] ^= 0xFF
+    assert _is_expected_openwrt_boot_log_drift(bytes(live_bad_kern), bytes(bak_boot)) is False
+
+    # Negative 2: tail write without MU300-PERSIST-BEGIN prefix
+    live_bad_tag = bytearray(bak_boot)
+    live_bad_tag[0x3000000 : 0x3000010] = b"ARBITRARY_BYTES!"
+    assert _is_expected_openwrt_boot_log_drift(bytes(live_bad_tag), bytes(bak_boot)) is False
+
+    # Negative 3: 1-byte tamper in final 64B AVB footer
+    live_bad_footer = bytearray(live_good)
+    live_bad_footer[-1] ^= 0x01
+    assert _is_expected_openwrt_boot_log_drift(bytes(live_bad_footer), bytes(bak_boot)) is False
+
+    # End-to-end mocked execute_flash passes when boot_b has only MU300-PERSIST-BEGIN tail drift
+    out_bl = tmp_path / "out_bl"
+    plan_bl = build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=out_bl, tools_dir=tools_dir)
+    # Trim synthetic boot_b op expectation isn't needed; mock read_part returns full 0x3002000 for boot_b pre-read
+    op_boot = next(o for o in plan_bl["operations"] if o["partition"] == "boot_b")
+    assert op_boot["expected_before_size_bytes"] == full_sz
+
+    xml_tbl = list(parse_partition_xml(bdir / "partition_list.xml").items())
+    staged_files: dict[str, bytes] = {}
+    live_misc = bytearray((bdir / "misc").read_bytes())
+
+    def _mock_read(part: str, sz: int, fname: str) -> bytes:
+        if "_rb.bin" in fname or "_after.bin" in fname:
+            return staged_files[part][:sz]
+        if part == "boot_b" and "_pre.bin" in fname:
+            return bytes(live_good)
+        if part == "misc":
+            return bytes(live_misc[:sz])
+        return (bdir / part).read_bytes()[:sz]
+
+    def _mock_cmd(args: list[object], _ok: str, **_kw: object) -> str:
+        if args[0] in ("w", "w_force"):
+            staged_files[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            staged = Path(str(args[3])).read_bytes()
+            live_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = staged
+            staged_files["misc"] = bytes(live_misc)
+        return "ok"
+
+    sess = MagicMock()
+    sess.table.return_value = xml_tbl
+    sess.read_part.side_effect = _mock_read
+    sess.cmd.side_effect = _mock_cmd
+    sess._reset_written = True
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess),
+    ):
+        res = execute_flash(out_bl / "flash_plan.json", tools_dir=tools_dir, execute=True)
+    assert res["status"] == "FLASH_AND_READBACK_VERIFIED"

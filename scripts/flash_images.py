@@ -32,6 +32,7 @@ from common import (
     build_trial_bcab,
     compute_unit_identity_digest,
     opposite_slot,
+    parse_avb_footer,
     parse_boot_control,
     read_json,
     resolve_tool,
@@ -43,6 +44,22 @@ from common import (
 
 def _has_ext4_magic(buf: bytes) -> bool:
     return len(buf) >= 0x43A and buf[0x438:0x43A] == b"\x53\xef"
+
+
+def _is_expected_openwrt_boot_log_drift(live_boot: bytes, bak_boot: bytes) -> bool:
+    """Allow OpenWrt early-recorder boot log updates at boot_<openwrt_slot>+0x3000000 ONLY when header/kernel/ramdisk/AVB match."""
+    log_off = 0x3000000
+    if len(live_boot) != len(bak_boot) or len(live_boot) < log_off + 0x1000:
+        return False
+    if live_boot[:log_off] != bak_boot[:log_off] or live_boot[-64:] != bak_boot[-64:]:
+        return False
+    try:
+        footer = parse_avb_footer(bak_boot)
+    except Exception:
+        return False
+    if footer["vbmeta_offset"] + footer["vbmeta_size"] > log_off:
+        return False
+    return live_boot[log_off : log_off + 19] == b"MU300-PERSIST-BEGIN"
 
 
 def _is_expected_openwrt_bcab_drift(
@@ -535,13 +552,19 @@ def execute_flash(
                 before_len = int(op.get("expected_before_size_bytes") or sz)
                 live_before_sha = sha256_bytes(existing[:before_len]) if before_len < len(existing) else existing_sha
                 if live_before_sha != exp_before:
-                    # Active OpenWrt mounts fulldumpdb RW as '/' between backup and flash, updating ext4 superblock/journal.
+                    # Active OpenWrt mounts fulldumpdb RW as '/' between backup and flash, updating ext4 superblock/journal,
+                    # and early-recorder writes boot diagnostics into unused boot_<openwrt_slot>+0x3000000 tail.
                     rw_ext4_expected = False
                     if part == "fulldumpdb" and is_ow_active_plan and (backup_dir / "fulldumpdb").is_file():
                         with (backup_dir / "fulldumpdb").open("rb") as bfh:
                             bak_hdr = bfh.read(4096)
                         rw_ext4_expected = _has_ext4_magic(bak_hdr) and _has_ext4_magic(existing[:4096])
-                    if not rw_ext4_expected:
+                    boot_log_expected = False
+                    if part == f"boot_{openwrt_slot}" and is_ow_active_plan and (backup_dir / part).is_file():
+                        with (backup_dir / part).open("rb") as bfh:
+                            bak_boot = bfh.read(len(existing))
+                        boot_log_expected = _is_expected_openwrt_boot_log_drift(existing, bak_boot)
+                    if not rw_ext4_expected and not boot_log_expected:
                         raise RuntimeError(
                             f"Live partition {part} differs from verified backup baseline before write "
                             f"(live={live_before_sha} != backup={exp_before}); take a fresh backup or pass allow_dirty_target=True."
