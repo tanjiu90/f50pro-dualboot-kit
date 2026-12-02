@@ -125,6 +125,8 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
 
 ### If Profile `2-dual-stock-openwrt` or `3-dual-full` (OpenWrt on `_{openwrt_slot}`):
 
+- OpenWrt in-device patch updater installation (`provision-openwrt`, as well as `auto` on Profiles `2` & `3`) requires a 64-hex Ed25519 publisher public key (`$env:F50PRO_PATCH_PUBKEY_HEX` or a key embedded in release builds). For keyless source-tree testing, explicitly pass `--skip-openwrt-updater`.
+
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-openwrt `
   --profile <PROFILE_ID> `
@@ -133,6 +135,7 @@ Confirm output reports `"status": "FLASH_AND_READBACK_VERIFIED"`. Every written 
   --generate-password `
   --out-dir build\device-session\build `
   --openclash   # include only if requested
+  # add --skip-openwrt-updater if running from a source checkout without F50PRO_PATCH_PUBKEY_HEX
 ```
 
 Confirm:

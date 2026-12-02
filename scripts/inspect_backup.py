@@ -38,20 +38,31 @@ def _is_arm64_prologue(insn: int) -> bool:
     return (insn & 0xFFC07FFF) == 0xA9807BFD or (insn & 0xFFC003FF) == 0xD10003FF
 
 
-def _locate_arm64_dis_avb(trustos_bytes: bytes, payload_sz: int) -> int | None:
-    """Port of upstream ARM64 dis_avb xref + epilogue scanner for Unisoc trustos."""
+def _locate_arm64_dis_avb_hits(trustos_bytes: bytes, payload_sz: int) -> list[int]:
+    """Exhaustive ARM64 dis_avb xref + epilogue scanner collecting every candidate hit across all matching regions."""
     dhtb = 0x200
     end = min(len(trustos_bytes), dhtb + payload_sz)
     mem = trustos_bytes[:end]
-    marker = mem.find(b"### enter avb_slot_verify. ###")
-    if marker < 0:
-        marker = mem.find(b"enter avb_slot_verify")
-    if marker < dhtb:
-        return None
-    target = marker - dhtb
+
+    def _find_all(needle: bytes) -> list[int]:
+        found: list[int] = []
+        pos = dhtb
+        while True:
+            idx = mem.find(needle, pos)
+            if idx < 0:
+                break
+            found.append(idx)
+            pos = idx + 1
+        return found
+
+    markers = sorted(set(_find_all(b"### enter avb_slot_verify. ###")) | set(_find_all(b"enter avb_slot_verify")))
+    if not markers:
+        return []
+    targets = {m - dhtb for m in markers}
+
     page = [0] * 32
     valid = [False] * 32
-    ref = -1
+    refs: list[int] = []
     for i in range(dhtb, len(mem) - 4, 4):
         insn = struct.unpack_from("<I", mem, i)[0]
         if (insn & 0x9F000000) == 0x90000000:
@@ -66,54 +77,65 @@ def _locate_arm64_dis_avb(trustos_bytes: bytes, payload_sz: int) -> int | None:
             imm12 = (insn >> 10) & 0xFFF
             if insn & (1 << 22):
                 imm12 <<= 12
-            if valid[rn] and page[rn] + imm12 == target:
-                ref = i
+            if valid[rn] and (page[rn] + imm12) in targets:
+                refs.append(i)
+    if not refs:
+        return []
+
+    seen_ranges: set[tuple[int, int]] = set()
+    hits: set[int] = set()
+    for ref in refs:
+        lo = dhtb
+        for i in range(ref, dhtb, -4):
+            if struct.unpack_from("<I", mem, i - 4)[0] == 0xD65F03C0:
+                lo = i
                 break
-    if ref < 0:
-        return None
+        scan_lo = lo
+        for i in range(lo, ref, 4):
+            if _is_arm64_prologue(struct.unpack_from("<I", mem, i)[0]):
+                scan_lo = i
+                break
+        scan_hi = len(mem)
+        seen_ret = False
+        for i in range(scan_lo + 4, len(mem) - 4, 4):
+            insn = struct.unpack_from("<I", mem, i)[0]
+            if insn == 0xD65F03C0:
+                seen_ret = True
+            elif seen_ret and _is_arm64_prologue(insn):
+                scan_hi = i
+                break
+        if (scan_lo, scan_hi) in seen_ranges:
+            continue
+        seen_ranges.add((scan_lo, scan_hi))
 
-    lo = dhtb
-    for i in range(ref, dhtb, -4):
-        if struct.unpack_from("<I", mem, i - 4)[0] == 0xD65F03C0:
-            lo = i
-            break
-    scan_lo = lo
-    for i in range(lo, ref, 4):
-        if _is_arm64_prologue(struct.unpack_from("<I", mem, i)[0]):
-            scan_lo = i
-            break
-    scan_hi = len(mem)
-    seen_ret = False
-    for i in range(scan_lo + 4, len(mem) - 4, 4):
-        insn = struct.unpack_from("<I", mem, i)[0]
-        if insn == 0xD65F03C0:
-            seen_ret = True
-        elif seen_ret and _is_arm64_prologue(insn):
-            scan_hi = i
-            break
+        start_pos = 0
+        for i in range(scan_lo, scan_hi - 32 + 1, 4):
+            cur = struct.unpack_from("<I", mem, i)[0]
+            if cur == 0xD65F03C0 or (cur & 0xFF00FFFF) == 0xA8007BFD:
+                start_pos = 0
+            elif (cur & 0xFF00FFFF) == 0xA9007BFD:
+                start_pos = i
+            elif start_pos:
+                ldp = 0
+                for m in range(0, 20, 4):
+                    if mem[i + m + 3] == 0xA9:
+                        ldp += 1
+                    else:
+                        break
+                if ldp == 5 and any(struct.unpack_from("<I", mem, i + m)[0] == 0xD65F03C0 for m in range(24, 32, 4)):
+                    if i >= dhtb + 8 and struct.unpack_from("<H", mem, i - 4)[0] == 0x03E0 and mem[i - 7] == 0x03:
+                        c1 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0x9400)
+                        c2 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0xB400)
+                        if c1 and c2 and (c1 + c2 > 2):
+                            hits.add((i - 4) - dhtb)
+    return sorted(hits)
 
-    start_pos = 0
-    hits: list[int] = []
-    for i in range(scan_lo, scan_hi - 32 + 1, 4):
-        cur = struct.unpack_from("<I", mem, i)[0]
-        if cur == 0xD65F03C0 or (cur & 0xFF00FFFF) == 0xA8007BFD:
-            start_pos = 0
-        elif (cur & 0xFF00FFFF) == 0xA9007BFD:
-            start_pos = i
-        elif start_pos:
-            ldp = 0
-            for m in range(0, 20, 4):
-                if mem[i + m + 3] == 0xA9:
-                    ldp += 1
-                else:
-                    break
-            if ldp == 5 and any(struct.unpack_from("<I", mem, i + m)[0] == 0xD65F03C0 for m in range(24, 32, 4)):
-                if i >= dhtb + 8 and struct.unpack_from("<H", mem, i - 4)[0] == 0x03E0 and mem[i - 7] == 0x03:
-                    c1 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0x9400)
-                    c2 = sum(1 for m in range(start_pos, i, 4) if (struct.unpack_from("<I", mem, m)[0] >> 16) == 0xB400)
-                    if c1 and c2 and (c1 + c2 > 2):
-                        hits.append((i - 4) - dhtb)
-    return hits[-1] if hits else None
+
+def _locate_arm64_dis_avb(trustos_bytes: bytes, payload_sz: int) -> int | None:
+    hits = _locate_arm64_dis_avb_hits(trustos_bytes, payload_sz)
+    if len(hits) > 1:
+        raise ValueError(f"Expected unique arm64_dis_avb offset in trustos payload, found {len(hits)}: {[hex(h) for h in hits]}")
+    return hits[0] if hits else None
 
 
 def locate_trustos_patch_offset(trustos_bytes: bytes) -> dict[str, Any]:
@@ -201,6 +223,19 @@ def inspect_boot_banner(boot_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def _file_has_nonzero_bytes(path: Path) -> bool:
+    """Stream-scan an entire partition dump, returning True as soon as any non-zero byte appears."""
+    zero_blk = b"\x00" * 262144
+    with path.open("rb") as fh:
+        while chunk := fh.read(262144):
+            if len(chunk) == len(zero_blk):
+                if chunk != zero_blk:
+                    return True
+            elif any(chunk):
+                return True
+    return False
+
+
 def inspect_backup_dir(
     backup_dir: Path,
     out_path: Path | None = None,
@@ -235,9 +270,14 @@ def inspect_backup_dir(
 
     fulldump_sz = (backup_dir / "fulldumpdb").stat().st_size
     empty_opp = {
-        p: not any((backup_dir / p).read_bytes()[:65536])
+        p: not _file_has_nonzero_bytes(backup_dir / p)
         for p in (f"boot_{openwrt_slot}", f"vendor_boot_{openwrt_slot}", f"init_boot_{openwrt_slot}")
         if (backup_dir / p).is_file()
+    }
+    opp_coproc_populated = {
+        f"{base}_{openwrt_slot}": _file_has_nonzero_bytes(backup_dir / f"{base}_{openwrt_slot}")
+        for base in ("l_agdsp", "pm_sys", "ch_sys", "nr_modem", "nr_phy", "nr_phy_npi", "nr_deltanv")
+        if (backup_dir / f"{base}_{openwrt_slot}").is_file()
     }
     firmware_build = {
         "android_slot": android_slot,
@@ -275,9 +315,16 @@ def inspect_backup_dir(
         "misc": misc_info,
         "fulldumpdb_bytes": fulldump_sz,
         "slot_opposite_initially_empty": empty_opp,
+        "slot_opposite_coprocessor_populated": opp_coproc_populated,
+        "firmware_support_note": (
+            f"Detected MU3356 firmware build incremental={ib_info.get('incremental') or 'UNKNOWN'} on active slot _{android_slot}. "
+            "B15 (board_id=1) & B28 (board_id=6) are live-hardware verified; B16 and other MU3356 variants are currently "
+            "backup and dry-run verified only (always run read-only backup + dry-run plan review before flashing)."
+        ),
         "variant_notes": {
-            "board_id=6 (插卡版, e.g. B28)": "Supports physical Nano-SIM + eSIM mux; OpenWrt patches f50pro-card.sh cleanly.",
-            "board_id=1 (内置双 eSIM 版, e.g. B15)": "No physical SIM slot (is_support_psim=0); CM/CT dual eSIM onboard; unactivated cards show stat=8 red net LED.",
+            "board_id=6 (插卡版, e.g. B28 — 实机已验证)": "Supports physical Nano-SIM + eSIM mux; OpenWrt patches f50pro-card.sh cleanly.",
+            "board_id=1 (内置双 eSIM 版, e.g. B15 — 实机已验证)": "Built-in dual eSIM layout (is_support_psim=0); supported natively in f50pro-card.sh.",
+            "board_id=0,2,3,4,5 (其他 MU3356 变体 / B16 — 仅备份与干跑兼容)": "Derived dynamically per unit; requires live verification on target board_id before flashing.",
         },
     }
     if android_slot == "a":

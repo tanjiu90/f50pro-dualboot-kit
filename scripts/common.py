@@ -15,7 +15,41 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+def _match_verified_root_rel_lexical(path: Path, root: Path) -> str:
+    """Match path strictly inside root lexically (immune to post-auth symlink redirection), preserving suffix case."""
+    p_norm = os.path.normpath(os.path.abspath(os.fspath(path)))
+    r_norm = os.path.normpath(os.path.abspath(os.fspath(root)))
+    p_cmp = os.path.normcase(p_norm)
+    r_cmp = os.path.normcase(r_norm)
+    prefix = r_cmp if r_cmp.endswith(os.sep) else (r_cmp + os.sep)
+    if p_cmp == r_cmp or not p_cmp.startswith(prefix):
+        return ""
+    rel = p_norm[len(r_norm) :].lstrip("\\/").replace("\\", "/")
+    if not rel or rel == ".":
+        return ""
+    return rel
+
+
+def _derive_repo_root() -> Path:
+    """Anchor REPO_ROOT to verified RAM root when authenticated/frozen; resolve on disk only in unauthenticated CLI runs."""
+    raw_file = Path(os.path.normpath(os.path.abspath(__file__)))
+    rt_root = getattr(sys, "_f50_verified_runtime_root", None)
+    if rt_root is not None:
+        rt_p = Path(os.path.normpath(os.path.abspath(os.fspath(rt_root))))
+        if _match_verified_root_rel_lexical(raw_file, rt_p):
+            return rt_p
+        return raw_file.parents[1]
+    if getattr(sys, "frozen", False):
+        b_root = getattr(sys, "_f50_verified_bundled_root", None)
+        if b_root is not None:
+            b_p = Path(os.path.normpath(os.path.abspath(os.fspath(b_root))))
+            if _match_verified_root_rel_lexical(raw_file, b_p):
+                return b_p
+        return raw_file.parents[1]
+    return Path(__file__).resolve().parents[1]
+
+
+REPO_ROOT = _derive_repo_root()
 ASSETS_DIR = REPO_ROOT / "assets"
 MANIFEST_PATH = ASSETS_DIR / "release-manifest.json"
 DEFAULT_TOOLS_DIR = REPO_ROOT / "build" / "runtime-tools"
@@ -98,7 +132,7 @@ F50PRO_VENDOR_BOOT_EXTRA_ARGS = (
 
 PROFILES: dict[str, dict[str, Any]] = {
     "1-android-ufi": {
-        "name": "Android Root + UFI-TOOLS (Single Slot _a)",
+        "name": "Android Root + UFI-TOOLS (Active Android Slot)",
         "touches_slot_a": True,
         "touches_slot_b": False,
         "android_root": True,
@@ -106,7 +140,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "default_usb_mode": "rndis,serial_smd,diag,adb",
     },
     "2-dual-stock-openwrt": {
-        "name": "Stock Android (_a untouched) + OpenWrt 25.12.5 (_b)",
+        "name": "Stock Android (Active Slot Untouched) + OpenWrt 25.12.5 (Opposite Slot)",
         "touches_slot_a": False,
         "touches_slot_b": True,
         "android_root": False,
@@ -114,7 +148,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "default_usb_mode": None,
     },
     "3-dual-full": {
-        "name": "Full Dual-Boot: Android Root + UFI-TOOLS (_a) + OpenWrt 25.12.5 (_b) + 5s Switch",
+        "name": "Full Dual-Boot: Android Root + UFI-TOOLS (Active Slot) + OpenWrt 25.12.5 (Opposite Slot) + 5s Switch",
         "touches_slot_a": True,
         "touches_slot_b": True,
         "android_root": True,
@@ -130,8 +164,13 @@ AVB_FOOTER_MAGIC = b"AVBf"
 AVB0_MAGIC = b"AVB0"
 MISC_BC_OFFSET = 2048
 SUPPORTED_BOARD_VARIANTS = {
-    "1": "F50 Pro 内置双 eSIM 版 (board_id=1, CM+CT eSIM, is_support_psim=0)",
-    "6": "F50 Pro 插卡版 (board_id=6, 外置 Nano-SIM + 内置 eSIM 切换)",
+    "0": "F50 Pro 内置贴片/eSIM 变体 (board_id=0, chip_select 切换)",
+    "1": "F50 Pro 内置双 eSIM 版 (board_id=1, 如 B15/部分 B16，fixed mux, is_support_psim=0)",
+    "2": "F50 Pro 内置双网固定变体 (board_id=2, fixed mux)",
+    "3": "F50 Pro 插卡/eSIM 复用变体 (board_id=3, psim_select/chip_select 切换)",
+    "4": "F50 Pro 插卡/eSIM 复用变体 (board_id=4, psim_select/chip_select 切换)",
+    "5": "F50 Pro 固定双 SIM 变体 (board_id=5, fixed mux)",
+    "6": "F50 Pro 插卡版 (board_id=6, 如 B28，外置 Nano-SIM + 内置 eSIM 切换)",
 }
 
 # Truly immutable factory partitions across OS reboots (NEVER runtime-mutable prodnv/miscdata) hashed in-memory to bind one device.
@@ -205,6 +244,53 @@ def is_link_or_reparse(path: Path) -> bool:
     except OSError:
         return False
     return False
+
+
+def windows_system_dir() -> Path:
+    """Resolve the genuine Windows System32 directory via kernel32!GetSystemDirectoryW without mutable PATH/env."""
+    if sys.platform != "win32":
+        raise RuntimeError("windows_system_exe called on non-Windows host")
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    cap = 260
+    while True:
+        buf = ctypes.create_unicode_buffer(cap)
+        n = kernel32.GetSystemDirectoryW(buf, cap)
+        if n == 0:
+            raise OSError(ctypes.get_last_error(), "GetSystemDirectoryW failed")
+        if n < cap:
+            sys_dir = Path(buf.value)
+            break
+        cap = int(n) + 1
+    if not sys_dir.is_absolute() or is_link_or_reparse(sys_dir) or not sys_dir.is_dir():
+        raise RuntimeError(f"Unsafe or invalid Windows system directory: {sys_dir}")
+    return sys_dir
+
+
+def windows_system_exe(rel_exe: str) -> str:
+    """Resolve a Windows system executable strictly inside System32 (never PATH/CWD/app-dir bare names)."""
+    raw = str(rel_exe or "").strip()
+    if not raw or "\x00" in raw or any(ord(c) < 32 for c in raw):
+        raise ValueError(f"Invalid system executable relative path: {rel_exe!r}")
+    if raw.startswith(("/", "\\")) or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"Expected relative path under System32, got: {rel_exe!r}")
+    parts = [p for p in raw.replace("/", "\\").split("\\") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe system executable relative path: {rel_exe!r}")
+    sys_dir = windows_system_dir()
+    cur = sys_dir
+    for part in parts[:-1]:
+        cur = cur / part
+        if is_link_or_reparse(cur) or not cur.is_dir():
+            raise RuntimeError(f"Unsafe System32 subdirectory component: {cur}")
+    cand = cur / parts[-1]
+    if is_link_or_reparse(cand) or not cand.is_file():
+        raise FileNotFoundError(f"Trusted Windows system executable missing or unsafe: {cand}")
+    return str(cand)
 
 
 def compute_unit_identity_digest(part_records: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -366,8 +452,65 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _match_verified_root_rel(path: Path, root: Path, *, allow_disk_resolve: bool = True) -> str:
+    """Match path lexically first (immune to post-auth symlink redirection), then optionally resolved."""
+    rel = _match_verified_root_rel_lexical(path, root)
+    if rel:
+        return rel
+    if not allow_disk_resolve:
+        return ""
+    try:
+        rel_res = path.resolve().relative_to(root.resolve()).as_posix()
+        if rel_res and rel_res != ".":
+            return rel_res
+    except ValueError:
+        pass
+    return ""
+
+
+def read_verified_asset_bytes(path: Path, *, allow_unauthenticated_external: bool = False) -> bytes:
+    """Serve authenticated bundled or patched runtime assets from verified RAM rather than mutable disk paths."""
+    is_frozen = bool(getattr(sys, "frozen", False))
+    rt_root = getattr(sys, "_f50_verified_runtime_root", None)
+    rt_blobs = getattr(sys, "_f50_verified_runtime_blobs", None)
+    allow_disk_resolve = not (is_frozen or rt_root is not None)
+
+    roots: list[tuple[Any, Any]] = []
+    if rt_root is not None:
+        roots.append((rt_root, rt_blobs))
+    if is_frozen:
+        roots.append((getattr(sys, "_f50_verified_bundled_root", None), getattr(sys, "_f50_verified_bundled_blobs", None)))
+
+    for root, blobs in roots:
+        if root is None:
+            continue
+        rel = _match_verified_root_rel(path, Path(root), allow_disk_resolve=allow_disk_resolve)
+        if rel:
+            if not isinstance(blobs, dict) or rel not in blobs:
+                raise RuntimeError(f"Unverified or missing asset in authenticated runtime: {rel}")
+            return blobs[rel]
+
+    if is_frozen or rt_root is not None:
+        if not allow_unauthenticated_external:
+            raise RuntimeError(f"Refusing unauthenticated asset read outside verified RAM store: {path}")
+        if is_frozen:
+            for cand_root in (getattr(sys, "_MEIPASS", None), Path(sys.executable).parent / "_internal"):
+                if not cand_root:
+                    continue
+                if _match_verified_root_rel(path, Path(cand_root), allow_disk_resolve=False):
+                    raise RuntimeError(
+                        f"Unauthenticated asset access inside frozen bundle without verified RAM store: {path}"
+                    )
+
+    return path.read_bytes()
+
+
+def read_verified_json(path: Path) -> Any:
+    return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=False).decode("utf-8"))
+
+
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=True).decode("utf-8"))
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -488,7 +631,12 @@ def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> by
     active_off, fallback_off = (12, 14) if target_slot == "a" else (14, 12)
     blk[active_off] = 15 | (tries << 4)
     blk[active_off + 1] &= ~1
-    blk[fallback_off] = (blk[fallback_off] & 0xF0) | 14
+    fb_byte = blk[fallback_off]
+    fb_succ = fb_byte & 0x80
+    fb_tries = (fb_byte >> 4) & 0x07
+    if fb_succ and fb_tries == 0:
+        fb_tries = 1
+    blk[fallback_off] = fb_succ | (fb_tries << 4) | 14
     struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
     return bytes(blk)
 
@@ -600,19 +748,63 @@ def parse_newc_cpio(blob: bytes) -> list[dict[str, Any]]:
         pos = align_up(data_start + filesize, 4)
         if name == "TRAILER!!!":
             break
-        entries.append({"name": name, "mode": mode, "data": data})
+        entries.append(
+            {
+                "name": name,
+                "ino": fields[0],
+                "mode": mode,
+                "uid": fields[2],
+                "gid": fields[3],
+                "nlink": fields[4],
+                "mtime": fields[5],
+                "devmajor": fields[7],
+                "devminor": fields[8],
+                "rdevmajor": fields[9],
+                "rdevminor": fields[10],
+                "data": data,
+            }
+        )
     return entries
 
 
 def encode_newc_cpio(entries: list[dict[str, Any]]) -> bytes:
-    """Encode list of {name, mode, data} dicts into SVR4 newc (070701) CPIO bytes."""
+    """Encode list of CPIO entry dicts into SVR4 newc (070701) CPIO bytes preserving all metadata fields."""
     out = bytearray()
-    for ino, item in enumerate(entries, 1):
+    next_ino = max((int(it.get("ino") or 0) for it in entries), default=0) + 1
+    for item in entries:
         name_b = item["name"].encode("utf-8") + b"\x00"
         data = item["data"]
-        mode = item["mode"]
-        nlink = 2 if stat.S_ISDIR(mode) else 1
-        fields = [ino, mode, 0, 0, nlink, 0, len(data), 0, 0, 0, 0, len(name_b), 0]
+        mode = int(item["mode"]) & 0xFFFFFFFF
+        raw_ino = item.get("ino")
+        if "ino" in item and raw_ino is not None:
+            ino = int(raw_ino) & 0xFFFFFFFF
+        else:
+            ino = next_ino & 0xFFFFFFFF
+            next_ino += 1
+        uid = int(item.get("uid", 0)) & 0xFFFFFFFF
+        gid = int(item.get("gid", 0)) & 0xFFFFFFFF
+        raw_nlink = item.get("nlink")
+        nlink = (int(raw_nlink) & 0xFFFFFFFF) if raw_nlink is not None else (2 if stat.S_ISDIR(mode) else 1)
+        mtime = int(item.get("mtime", 0)) & 0xFFFFFFFF
+        devmajor = int(item.get("devmajor", 0)) & 0xFFFFFFFF
+        devminor = int(item.get("devminor", 0)) & 0xFFFFFFFF
+        rdevmajor = int(item.get("rdevmajor", 0)) & 0xFFFFFFFF
+        rdevminor = int(item.get("rdevminor", 0)) & 0xFFFFFFFF
+        fields = [
+            ino,
+            mode,
+            uid,
+            gid,
+            nlink,
+            mtime,
+            len(data) & 0xFFFFFFFF,
+            devmajor,
+            devminor,
+            rdevmajor,
+            rdevminor,
+            len(name_b) & 0xFFFFFFFF,
+            0,
+        ]
         hdr = b"070701" + "".join(f"{x:08x}" for x in fields).encode("ascii") + name_b
         out.extend(hdr)
         out.extend(b"\x00" * ((-len(hdr)) % 4))

@@ -232,7 +232,24 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     ow_dir = tools_dir / "openwrt-base"
     ow_dir.mkdir(parents=True)
     (ow_dir / "Image-6.12.94-u30pro-p1.wrapped").write_bytes(b"LNX612" * 512)
-    (ow_dir / "initramfs-f50pro-generic.cpio.lz4").write_bytes(encode_lz4_legacy_stored(encode_newc_cpio([])))
+    synth_init = (
+        b"#!/bin/sh\nrescue() {\n"
+        b"    log \"stage=rescue reason=$*\"\n"
+        b"    [ -z \"$misc\" ] || restore_android || log 'Android next-boot restoration failed'\n"
+        b"    setup_usb_gadget || true\n"
+        b"}\n"
+    )
+    (ow_dir / "initramfs-f50pro-generic.cpio.lz4").write_bytes(
+        encode_lz4_legacy_stored(
+            encode_newc_cpio(
+                [
+                    {"name": "init", "mode": 0o100755, "data": synth_init},
+                    {"name": "etc", "mode": 0o040755, "data": b""},
+                    {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+                ]
+            )
+        )
+    )
     (ow_dir / "openwrt-f50pro-25.12.5-base-rootfs.ext4").write_bytes(b"EXT4" * 4096)
 
     # 4. Valid synthetic 524-byte ADB RSA-2048 public key

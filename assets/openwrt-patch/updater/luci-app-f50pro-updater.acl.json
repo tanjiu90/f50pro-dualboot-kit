@@ -1,0 +1,27 @@
+{
+	"luci-app-f50pro-updater": {
+		"description": "F50 Pro OpenWrt 在线补丁更新与安全回滚",
+		"read": {
+			"ubus": {
+				"f50pro-updater": [
+					"status",
+					"check"
+				]
+			}
+		},
+		"write": {
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/etc/f50pro-updater/inbox/upload.tar.gz": [ "write" ]
+			},
+			"ubus": {
+				"f50pro-updater": [
+					"set_config",
+					"apply",
+					"apply_upload",
+					"rollback"
+				]
+			}
+		}
+	}
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import re
 import secrets
 import shutil
 import struct
@@ -38,6 +39,7 @@ from common import (
     parse_newc_cpio,
     parse_simghdr,
     read_json,
+    read_verified_asset_bytes,
     repack_boot_v4_with_avb,
     repack_vendor_boot_v4,
     sha256_bytes,
@@ -112,7 +114,7 @@ def derive_own_trustos_noavb(
 
 
 def _render_template(path: Path, replacements: dict[str, str]) -> bytes:
-    text = path.read_text(encoding="utf-8")
+    text = read_verified_asset_bytes(path).decode("utf-8")
     for k, v in replacements.items():
         text = text.replace(k, v)
     return text.replace("\r\n", "\n").encode("utf-8")
@@ -125,40 +127,1179 @@ def retarget_openwrt_initramfs_for_slots(
     openwrt_slot: str,
     stock_android_bcab: bytes | None = None,
 ) -> bytes:
-    """Retarget OpenWrt initramfs slot metadata when installing OpenWrt into slot _a (post-OTA Android on _b).
-
-    When android_slot=='a' and openwrt_slot=='b', returns the upstream initramfs bytes unmodified.
-    When android_slot=='b' and openwrt_slot=='a', updates `/etc/mu300-android-slot` to 'b' and injects
-    `/etc/misc-bc-slot-b.bin` and `/etc/misc-bc-slot-a-trial.bin` so initramfs rescue/first-boot restore
-    and `/opt/mu300/bin/mu300-next-boot` operate symmetrically on Android=_b / OpenWrt=_a.
-    """
+    """Enforce safe initramfs rescue diagnostics for ALL layouts and retarget slot metadata for OpenWrt on slot _a."""
     if android_slot not in ("a", "b") or openwrt_slot != opposite_slot(android_slot):
         raise ValueError(f"Invalid slot pair for initramfs retargeting: android={android_slot!r}, openwrt={openwrt_slot!r}")
-    if android_slot == "a" and openwrt_slot == "b":
-        return ramdisk_lz4
 
     raw_cpio = decompress_lz4_legacy(ramdisk_lz4)
     entries = parse_newc_cpio(raw_cpio)
     by_name = {e["name"]: dict(e) for e in entries}
-    if "etc/mu300-android-slot" not in by_name:
-        raise ValueError("Upstream OpenWrt initramfs missing etc/mu300-android-slot; cannot safely retarget for slot _a")
 
-    android_bcab: bytes | None = None
-    if stock_android_bcab is not None and len(stock_android_bcab) == 32:
+    if "init" not in by_name:
+        raise ValueError("Upstream OpenWrt initramfs missing /init; cannot verify rescue() invariant")
+    init_txt = by_name["init"]["data"].decode("utf-8", errors="strict").replace("\r\n", "\n")
+    resolve_misc_line = '    [ -b "$misc" ] || misc=$(readlink -f /dev/block/by-name/misc 2>/dev/null || true)\n'
+    rescue_anchor = "    [ -z \"$misc\" ] || restore_android || log 'Android next-boot restoration failed'\n"
+    rescue_marker = "MU300-PERSIST-BEGIN (initramfs-rescue"
+
+    def _scan_shell_line_ex(
+        line: str, *, in_sq: bool = False, in_dq: bool = False, in_bt: bool = False
+    ) -> tuple[str, str, bool, bool, bool, bool]:
+        """Scan one physical line returning (comment_stripped, unquoted_text, in_sq, in_dq, in_bt, backslash_cont)."""
+        out: list[str] = []
+        unq: list[str] = []
+        esc = False
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if esc:
+                esc = False
+                out.append(ch)
+                if not in_dq and not in_sq and not in_bt:
+                    unq.append(" ")
+                i += 1
+                continue
+            if in_sq:
+                out.append(ch)
+                if ch == "'":
+                    in_sq = False
+                    unq.append("''")
+                i += 1
+                continue
+            if in_bt:
+                if ch == "\\":
+                    if i + 1 == n:
+                        return "".join(out), "".join(unq), in_sq, in_dq, in_bt, True
+                    esc = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                out.append(ch)
+                if ch == "`":
+                    in_bt = False
+                    if not in_dq:
+                        unq.append("``")
+                i += 1
+                continue
+            if in_dq:
+                if ch == "\\":
+                    if i + 1 == n:
+                        return "".join(out), "".join(unq), in_sq, in_dq, in_bt, True
+                    esc = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "`":
+                    in_bt = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                out.append(ch)
+                if ch == '"':
+                    in_dq = False
+                    unq.append('""')
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 == n:
+                    return "".join(out), "".join(unq), in_sq, in_dq, in_bt, True
+                esc = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "#" and (not out or out[-1] in " \t;&|(){}"):
+                break
+            if ch == "'":
+                in_sq = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "`":
+                in_bt = True
+                out.append(ch)
+                i += 1
+                continue
+            out.append(ch)
+            unq.append(ch)
+            i += 1
+        return "".join(out), "".join(unq), in_sq, in_dq, in_bt, False
+
+    def _scan_shell_line(line: str, *, in_sq: bool = False, in_dq: bool = False) -> tuple[str, bool, bool, bool]:
+        cleaned, _, nsq, ndq, _nbt, cont = _scan_shell_line_ex(line, in_sq=in_sq, in_dq=in_dq)
+        return cleaned, nsq, ndq, cont
+
+    def _strip_shell_quotes_only(line: str) -> str:
+        out: list[str] = []
+        in_sq = False
+        in_dq = False
+        esc = False
+        for ch in line:
+            if esc:
+                esc = False
+                if not in_dq and not in_sq:
+                    out.append(" ")
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                    out.append("''")
+                continue
+            if in_dq:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                    out.append('""')
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == "'":
+                in_sq = True
+                continue
+            if ch == '"':
+                in_dq = True
+                continue
+            out.append(ch)
+        return "".join(out)
+
+    def _extract_shell_commands(no_comment: str) -> list[tuple[str, str]]:
+        """Extract [(cmd_word, following_sep)] across simple commands, pipelines, and command substitutions."""
+        cmds: list[tuple[str, str]] = []
+        in_sq = False
+        in_dq = False
+        esc = False
+        i = 0
+        n = len(no_comment)
+
+        def _collect_nested_sub(start_idx: int) -> tuple[str, int]:
+            # Extract inside $(...) starting at char after '$(' handling quotes and parens
+            depth = 1
+            j = start_idx
+            nsq = False
+            ndq = False
+            nesc = False
+            buf: list[str] = []
+            while j < n and depth > 0:
+                c = no_comment[j]
+                if nesc:
+                    nesc = False
+                    buf.append(c)
+                    j += 1
+                    continue
+                if nsq:
+                    if c == "'":
+                        nsq = False
+                    buf.append(c)
+                    j += 1
+                    continue
+                if ndq:
+                    if c == "\\":
+                        nesc = True
+                    elif c == '"':
+                        ndq = False
+                    buf.append(c)
+                    j += 1
+                    continue
+                if c == "\\":
+                    nesc = True
+                    buf.append(c)
+                elif c == "'":
+                    nsq = True
+                    buf.append(c)
+                elif c == '"':
+                    ndq = True
+                    buf.append(c)
+                elif c == "(":
+                    depth += 1
+                    buf.append(c)
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                    buf.append(c)
+                else:
+                    buf.append(c)
+                j += 1
+            return "".join(buf), j
+
+        def _emit_segment(seg_tokens: list[tuple[str, bool]], sep: str) -> None:
+            idx = 0
+            wrappers = {"!", "command", "builtin", "exec", "eval", "time", "nohup", "then", "do", "else"}
+            while idx < len(seg_tokens):
+                w, is_redir = seg_tokens[idx]
+                if is_redir:
+                    idx += 2
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w):
+                    idx += 1
+                    continue
+                cmds.append((w, sep))
+                if w in wrappers:
+                    idx += 1
+                    continue
+                break
+
+        cur_tokens: list[tuple[str, bool]] = []
+        cur_tok: list[str] = []
+        has_tok = False
+        tok_has_quote = False
+
+        def _flush_tok(*, is_redir: bool = False) -> None:
+            nonlocal has_tok, tok_has_quote
+            if has_tok:
+                cur_tokens.append(("".join(cur_tok), is_redir))
+                cur_tok.clear()
+                has_tok = False
+                tok_has_quote = False
+
+        while i < n:
+            ch = no_comment[i]
+            if esc:
+                esc = False
+                cur_tok.append(ch)
+                has_tok = True
+                i += 1
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                else:
+                    cur_tok.append(ch)
+                has_tok = True
+                tok_has_quote = True
+                i += 1
+                continue
+            if in_dq:
+                if ch == "\\":
+                    esc = True
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_dq = False
+                    has_tok = True
+                    tok_has_quote = True
+                    i += 1
+                    continue
+                if ch == "$" and i + 1 < n and no_comment[i + 1] == "(":
+                    sub_src, next_i = _collect_nested_sub(i + 2)
+                    cmds.extend(_extract_shell_commands(sub_src))
+                    cur_tok.append("$()")
+                    has_tok = True
+                    i = next_i
+                    continue
+                if ch == "`":
+                    j = no_comment.find("`", i + 1)
+                    if j != -1:
+                        cmds.extend(_extract_shell_commands(no_comment[i + 1 : j]))
+                        cur_tok.append("``")
+                        has_tok = True
+                        i = j + 1
+                        continue
+                cur_tok.append(ch)
+                has_tok = True
+                tok_has_quote = True
+                i += 1
+                continue
+
+            if ch == "\\":
+                esc = True
+                has_tok = True
+                tok_has_quote = True
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                has_tok = True
+                tok_has_quote = True
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                has_tok = True
+                tok_has_quote = True
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and no_comment[i + 1] == "(":
+                sub_src, next_i = _collect_nested_sub(i + 2)
+                cmds.extend(_extract_shell_commands(sub_src))
+                cur_tok.append("$()")
+                has_tok = True
+                i = next_i
+                continue
+            if ch == "`":
+                j = no_comment.find("`", i + 1)
+                if j != -1:
+                    cmds.extend(_extract_shell_commands(no_comment[i + 1 : j]))
+                    cur_tok.append("``")
+                    has_tok = True
+                    i = j + 1
+                    continue
+            if ch in ("<", ">"):
+                if has_tok and not tok_has_quote and "".join(cur_tok).isdigit():
+                    cur_tok.clear()
+                    has_tok = False
+                else:
+                    _flush_tok()
+                three = no_comment[i : i + 3]
+                two = no_comment[i : i + 2]
+                if three == "<<-":
+                    op, step = three, 3
+                elif two in ("<<", ">>", "<&", ">&", "<>", ">|"):
+                    op, step = two, 2
+                else:
+                    op, step = ch, 1
+                cur_tokens.append((op, True))
+                i += step
+                continue
+            if ch in (" ", "\t", "\n", "\r"):
+                _flush_tok()
+                i += 1
+                continue
+            two = no_comment[i : i + 2]
+            if two in ("&&", "||", ";;"):
+                _flush_tok()
+                _emit_segment(cur_tokens, two)
+                cur_tokens.clear()
+                i += 2
+                continue
+            if ch in (";", "|", "&", "(", ")", "{", "}"):
+                _flush_tok()
+                _emit_segment(cur_tokens, ch)
+                cur_tokens.clear()
+                i += 1
+                continue
+            cur_tok.append(ch)
+            has_tok = True
+            i += 1
+        _flush_tok()
+        _emit_segment(cur_tokens, "")
+        return cmds
+
+    def _collect_line_heredocs(no_comment: str) -> list[tuple[str, bool]]:
+        """Collect unquoted `<<` / `<<-` here-document delimiters triggered by a command line."""
+        out: list[tuple[str, bool]] = []
+        in_sq = False
+        in_dq = False
+        esc = False
+        i = 0
+        n = len(no_comment)
+        while i < n:
+            ch = no_comment[i]
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "\\":
+                esc = True
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                i += 1
+                continue
+            if ch == "<" and i + 1 < n and no_comment[i + 1] == "<":
+                j = i + 2
+                if j < n and no_comment[j] == "<":
+                    i += 3
+                    continue
+                strip_tabs = False
+                if j < n and no_comment[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and no_comment[j] in (" ", "\t", "\n", "\r"):
+                    j += 1
+                delim_start = j
+                delim: list[str] = []
+                dsq = ddq = desc = False
+                while j < n:
+                    dc = no_comment[j]
+                    if desc:
+                        desc = False
+                        delim.append(dc)
+                    elif dsq:
+                        if dc == "'":
+                            dsq = False
+                        else:
+                            delim.append(dc)
+                    elif ddq:
+                        if dc == "\\":
+                            desc = True
+                        elif dc == '"':
+                            ddq = False
+                        else:
+                            delim.append(dc)
+                    elif dc == "\\":
+                        desc = True
+                    elif dc == "'":
+                        dsq = True
+                    elif dc == '"':
+                        ddq = True
+                    elif dc in (" ", "\t", "\n", "\r", ";", "&", "|", ")", "}", "<", ">"):
+                        break
+                    else:
+                        delim.append(dc)
+                    j += 1
+                if dsq or ddq or desc:
+                    raise RuntimeError(
+                        "Initramfs rescue invariant verification failed: unterminated quote in here-document delimiter"
+                    )
+                if j > delim_start:
+                    out.append(("".join(delim), strip_tabs))
+                i = j
+                continue
+            i += 1
+        return out
+
+    def _has_unquoted_rescue_log_redirect(no_comment: str) -> bool:
+        cmds = [w for w, _ in _extract_shell_commands(no_comment)]
+        if cmds and cmds[0] == "echo" and not no_comment.lstrip().startswith("}"):
+            return False
+        in_sq = False
+        in_dq = False
+        esc = False
+        i = 0
+        n = len(no_comment)
+        while i < n:
+            ch = no_comment[i]
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if in_sq:
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                if ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "\\":
+                esc = True
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                i += 1
+                continue
+            if ch == ">":
+                j = i + 1
+                if j < n and no_comment[j] == ">":
+                    j += 1
+                while j < n and no_comment[j] in (" ", "\t", "\n", "\r"):
+                    j += 1
+                tok: list[str] = []
+                tsq = tdq = tesc = False
+                while j < n:
+                    tc = no_comment[j]
+                    if tesc:
+                        tesc = False
+                        tok.append(tc)
+                    elif tsq:
+                        if tc == "'":
+                            tsq = False
+                        else:
+                            tok.append(tc)
+                    elif tdq:
+                        if tc == "\\":
+                            tesc = True
+                        elif tc == '"':
+                            tdq = False
+                        else:
+                            tok.append(tc)
+                    elif tc == "\\":
+                        tesc = True
+                    elif tc == "'":
+                        tsq = True
+                    elif tc == '"':
+                        tdq = True
+                    elif tc in (" ", "\t", "\n", "\r", ";", "&", "|", ")", "}"):
+                        break
+                    else:
+                        tok.append(tc)
+                    j += 1
+                if "".join(tok) == "/run/mu300-rescue.txt":
+                    return True
+            i += 1
+        return False
+
+    def _ends_with_list_continuation(no_comment: str) -> bool:
+        stripped = _strip_shell_quotes_only(no_comment).rstrip(" \t\r\n")
+        if not stripped:
+            return False
+        if stripped.endswith("&&") or stripped.endswith("||"):
+            return True
+        if stripped.endswith("|") and not stripped.endswith(">|"):
+            return True
+        return False
+
+    def _count_compound_braces(unq: str) -> tuple[int, int]:
+        opens = 0
+        closes = 0
+        param_depth = 0
+        k = 0
+        m = len(unq)
+        while k < m:
+            ch = unq[k]
+            if ch == "$" and k + 1 < m and unq[k + 1] == "{":
+                param_depth += 1
+                k += 2
+                continue
+            if ch == "}" and param_depth > 0:
+                param_depth -= 1
+                k += 1
+                continue
+            if param_depth == 0:
+                prev_ch = unq[k - 1] if k > 0 else " "
+                next_ch = unq[k + 1] if k + 1 < m else " "
+                if ch == "{" and prev_ch in " \t;&|()" and next_ch in " \t;":
+                    opens += 1
+                elif ch == "}" and prev_ch in " \t;&|()" and next_ch in " \t;&|><)":
+                    closes += 1
+            k += 1
+        return opens, closes
+
+    def _find_closing_brace_unq_idx(unq: str, start_depth: int, start_pos: int = 0) -> int | None:
+        depth = start_depth
+        param_depth = 0
+        k = start_pos
+        m = len(unq)
+        while k < m:
+            ch = unq[k]
+            if ch == "$" and k + 1 < m and unq[k + 1] == "{":
+                param_depth += 1
+                k += 2
+                continue
+            if ch == "}" and param_depth > 0:
+                param_depth -= 1
+                k += 1
+                continue
+            if param_depth == 0:
+                prev_ch = unq[k - 1] if k > 0 else " "
+                next_ch = unq[k + 1] if k + 1 < m else " "
+                if ch == "{" and prev_ch in " \t;&|()" and next_ch in " \t;":
+                    depth += 1
+                elif ch == "}" and prev_ch in " \t;&|()" and next_ch in " \t;&|><)":
+                    depth -= 1
+                    if depth <= 0:
+                        return k
+            k += 1
+        return None
+
+    def _scan_unquoted_scope(
+        unq: str,
+        scope: list[str],
+        case_states: list[str],
+        *,
+        is_cmd_pos: bool,
+        start_idx: int = 0,
+        stop_on_empty: bool = False,
+    ) -> tuple[int, bool]:
+        """Advance shell compound nesting stack across unq[start_idx:] and return (next_idx, end_cmd_pos)."""
+        i = start_idx
+        n = len(unq)
+        while i < n:
+            if stop_on_empty and not scope:
+                break
+            ch = unq[i]
+            if ch in (" ", "\t", "\r"):
+                i += 1
+                continue
+            if ch == "\n":
+                is_cmd_pos = True
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and unq[i + 1] == "(":
+                scope.append("$(")
+                is_cmd_pos = True
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and unq[i + 1] == "{":
+                scope.append("${")
+                is_cmd_pos = False
+                i += 2
+                continue
+            if scope and scope[-1] == "${":
+                if ch == "}":
+                    scope.pop()
+                    is_cmd_pos = False
+                elif ch == "{":
+                    scope.append("${")
+                i += 1
+                continue
+            two = unq[i : i + 2]
+            if two == ";;":
+                if scope and scope[-1] == "case" and case_states:
+                    case_states[-1] = "in_pat"
+                    is_cmd_pos = False
+                else:
+                    is_cmd_pos = True
+                i += 2
+                continue
+            if two in ("&&", "||"):
+                is_cmd_pos = True
+                i += 2
+                continue
+            if two in (">>", ">&", ">|", "<&", "<>", "<<"):
+                i += 2
+                continue
+            if ch in (";", "|", "&"):
+                is_cmd_pos = True
+                i += 1
+                continue
+            if ch == "(":
+                if not (scope and scope[-1] == "case" and case_states and case_states[-1] == "in_pat"):
+                    scope.append("(")
+                    is_cmd_pos = True
+                i += 1
+                continue
+            if ch == ")":
+                if scope and scope[-1] == "case" and case_states and case_states[-1] == "in_pat":
+                    case_states[-1] = "in_body"
+                    is_cmd_pos = True
+                elif scope and scope[-1] == "$(":
+                    scope.pop()
+                    is_cmd_pos = False
+                elif scope and scope[-1] == "(":
+                    scope.pop()
+                    is_cmd_pos = True
+                i += 1
+                continue
+            if ch == "{" and (unq[i - 1] in " \t;&|()" if i > 0 else True) and (
+                unq[i + 1] in " \t;" if i + 1 < n else True
+            ):
+                if is_cmd_pos:
+                    scope.append("{")
+                    is_cmd_pos = True
+                i += 1
+                continue
+            if ch == "}" and (unq[i - 1] in " \t;&|()" if i > 0 else True) and (
+                unq[i + 1] in " \t;&|><)" if i + 1 < n else True
+            ):
+                if scope and scope[-1] == "{":
+                    scope.pop()
+                    is_cmd_pos = False
+                i += 1
+                continue
+            j = i
+            while j < n and unq[j] not in " \t\r\n;&|()$":
+                j += 1
+            if j == i:
+                i += 1
+                is_cmd_pos = False
+                continue
+            tok = unq[i:j]
+            i = j
+            if scope and scope[-1] == "case" and case_states and case_states[-1] == "want_in":
+                if tok == "in":
+                    case_states[-1] = "in_pat"
+                is_cmd_pos = False
+                continue
+            if scope and scope[-1] == "case" and case_states and case_states[-1] == "in_pat":
+                if tok == "esac":
+                    scope.pop()
+                    case_states.pop()
+                    is_cmd_pos = False
+                continue
+            if is_cmd_pos:
+                if tok == "if":
+                    scope.append("if")
+                    is_cmd_pos = True
+                elif tok in ("then", "elif", "else", "!"):
+                    is_cmd_pos = True
+                elif tok == "fi":
+                    if scope and scope[-1] == "if":
+                        scope.pop()
+                    is_cmd_pos = False
+                elif tok in ("for", "while", "until"):
+                    scope.append("loop")
+                    is_cmd_pos = True
+                elif tok == "do":
+                    is_cmd_pos = True
+                elif tok == "done":
+                    if scope and scope[-1] == "loop":
+                        scope.pop()
+                    is_cmd_pos = False
+                elif tok == "case":
+                    scope.append("case")
+                    case_states.append("want_in")
+                    is_cmd_pos = False
+                elif tok == "esac":
+                    if scope and scope[-1] == "case":
+                        scope.pop()
+                        case_states.pop()
+                    is_cmd_pos = False
+                else:
+                    is_cmd_pos = False
+        return i, is_cmd_pos
+
+    def _classify_trailing_op(after_unq: str, *, line_continues: bool) -> str:
+        """Classify post-brace text as 'subshell' (`|`/`&`), 'incomplete' (unclosed `$(`/`${` or continuation), or 'terminated'."""
+        i = 0
+        n = len(after_unq)
+        while i < n:
+            ch = after_unq[i]
+            if ch in (" ", "\t", "\r", "\n"):
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and after_unq[i + 1] in ("(", "{"):
+                sub_scope = [after_unq[i : i + 2]]
+                sub_cases: list[str] = []
+                i, _ = _scan_unquoted_scope(
+                    after_unq,
+                    sub_scope,
+                    sub_cases,
+                    is_cmd_pos=(after_unq[i + 1] == "("),
+                    start_idx=i + 2,
+                    stop_on_empty=True,
+                )
+                if sub_scope:
+                    return "incomplete"
+                continue
+            two = after_unq[i : i + 2]
+            if two in ("&&", "||", ";;"):
+                return "terminated"
+            if two in (">>", ">&", ">|", "<&", "<>", "<<"):
+                i += 2
+                continue
+            if ch in (";", ")", "}"):
+                return "terminated"
+            if ch in ("|", "&"):
+                return "subshell"
+            i += 1
+        return "incomplete" if line_continues else "terminated"
+
+    def _advance_top_scope(
+        unq: str,
+        scope: list[str],
+        case_states: list[str],
+        *,
+        is_cmd_pos: bool,
+    ) -> bool:
+        """Advance shell compound nesting stack across an unquoted line fragment and return ending command-position flag."""
+        _, end_cmd_pos = _scan_unquoted_scope(unq, scope, case_states, is_cmd_pos=is_cmd_pos)
+        return end_cmd_pos
+
+    def _extract_rescue_function_spans(txt: str, *, context: str) -> list[tuple[str, int, int, str]]:
+        """Whole-file lexical extractor returning [(body_text, body_start_line, body_end_line, body_mode)] for top-level rescue() definitions."""
+        raw_lines = txt.splitlines()
+        spans: list[tuple[str, int, int, str]] = []
+        in_sq = False
+        in_dq = False
+        in_bt = False
+        prev_bs_cont = False
+        prev_list_cont = False
+        top_cmd_pos = True
+        top_scope: list[str] = []
+        case_states: list[str] = []
+        pending_heredocs: list[tuple[str, bool]] = []
+        hd_buf = ""
+        top_logical = ""
+        in_rescue = False
+        brace_depth = 0
+        body_start = -1
+        body_lines: list[str] = []
+        pending_close_span: tuple[str, int, int, str] | None = None
+        pending_after_unq = ""
+        bs_unq_buf = ""
+
+        for idx, raw_ln in enumerate(raw_lines):
+            if pending_heredocs and not (in_sq or in_dq or in_bt or prev_bs_cont):
+                if in_rescue:
+                    body_lines.append(raw_ln)
+                delim, strip_tabs = pending_heredocs[0]
+                cand_ln = raw_ln.lstrip("\t") if strip_tabs else raw_ln
+                if cand_ln == delim:
+                    pending_heredocs.pop(0)
+                continue
+
+            was_bs_cont = prev_bs_cont
+            at_clean_start = not (in_sq or in_dq or in_bt or was_bs_cont)
+            cleaned, unq, next_sq, next_dq, next_bt, cur_bs_cont = _scan_shell_line_ex(
+                raw_ln, in_sq=in_sq, in_dq=in_dq, in_bt=in_bt
+            )
+            if was_bs_cont:
+                hd_buf += cleaned
+                top_logical += cleaned
+            elif hd_buf or next_sq or next_dq or next_bt:
+                hd_buf = f"{hd_buf}\n{cleaned}" if hd_buf else cleaned
+                top_logical = f"{top_logical}\n{cleaned}" if top_logical else cleaned
+            else:
+                hd_buf = cleaned
+                top_logical = f"{top_logical}\n{cleaned}" if (top_logical and prev_list_cont) else cleaned
+            in_sq, in_dq, in_bt, prev_bs_cont = next_sq, next_dq, next_bt, cur_bs_cont
+            if not (in_sq or in_dq or in_bt or prev_bs_cont):
+                if hd_buf.strip():
+                    pending_heredocs.extend(_collect_line_heredocs(hd_buf.strip()))
+                hd_buf = ""
+
+            if pending_close_span is not None:
+                pending_after_unq += unq if was_bs_cont else ("\n" + unq)
+                if cur_bs_cont:
+                    bs_unq_buf = (bs_unq_buf + unq) if was_bs_cont else unq
+                else:
+                    eff_pending_unq = (bs_unq_buf + unq) if was_bs_cont else unq
+                    bs_unq_buf = ""
+                    top_cmd_pos = _advance_top_scope(eff_pending_unq, top_scope, case_states, is_cmd_pos=top_cmd_pos)
+                trailing_kind = _classify_trailing_op(
+                    pending_after_unq,
+                    line_continues=bool(in_sq or in_dq or in_bt or cur_bs_cont),
+                )
+                if trailing_kind != "incomplete":
+                    if trailing_kind == "terminated":
+                        spans.append(pending_close_span)
+                    pending_close_span = None
+                    if _ends_with_list_continuation(top_logical):
+                        prev_list_cont = True
+                        top_cmd_pos = True
+                    else:
+                        prev_list_cont = False
+                        top_logical = ""
+                        top_cmd_pos = True
+                    pending_after_unq = ""
+                continue
+
+            if not in_rescue:
+                matched_rescue = False
+                if at_clean_start and not top_scope and not prev_list_cont:
+                    m_hdr = re.match(r"^\s*rescue\s*\(\s*\)\s*\{(.*)$", unq)
+                    if m_hdr:
+                        matched_rescue = True
+                        rest_unq = m_hdr.group(1)
+                        if not rest_unq.strip():
+                            in_rescue = True
+                            brace_depth = 1
+                            body_start = idx + 1
+                            body_lines = []
+                        else:
+                            r_opens, r_closes = _count_compound_braces(rest_unq)
+                            next_depth = 1 + r_opens - r_closes
+                            raw_after = re.sub(r"^\s*rescue\s*\(\s*\)\s*\{", "", cleaned, count=1)
+                            if next_depth <= 0:
+                                c_idx = _find_closing_brace_unq_idx(unq, 1, m_hdr.start(1))
+                                after_unq = unq[c_idx + 1 :] if c_idx is not None else ""
+                                pos_rbrace = raw_after.rfind("}")
+                                inner = raw_after[:pos_rbrace] if pos_rbrace != -1 else raw_after
+                                cand_span = (inner + ("\n" if inner else ""), idx, idx + 1, "inline")
+                                if cur_bs_cont:
+                                    bs_unq_buf = after_unq
+                                else:
+                                    bs_unq_buf = ""
+                                    top_cmd_pos = _advance_top_scope(after_unq, top_scope, case_states, is_cmd_pos=True)
+                                trailing_kind = _classify_trailing_op(
+                                    after_unq,
+                                    line_continues=bool(cur_bs_cont or in_sq or in_dq or in_bt),
+                                )
+                                if trailing_kind == "incomplete":
+                                    pending_close_span = cand_span
+                                    pending_after_unq = after_unq
+                                elif trailing_kind == "terminated":
+                                    spans.append(cand_span)
+                            else:
+                                in_rescue = True
+                                brace_depth = next_depth
+                                body_start = idx
+                                body_lines = [raw_after]
+                if not matched_rescue:
+                    if cur_bs_cont:
+                        bs_unq_buf = (bs_unq_buf + unq) if was_bs_cont else unq
+                    else:
+                        eff_unq = (bs_unq_buf + unq) if was_bs_cont else unq
+                        bs_unq_buf = ""
+                        end_pos = _advance_top_scope(
+                            eff_unq,
+                            top_scope,
+                            case_states,
+                            is_cmd_pos=(True if at_clean_start and not prev_list_cont else top_cmd_pos),
+                        )
+                        if in_sq or in_dq or in_bt:
+                            top_cmd_pos = end_pos
+                        elif _ends_with_list_continuation(top_logical):
+                            prev_list_cont = True
+                            top_cmd_pos = True
+                        else:
+                            prev_list_cont = False
+                            top_logical = ""
+                            top_cmd_pos = True
+                elif pending_close_span is None and not in_rescue:
+                    if _ends_with_list_continuation(top_logical):
+                        prev_list_cont = True
+                        top_cmd_pos = True
+                    else:
+                        prev_list_cont = False
+                        top_logical = ""
+                        top_cmd_pos = True
+                continue
+
+            opens, closes = _count_compound_braces(unq)
+            next_depth = brace_depth + opens - closes
+            if next_depth <= 0:
+                c_idx = _find_closing_brace_unq_idx(unq, brace_depth, 0)
+                after_unq = unq[c_idx + 1 :] if c_idx is not None else ""
+                if re.match(r"^\s*\}", unq):
+                    cand_span = ("\n".join(body_lines) + ("\n" if body_lines else ""), body_start, idx, "block")
+                else:
+                    pos_rbrace = cleaned.rfind("}")
+                    prefix_part = cleaned[:pos_rbrace].rstrip() if pos_rbrace != -1 else cleaned
+                    if prefix_part:
+                        body_lines.append(prefix_part)
+                    cand_span = ("\n".join(body_lines) + ("\n" if body_lines else ""), body_start, idx + 1, "block")
+                in_rescue = False
+                brace_depth = 0
+                body_lines = []
+                if cur_bs_cont:
+                    bs_unq_buf = after_unq
+                else:
+                    bs_unq_buf = ""
+                    top_cmd_pos = _advance_top_scope(after_unq, top_scope, case_states, is_cmd_pos=True)
+                trailing_kind = _classify_trailing_op(
+                    after_unq,
+                    line_continues=bool(cur_bs_cont or in_sq or in_dq or in_bt),
+                )
+                if trailing_kind == "incomplete":
+                    pending_close_span = cand_span
+                    pending_after_unq = after_unq
+                else:
+                    if trailing_kind == "terminated":
+                        spans.append(cand_span)
+                    if _ends_with_list_continuation(top_logical):
+                        prev_list_cont = True
+                        top_cmd_pos = True
+                    else:
+                        prev_list_cont = False
+                        top_logical = ""
+                        top_cmd_pos = True
+            else:
+                brace_depth = next_depth
+                body_lines.append(raw_ln)
+
+        if in_bt:
+            loc = "rescue()" if in_rescue else "/init"
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated backtick command substitution in {loc}")
+        if in_sq or in_dq:
+            loc = "rescue()" if in_rescue else "/init"
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated quote in {loc}")
+        if pending_heredocs:
+            loc = "rescue()" if in_rescue else "/init"
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated here-document in {loc}")
+        if in_rescue:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated rescue() function body")
+        if pending_close_span is not None and _classify_trailing_op(pending_after_unq, line_continues=False) == "terminated":
+            spans.append(pending_close_span)
+        return spans
+
+    def _parse_rescue_exec_lines(body_txt: str, *, context: str) -> list[str]:
+        pending_heredocs: list[tuple[str, bool]] = []
+        exec_lines: list[str] = []
+        in_sq_state = False
+        in_dq_state = False
+        in_bt_state = False
+        prev_bs_cont = False
+        prev_list_cont = False
+        hd_buf = ""
+        cur_logical = ""
+        for raw_ln in body_txt.splitlines():
+            if pending_heredocs and not (in_sq_state or in_dq_state or in_bt_state or prev_bs_cont):
+                delim, strip_tabs = pending_heredocs[0]
+                cand_ln = raw_ln.lstrip("\t") if strip_tabs else raw_ln
+                if cand_ln == delim:
+                    pending_heredocs.pop(0)
+                continue
+            cleaned, _unq, next_sq, next_dq, next_bt, cur_bs_cont = _scan_shell_line_ex(
+                raw_ln, in_sq=in_sq_state, in_dq=in_dq_state, in_bt=in_bt_state
+            )
+            if prev_bs_cont:
+                hd_buf += cleaned
+                cur_logical += cleaned
+            elif cur_logical or next_sq or next_dq or next_bt or prev_list_cont:
+                hd_buf = f"{hd_buf}\n{cleaned}" if hd_buf else cleaned
+                cur_logical = f"{cur_logical}\n{cleaned}" if cur_logical else cleaned
+            else:
+                hd_buf = cleaned
+                cur_logical = cleaned
+            in_sq_state, in_dq_state, in_bt_state, prev_bs_cont = next_sq, next_dq, next_bt, cur_bs_cont
+            if in_sq_state or in_dq_state or in_bt_state or prev_bs_cont:
+                continue
+            if hd_buf.strip():
+                pending_heredocs.extend(_collect_line_heredocs(hd_buf.strip()))
+            hd_buf = ""
+            if _ends_with_list_continuation(cur_logical):
+                prev_list_cont = True
+                continue
+            prev_list_cont = False
+            full_line = cur_logical.strip()
+            cur_logical = ""
+            if full_line:
+                exec_lines.append(full_line)
+        if in_sq_state or in_dq_state:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated quote in rescue()")
+        if in_bt_state:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated backtick command substitution in rescue()")
+        if prev_bs_cont or prev_list_cont:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated command continuation in rescue()")
+        if cur_logical.strip():
+            full_line = cur_logical.strip()
+            pending_heredocs.extend(_collect_line_heredocs(full_line))
+            exec_lines.append(full_line)
+        if pending_heredocs:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated here-document in rescue()")
+        return exec_lines
+
+    def _verify_init_rescue_invariant(txt: str, *, context: str) -> None:
+        if "seek=12288" in txt:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): forbidden seek=12288 write found")
+        spans = _extract_rescue_function_spans(txt, context=context)
+        if not spans:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): missing rescue() function body")
+        if len(spans) > 1:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): multiple rescue() definitions found")
+        exec_lines = _parse_rescue_exec_lines(spans[0][0], context=context)
+        r_tok = resolve_misc_line.strip()
+        a_tok = rescue_anchor.strip()
+        i_r = next((i for i, s in enumerate(exec_lines) if s == r_tok), None)
+        i_a = next((i for i, s in enumerate(exec_lines) if s == a_tok), None)
+        i_m = next((i for i, s in enumerate(exec_lines) if s.startswith('echo "MU300-PERSIST-BEGIN (initramfs-rescue')), None)
+        i_log = next((i for i, s in enumerate(exec_lines) if _has_unquoted_rescue_log_redirect(s)), None)
+        if i_r is None or i_a is None or i_m is None or i_log is None:
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): missing required rescue statements")
+        if not (i_r < i_a < i_m < i_log):
+            raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): invalid statement ordering")
+        forbidden_cmds = {
+            "return",
+            "exit",
+            "exec",
+            "reboot",
+            "poweroff",
+            "halt",
+            "if",
+            "elif",
+            "else",
+            "fi",
+            "case",
+            "while",
+            "until",
+            "for",
+            "break",
+            "continue",
+            "eval",
+        }
+        for s in exec_lines[: i_log + 1]:
+            cmd_pairs = _extract_shell_commands(s)
+            for w, sep in cmd_pairs:
+                if w in forbidden_cmds:
+                    raise RuntimeError(
+                        f"Initramfs rescue invariant verification failed ({context}): forbidden early exit or conditional control flow before rescue log: {s!r}"
+                    )
+                if (w == "false" and sep == "&&") or (w == "true" and sep == "||"):
+                    raise RuntimeError(
+                        f"Initramfs rescue invariant verification failed ({context}): forbidden unreachable guard or helper override in rescue(): {s!r}"
+                    )
+            u = _strip_shell_quotes_only(s)
+            if re.search(r"[A-Za-z0-9_]+\s*\(\s*\)", u):
+                raise RuntimeError(
+                    f"Initramfs rescue invariant verification failed ({context}): forbidden unreachable guard or helper override in rescue(): {s!r}"
+                )
+        for s in exec_lines:
+            if any(w == "dd" for w, _ in _extract_shell_commands(s)):
+                raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): forbidden dd command inside rescue()")
+
+    if rescue_marker not in init_txt:
         try:
-            parsed_stock = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_android_bcab)
-            if parsed_stock.get("suffix") == "_b" and (parsed_stock.get("slots", {}).get("b") or {}).get("successful"):
-                android_bcab = stock_android_bcab
-        except Exception:
-            android_bcab = None
-    if android_bcab is None:
-        android_bcab = build_slot_bcab_block("b", trial=False)
-    # Derive slot _a trial block directly from the device's stock Android _b BCAB so header/verity/reserved bytes stay aligned.
-    linux_trial_bcab = build_trial_bcab(android_bcab, "a", tries=2)
+            pre_spans = _extract_rescue_function_spans(init_txt, context="pre-patch")
+        except RuntimeError as exc:
+            raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor") from exc
+        if len(pre_spans) != 1:
+            raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor")
+        pre_body, body_s_ln, body_e_ln, body_mode = pre_spans[0]
+        if body_mode != "block":
+            raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor")
+        try:
+            pre_exec_lines = _parse_rescue_exec_lines(pre_body, context="pre-patch")
+        except RuntimeError as exc:
+            raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor") from exc
+        if rescue_anchor.strip() not in pre_exec_lines or rescue_anchor not in pre_body:
+            raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor")
+        diag_after_restore = "\n".join(
+            (
+                "    (",
+                "        {",
+                '            echo "MU300-PERSIST-BEGIN (initramfs-rescue reason=$*)"',
+                "            cat /run/stages 2>/dev/null",
+                '            echo "--- by-name"',
+                "            ls -la /dev/block/by-name 2>/dev/null",
+                '            echo "--- block"',
+                "            ls -la /sys/class/block 2>/dev/null",
+                '            echo "--- dmesg"',
+                "            dmesg 2>/dev/null | tail -c 262144",
+                '            echo "MU300-PERSIST-END"',
+                "        } > /run/mu300-rescue.txt 2>&1 || true",
+                "    ) 2>/dev/null || true",
+            )
+        ) + "\n"
+        prefix_line = "" if resolve_misc_line.strip() in pre_exec_lines else resolve_misc_line
+        body_new = pre_body.replace(rescue_anchor, prefix_line + rescue_anchor + diag_after_restore, 1)
+        raw_init_lines = init_txt.splitlines()
+        trailing_nl = "\n" if init_txt.endswith("\n") else ""
+        new_lines = [*raw_init_lines[:body_s_ln], *body_new.splitlines(), *raw_init_lines[body_e_ln:]]
+        new_init_txt = "\n".join(new_lines) + trailing_nl
+        _verify_init_rescue_invariant(new_init_txt, context="patched-init")
+        by_name["init"]["data"] = new_init_txt.encode("utf-8")
+    else:
+        _verify_init_rescue_invariant(init_txt, context="pre-marked-init")
+        by_name["init"]["data"] = init_txt.encode("utf-8")
 
-    by_name["etc/mu300-android-slot"]["data"] = b"b\n"
-    by_name["etc/misc-bc-slot-b.bin"] = {"name": "etc/misc-bc-slot-b.bin", "mode": 0o100644, "data": android_bcab}
-    by_name["etc/misc-bc-slot-a-trial.bin"] = {"name": "etc/misc-bc-slot-a-trial.bin", "mode": 0o100644, "data": linux_trial_bcab}
+    retargeting_slot_a = android_slot == "b" and openwrt_slot == "a"
+    if retargeting_slot_a:
+        if "etc/mu300-android-slot" not in by_name:
+            raise ValueError("Upstream OpenWrt initramfs missing etc/mu300-android-slot; cannot safely retarget for slot _a")
+
+        android_bcab: bytes | None = None
+        if stock_android_bcab is not None and len(stock_android_bcab) == 32:
+            try:
+                parsed_stock = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_android_bcab)
+                if parsed_stock.get("suffix") == "_b" and (parsed_stock.get("slots", {}).get("b") or {}).get("successful"):
+                    android_bcab = stock_android_bcab
+            except Exception:
+                android_bcab = None
+        if android_bcab is None:
+            android_bcab = build_slot_bcab_block("b", trial=False)
+        # Derive slot _a trial block directly from stock Android _b BCAB so header/verity/reserved bytes stay aligned.
+        linux_trial_bcab = build_trial_bcab(android_bcab, "a", tries=2)
+
+        by_name["etc/mu300-android-slot"]["data"] = b"b\n"
+        by_name["etc/misc-bc-slot-b.bin"] = {"name": "etc/misc-bc-slot-b.bin", "mode": 0o100644, "data": android_bcab}
+        by_name["etc/misc-bc-slot-a-trial.bin"] = {"name": "etc/misc-bc-slot-a-trial.bin", "mode": 0o100644, "data": linux_trial_bcab}
 
     reordered: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -166,19 +1307,25 @@ def retarget_openwrt_initramfs_for_slots(
         nm = orig["name"]
         reordered.append(by_name[nm])
         seen.add(nm)
-    for extra in ("etc/misc-bc-slot-b.bin", "etc/misc-bc-slot-a-trial.bin"):
-        if extra not in seen:
-            reordered.append(by_name[extra])
+    if retargeting_slot_a:
+        for extra in ("etc/misc-bc-slot-b.bin", "etc/misc-bc-slot-a-trial.bin"):
+            if extra not in seen:
+                reordered.append(by_name[extra])
 
     rebuilt = encode_lz4_legacy_stored(encode_newc_cpio(reordered))
-    # Roundtrip verify critical slot entries
+    # Roundtrip verify rescue invariant & critical slot entries across BOTH layouts.
     chk = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(rebuilt))}
-    if chk.get("etc/mu300-android-slot") != b"b\n":
-        raise RuntimeError("Initramfs retarget verification failed: etc/mu300-android-slot != 'b'")
-    if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-b.bin"])["suffix"] != "_b":
-        raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-b.bin suffix != '_b'")
-    if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-a-trial.bin"])["suffix"] != "_a":
-        raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-a-trial.bin suffix != '_a'")
+    chk_init = chk.get("init", b"").decode("utf-8", errors="strict")
+    _verify_init_rescue_invariant(chk_init, context="roundtrip")
+    if retargeting_slot_a:
+        if chk.get("etc/mu300-android-slot") != b"b\n":
+            raise RuntimeError("Initramfs retarget verification failed: etc/mu300-android-slot != 'b'")
+        if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-b.bin"])["suffix"] != "_b":
+            raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-b.bin suffix != '_b'")
+        if parse_boot_control(b"\x00" * MISC_BC_OFFSET + chk["etc/misc-bc-slot-a-trial.bin"])["suffix"] != "_a":
+            raise RuntimeError("Initramfs retarget verification failed: etc/misc-bc-slot-a-trial.bin suffix != '_a'")
+    elif "etc/mu300-android-slot" in chk and chk["etc/mu300-android-slot"] != b"a\n":
+        raise RuntimeError("Initramfs factory-layout verification failed: etc/mu300-android-slot mutated")
     return rebuilt
 
 
@@ -481,8 +1628,10 @@ def build_profile(
 
         empty_ram = encode_lz4_legacy_stored(encode_newc_cpio([]))
         ib_ow, _ = repack_boot_v4_with_avb((backup_dir / ib_src_part).read_bytes(), ramdisk=empty_ram)
+        ib_ow_buf = bytearray(ib_ow)
+        struct.pack_into("<I", ib_ow_buf, 1580, 0)
         ib_ow_path = stage3 / f"{ib_ow_part}.img"
-        ib_ow_path.write_bytes(ib_ow)
+        ib_ow_path.write_bytes(bytes(ib_ow_buf))
         ops.append(_op(ib_ow_part, ib_ow_path, method="w_force", backup_dir=backup_dir))
 
         trial_ow = build_trial_bcab(misc_live, effective_openwrt_slot, tries=3)
@@ -606,6 +1755,20 @@ def build_profile(
     if profile["android_root"]:
         runtime_manifest = magisk_dir / "magisk-env" / "manifest.json"
         magisk_runtime = {"manifest": str(runtime_manifest), "sha256": sha256_file(runtime_manifest)}
+    opp_coproc = hw.get("slot_opposite_coprocessor_populated") or {}
+    populated_coproc_names = sorted(k for k, v in opp_coproc.items() if v)
+    if effective_android_slot == "a":
+        slot_note = "Standard Android _a / OpenWrt _b layout."
+    else:
+        slot_note = (
+            "Symmetric post-OTA Android _b / OpenWrt _a layout (BSP B->A + retargeted initramfs); "
+            "offline-verified, physical B28 live hardware test pending."
+        )
+        if populated_coproc_names:
+            slot_note += (
+                f" Notice: pre-OTA opposite-slot co-processor/modem partitions are non-empty "
+                f"({', '.join(populated_coproc_names)}); left untouched by safety policy."
+            )
     plan = {
         "plan_version": 3,
         "profile": profile_id,
@@ -613,11 +1776,8 @@ def build_profile(
         "android_slot": effective_android_slot,
         "openwrt_slot": effective_openwrt_slot,
         "initramfs_retargeted_for_slot_a": initramfs_retargeted,
-        "slot_layout_verification_note": (
-            "Standard Android _a / OpenWrt _b layout."
-            if effective_android_slot == "a"
-            else "Symmetric post-OTA Android _b / OpenWrt _a layout (BSP B->A + retargeted initramfs); offline-verified, physical B28 live hardware test pending."
-        ),
+        "slot_opposite_coprocessor_populated": opp_coproc,
+        "slot_layout_verification_note": slot_note,
         "backup_dir": str(backup_dir),
         "backup_sha256sums_sha256": sha256_file(sums_path) if sums_path.is_file() else None,
         "out_dir": str(out_dir),

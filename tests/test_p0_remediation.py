@@ -452,12 +452,14 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
     out_ncm = tmp_path / "ow_ncm"
     ssh_ncm, spy_ncm = _make_fake_ssh(usb_mode="ncm", board_id="6", host_hash="unit_a_hash")
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="macos"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=ssh_ncm),
         patch("provision_openwrt.ssh_run", side_effect=spy_ncm),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.sftp_get_bytes", return_value=bcab_b),
     ):
         res_ncm = provision_openwrt(
@@ -481,6 +483,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         return spy_pre(client, cmd, check=check, timeout=timeout) if client is ssh_pre else spy_post(client, cmd, check=check, timeout=timeout)
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda *a, **k: next(ssh_seq)),
         patch("provision_openwrt.ssh_run", side_effect=_dispatch_run),
@@ -488,6 +491,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.sftp_get_bytes", return_value=bcab_b),
     ):
         res_sw = provision_openwrt(
@@ -516,6 +520,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         raise TimeoutError("no interface back")
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=_wait_then_timeout),
         patch("provision_openwrt.ssh_run", side_effect=spy_pre2),
@@ -523,6 +528,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
     ):
         with pytest.raises(UsbNetModeSwitchTimeoutError, match="Timed out waiting for F50 Pro USB re-enumeration"):
             provision_openwrt(
@@ -543,6 +549,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         return spy_pre3(client, cmd, check=check, timeout=timeout) if client is ssh_pre3 else spy_wrong(client, cmd, check=check, timeout=timeout)
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda *a, **k: next(seq3)),
         patch("provision_openwrt.ssh_run", side_effect=_dispatch3),
@@ -550,6 +557,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
     ):
         with pytest.raises(RuntimeError, match="Target device swapped"):
             provision_openwrt(
@@ -615,6 +623,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
             return False
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=ssh_ok),
         patch("provision_openwrt.ssh_run", side_effect=_run_ow),
@@ -622,6 +631,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.sftp_get_bytes", return_value=bcab_b),
     ):
         prov = provision_openwrt(
@@ -1096,6 +1106,7 @@ def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
         return sess, {"method": "webui_reboot_device"}
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("kit.assert_preflight_ready", return_value={"ready": True}),
         patch("kit.fetch_and_extract", return_value={"status": "ok", "network_downloads": []}),
         patch("brom_backup.resolve_tool", return_value=fake_exe),
@@ -1137,6 +1148,7 @@ def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
     work_fail = tmp_path / "single_sess_fail"
     sess_fail = _SingleSessDouble(work_fail / "backup", work_fail / "build" / "flash-run")
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("kit.assert_preflight_ready", return_value={"ready": True}),
         patch("kit.fetch_and_extract", return_value={"status": "ok", "network_downloads": []}),
         patch("brom_backup.resolve_tool", return_value=fake_exe),
@@ -1632,12 +1644,14 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
         return 0, "", ""
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="win64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=ssh),
         patch("provision_openwrt.ssh_run", side_effect=_order_ssh),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="card_sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"ui": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"long_action": "system-switch"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.sftp_get_bytes", return_value=bcab_b),
     ):
         res = provision_openwrt(

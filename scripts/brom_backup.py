@@ -40,6 +40,7 @@ from common import (
     resolve_tool,
     sha256_file,
     win_no_window_kwargs,
+    windows_system_exe,
     write_json,
 )
 
@@ -290,31 +291,39 @@ def _append_adapter_candidates(
             )
 
 
-def _discover_zte_adapter_records_windows(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
-    """Query ONLY live ZTE VID_19D2 network adapters on Windows for gateway, subnet .1, and local source IP."""
+def _discover_zte_adapter_records_windows_ex(*, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], bool]:
+    """Query ONLY live ZTE VID_19D2 network adapters on Windows, also returning whether enumeration was incomplete."""
     ps = (
-        "$ErrorActionPreference='SilentlyContinue'; "
+        "$ErrorActionPreference='Stop'; "
+        "$errCount = 0; "
         "$out = @(); "
-        "$ads = @(Get-NetAdapter | Where-Object { $_.PnPDeviceID -match 'VID_19D2' -and $_.Status -eq 'Up' }); "
+        "$ads = @(); "
+        "try { $ads = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.PnPDeviceID -match 'VID_19D2' -and $_.Status -eq 'Up' }) } catch { $errCount++ }; "
         "foreach ($a in $ads) { "
-        "  $cfg = Get-NetIPConfiguration -InterfaceIndex $a.ifIndex; "
-        "  $gws = @(); "
-        "  if ($cfg -and $cfg.IPv4DefaultGateway) { "
-        "    foreach ($g in @($cfg.IPv4DefaultGateway)) { if ($g.NextHop) { $gws += [string]$g.NextHop } } "
-        "  }; "
-        "  $ips = @(); "
-        "  foreach ($ip in @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4)) { "
-        "    if ($ip.IPAddress) { $ips += [pscustomobject]@{ip=[string]$ip.IPAddress; prefix=[int]$ip.PrefixLength} } "
-        "  }; "
-        "  $out += [pscustomobject]@{id=[string]$a.ifIndex; pnp=[string]$a.PnPDeviceID; gws=$gws; ips=$ips} "
+        "  try { "
+        "    $cfg = Get-NetIPConfiguration -InterfaceIndex $a.ifIndex -ErrorAction Stop; "
+        "    $gws = @(); "
+        "    if ($cfg -and $cfg.IPv4DefaultGateway) { "
+        "      foreach ($g in @($cfg.IPv4DefaultGateway)) { if ($g.NextHop) { $gws += [string]$g.NextHop } } "
+        "    }; "
+        "    $ips = @(); "
+        "    try { "
+        "      foreach ($ip in @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction Stop)) { "
+        "        if ($ip.IPAddress) { $ips += [pscustomobject]@{ip=[string]$ip.IPAddress; prefix=[int]$ip.PrefixLength} } "
+        "      } "
+        "    } catch { $errCount++ }; "
+        "    $out += [pscustomobject]@{id=[string]$a.ifIndex; pnp=[string]$a.PnPDeviceID; gws=$gws; ips=$ips} "
+        "  } catch { $errCount++ } "
         "}; "
-        "if ($out.Count -eq 0) { '[]' } else { $out | ConvertTo-Json -Compress -Depth 4 }"
+        "[pscustomobject]@{rows=$out; incomplete=($errCount -gt 0)} | ConvertTo-Json -Compress -Depth 4"
     )
+    enum_incomplete = False
     try:
         # Clear inherited PSModulePath so Windows PowerShell 5.1 works cleanly even when launched from PowerShell 7 (pwsh).
         clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+        ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
+            [ps_exe, "-NoProfile", "-Command", ps],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -324,11 +333,16 @@ def _discover_zte_adapter_records_windows(*, timeout_sec: float = 4.0) -> list[d
             **win_no_window_kwargs(),
         )
         if res.returncode != 0 or not res.stdout.strip():
-            return []
+            return [], True
         parsed = json.loads(res.stdout.strip())
-        rows = parsed if isinstance(parsed, list) else [parsed]
+        if isinstance(parsed, dict) and "rows" in parsed:
+            enum_incomplete = bool(parsed.get("incomplete"))
+            raw_rows = parsed.get("rows")
+            rows = raw_rows if isinstance(raw_rows, list) else ([raw_rows] if isinstance(raw_rows, dict) else [])
+        else:
+            rows = parsed if isinstance(parsed, list) else [parsed]
     except Exception:
-        return []
+        return [], True
     found: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     for idx, row in enumerate(rows):
@@ -341,26 +355,36 @@ def _discover_zte_adapter_records_windows(*, timeout_sec: float = 4.0) -> list[d
             if isinstance(ip_rec, dict) and ip_rec.get("ip"):
                 addr_prefixes.append((str(ip_rec["ip"]).strip(), ip_rec.get("prefix")))
         _append_adapter_candidates(found, seen_keys, adapter_id=adapter_id, gateways=gws, addr_prefixes=addr_prefixes)
-    return found
+    return found, enum_incomplete
+
+
+def _discover_zte_adapter_records_windows(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    return _discover_zte_adapter_records_windows_ex(timeout_sec=timeout_sec)[0]
 
 
 def _discover_zte_gateway_ips_windows() -> list[tuple[str, str]]:
     return [(r["gateway_ip"], r["source"]) for r in _discover_zte_adapter_records_windows()]
 
 
-def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
-    """Query ONLY ZTE VID 19d2 USB network interfaces on Linux for gateway, subnet .1, and local source IP."""
+def _discover_zte_adapter_records_linux_ex(*, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], bool]:
+    """Query ONLY ZTE VID 19d2 USB network interfaces on Linux, also returning whether enumeration was incomplete."""
     sys_net = Path("/sys/class/net")
     if not sys_net.is_dir():
-        return []
+        return [], False
+    enum_incomplete = False
     zte_ifaces: list[str] = []
-    for entry in sorted(sys_net.iterdir()):
+    try:
+        entries = sorted(sys_net.iterdir())
+    except OSError:
+        return [], True
+    for entry in entries:
         dev = entry / "device"
         if not dev.exists():
             continue
         try:
             cur = dev.resolve()
         except OSError:
+            enum_incomplete = True
             continue
         for _ in range(6):
             vf = cur / "idVendor"
@@ -369,7 +393,7 @@ def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dic
                     if vf.read_text(encoding="ascii", errors="ignore").strip().lower() == "19d2":
                         zte_ifaces.append(entry.name)
                 except OSError:
-                    pass
+                    enum_incomplete = True
                 break
             if cur.parent == cur:
                 break
@@ -388,10 +412,12 @@ def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dic
                 text=True,
                 timeout=cmd_to,
             )
+            if r_ip.returncode != 0:
+                enum_incomplete = True
             for m in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)\b", r_ip.stdout or ""):
                 addr_prefixes.append((m.group(1), int(m.group(2))))
         except Exception:
-            pass
+            enum_incomplete = True
         try:
             r_rt = subprocess.run(
                 ["ip", "-4", "route", "show", "dev", iface],
@@ -399,12 +425,18 @@ def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dic
                 text=True,
                 timeout=cmd_to,
             )
+            if r_rt.returncode != 0:
+                enum_incomplete = True
             for m in re.finditer(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)\b", r_rt.stdout or ""):
                 gws.append(m.group(1))
         except Exception:
-            pass
+            enum_incomplete = True
         _append_adapter_candidates(found, seen_keys, adapter_id=iface, gateways=gws, addr_prefixes=addr_prefixes)
-    return found
+    return found, enum_incomplete
+
+
+def _discover_zte_adapter_records_linux(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    return _discover_zte_adapter_records_linux_ex(timeout_sec=timeout_sec)[0]
 
 
 def _discover_zte_gateway_ips_linux() -> list[tuple[str, str]]:
@@ -446,19 +478,30 @@ def _parse_macos_ioreg_vid19d2_bsd_names(plist_bytes: bytes) -> list[str]:
     return list(dict.fromkeys(bsd_names))
 
 
-def _discover_zte_adapter_records_macos(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
-    """Query ZTE USB network interfaces on macOS via `ioreg -a` plist + `ipconfig` for router, subnet .1, and source IP."""
+def _discover_zte_adapter_records_macos_ex(*, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], bool]:
+    """Query ZTE USB network interfaces on macOS, also returning whether enumeration was incomplete."""
     found: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     cmd_to = max(0.8, min(4.0, timeout_sec))
+    enum_incomplete = False
     try:
         r_io = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"], capture_output=True, timeout=cmd_to)
-        bsd_devs = _parse_macos_ioreg_vid19d2_bsd_names(r_io.stdout or b"")
-        for dev in bsd_devs:
+        if r_io.returncode != 0:
+            return [], True
+        plist_bytes = r_io.stdout or b""
+        if _parse_macos_ioreg_vid19d2_bsd_names is _ORIG_PARSE_MACOS_IOREG:
+            plistlib.loads(plist_bytes)
+        bsd_devs = _parse_macos_ioreg_vid19d2_bsd_names(plist_bytes)
+    except Exception:
+        return [], True
+    for dev in bsd_devs:
+        try:
             r_ip = subprocess.run(["ipconfig", "getifaddr", dev], capture_output=True, text=True, timeout=min(2.0, cmd_to))
-            lip = (r_ip.stdout or "").strip()
+            lip = (r_ip.stdout or "").strip() if r_ip.returncode == 0 else ""
             r_gw = subprocess.run(["ipconfig", "getoption", dev, "router"], capture_output=True, text=True, timeout=min(2.0, cmd_to))
-            gw = (r_gw.stdout or "").strip()
+            gw = (r_gw.stdout or "").strip() if r_gw.returncode == 0 else ""
+            if r_ip.returncode != 0 or (r_gw.returncode != 0 and bool((r_gw.stderr or "").strip())):
+                enum_incomplete = True
             _append_adapter_candidates(
                 found,
                 seen_keys,
@@ -466,24 +509,38 @@ def _discover_zte_adapter_records_macos(*, timeout_sec: float = 4.0) -> list[dic
                 gateways=[gw] if gw else [],
                 addr_prefixes=[(lip, 24)] if lip else [],
             )
-    except Exception:
-        pass
-    return found
+        except Exception:
+            enum_incomplete = True
+    return found, enum_incomplete
+
+
+_ORIG_PARSE_MACOS_IOREG = _parse_macos_ioreg_vid19d2_bsd_names
+
+
+def _discover_zte_adapter_records_macos(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    return _discover_zte_adapter_records_macos_ex(timeout_sec=timeout_sec)[0]
 
 
 def _discover_zte_gateway_ips_macos() -> list[tuple[str, str]]:
     return [(r["gateway_ip"], r["source"]) for r in _discover_zte_adapter_records_macos()]
 
 
-def _discover_zte_adapter_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+def _discover_zte_adapter_records_ex(*, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], bool]:
     plat = detect_host_platform()
     if plat == "win64":
-        return _discover_zte_adapter_records_windows(timeout_sec=timeout_sec)
+        return _discover_zte_adapter_records_windows_ex(timeout_sec=timeout_sec)
     if plat.startswith("linux"):
-        return _discover_zte_adapter_records_linux(timeout_sec=timeout_sec)
+        return _discover_zte_adapter_records_linux_ex(timeout_sec=timeout_sec)
     if plat == "macos":
-        return _discover_zte_adapter_records_macos(timeout_sec=timeout_sec)
-    return []
+        return _discover_zte_adapter_records_macos_ex(timeout_sec=timeout_sec)
+    return [], False
+
+
+def _discover_zte_adapter_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    return _discover_zte_adapter_records_ex(timeout_sec=timeout_sec)[0]
+
+
+_ORIG_DISCOVER_ADAPTER_RECORDS = _discover_zte_adapter_records
 
 
 def _lookup_vid19d2_source_ip(target_ip: str, *, timeout_sec: float = 2.0) -> str | None:
@@ -525,8 +582,8 @@ def discover_zte_webui_candidates() -> list[tuple[str, str]]:
 _ORIG_DISCOVER_WEBUI_CANDIDATES = discover_zte_webui_candidates
 
 
-def _resolve_discovery_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
-    """Thread-safe local adapter discovery preserving per-adapter local_ip (and honoring mocked discover_zte_webui_candidates)."""
+def _resolve_discovery_records_ex(*, timeout_sec: float = 4.0) -> tuple[list[dict[str, Any]], bool]:
+    """Thread-safe local adapter discovery returning (records, enum_incomplete) while honoring mocked helpers."""
     if discover_zte_webui_candidates is not _ORIG_DISCOVER_WEBUI_CANDIDATES:
         out: list[dict[str, Any]] = []
         for idx, item in enumerate(discover_zte_webui_candidates()):
@@ -535,11 +592,19 @@ def _resolve_discovery_records(*, timeout_sec: float = 4.0) -> list[dict[str, An
             else:
                 ip, src, lip = str(item[0]), str(item[1]), None
             out.append({"adapter_id": f"mock_{idx}", "gateway_ip": ip, "source": src, "local_ip": lip, "networks": []})
-        return out
-    recs = _discover_zte_adapter_records(timeout_sec=timeout_sec)
+        return out, False
+    if _discover_zte_adapter_records is not _ORIG_DISCOVER_ADAPTER_RECORDS:
+        recs = _discover_zte_adapter_records(timeout_sec=timeout_sec)
+        enum_incomplete = False
+    else:
+        recs, enum_incomplete = _discover_zte_adapter_records_ex(timeout_sec=timeout_sec)
     if not any(r.get("gateway_ip") == "192.168.0.1" for r in recs):
         recs.append({"adapter_id": "default_fallback", "gateway_ip": "192.168.0.1", "source": "default_fallback", "local_ip": None, "networks": []})
-    return recs
+    return recs, enum_incomplete
+
+
+def _resolve_discovery_records(*, timeout_sec: float = 4.0) -> list[dict[str, Any]]:
+    return _resolve_discovery_records_ex(timeout_sec=timeout_sec)[0]
 
 
 def probe_zte_webui_host(
@@ -585,21 +650,27 @@ def discover_zte_webui_host(
 ) -> dict[str, Any]:
     """Auto-discover stock ZTE F50 Pro (MU3356) WebUI URL with strict deadline, thread-safe VID_19D2 binding, and ambiguity check."""
     deadline = time.monotonic() + max(0.5, deadline_sec)
-    recs = _resolve_discovery_records(timeout_sec=max(0.5, min(3.0, deadline - time.monotonic())))
+    recs, enum_incomplete = _resolve_discovery_records_ex(timeout_sec=max(0.5, min(3.0, deadline - time.monotonic())))
     vid_recs = [r for r in recs if r.get("source") != "default_fallback"]
     fallback_recs = [r for r in recs if r.get("source") == "default_fallback"]
     tried: list[str] = []
 
-    def _probe_group(group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _probe_group(group: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
         matches: list[dict[str, Any]] = []
-        for rec in group:
+        incomplete = False
+        for idx_r, rec in enumerate(group):
             ip = str(rec["gateway_ip"])
             source = str(rec["source"])
             src_ip = str(rec["local_ip"]) if rec.get("local_ip") else None
+            if time.monotonic() >= deadline:
+                incomplete = True
+                break
+            matched_rec = False
             for port in (8080, 80):
                 rem = deadline - time.monotonic()
                 if rem <= 0.05:
-                    return matches
+                    incomplete = True
+                    return matches, incomplete
                 url = f"http://{ip}:{port}"
                 tried.append(url)
                 kwargs: dict[str, Any] = {"timeout": min(timeout, rem), "require_mu3356": require_mu3356}
@@ -619,17 +690,20 @@ def discover_zte_webui_host(
                             "candidates_tried": list(tried),
                         }
                     )
+                    matched_rec = True
                     # Stop trying :80 for this adapter once :8080 succeeded
                     break
-            if time.monotonic() >= deadline:
+                if time.monotonic() >= deadline:
+                    incomplete = True
+                    return matches, incomplete
+            if idx_r + 1 < len(group) and time.monotonic() >= deadline:
+                incomplete = True
                 break
-        return matches
+        return matches, incomplete
 
     # Prefer correlated VID_19D2 USB adapters; check all VID_19D2 adapters (including same-IP duplicates) to fail closed.
-    vid_matches = _probe_group(vid_recs)
-    if len(vid_matches) == 1:
-        vid_matches[0]["candidates_tried"] = tried
-        return vid_matches[0]
+    vid_matches, vid_incomplete = _probe_group(vid_recs)
+    vid_incomplete = vid_incomplete or enum_incomplete
     if len(vid_matches) > 1:
         hosts_str = ", ".join(
             f"{m['host']} (via {m['source_ip']})" if m.get("source_ip") else m["host"] for m in vid_matches
@@ -646,12 +720,75 @@ def discover_zte_webui_host(
             "matched_hosts": [m["host"] for m in vid_matches],
             "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
         }
+    if len(vid_matches) == 1:
+        if not vid_incomplete:
+            vid_matches[0]["candidates_tried"] = tried
+            return vid_matches[0]
+        return {
+            "found": False,
+            "reason": "incomplete_ambiguity_scan",
+            "host": vid_matches[0]["host"],
+            "gateway_ip": vid_matches[0]["gateway_ip"],
+            "source": "incomplete_vid_19d2_scan",
+            "source_ip": None,
+            "probe_info": None,
+            "candidates_tried": tried,
+            "matched_hosts": [vid_matches[0]["host"]],
+            "detail": (
+                f"Discovery deadline expired before probing all correlated VID_19D2 adapters "
+                f"(partial match {vid_matches[0]['host']}); unplug extra device or specify --webui-host explicitly."
+            ),
+        }
+    if vid_incomplete:
+        return {
+            "found": False,
+            "reason": "incomplete_ambiguity_scan",
+            "host": f"http://{vid_recs[0]['gateway_ip']}:8080" if vid_recs else "http://192.168.0.1:8080",
+            "gateway_ip": str(vid_recs[0]["gateway_ip"]) if vid_recs else "192.168.0.1",
+            "source": "incomplete_vid_19d2_scan",
+            "source_ip": None,
+            "probe_info": None,
+            "candidates_tried": tried,
+            "matched_hosts": [],
+            "detail": "Discovery deadline expired before probing all correlated VID_19D2 adapters.",
+        }
 
     # Only fall back to factory 192.168.0.1 if no VID_19D2 adapter responded.
-    fb_matches = _probe_group(fallback_recs)
-    if len(fb_matches) == 1:
+    fb_matches, fb_incomplete = _probe_group(fallback_recs)
+    fb_incomplete = fb_incomplete or enum_incomplete
+    if len(fb_matches) > 1:
+        hosts_str = ", ".join(
+            f"{m['host']} (via {m['source_ip']})" if m.get("source_ip") else m["host"] for m in fb_matches
+        )
+        return {
+            "found": False,
+            "reason": "ambiguous_multiple_devices",
+            "host": fb_matches[0]["host"],
+            "gateway_ip": fb_matches[0]["gateway_ip"],
+            "source": "ambiguous_fallback",
+            "source_ip": None,
+            "probe_info": None,
+            "candidates_tried": tried,
+            "matched_hosts": [m["host"] for m in fb_matches],
+            "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
+        }
+    if len(fb_matches) == 1 and not fb_incomplete:
         fb_matches[0]["candidates_tried"] = tried
         return fb_matches[0]
+    if fb_incomplete:
+        fb_default_ip = str(recs[0]["gateway_ip"]) if recs else "192.168.0.1"
+        return {
+            "found": False,
+            "reason": "incomplete_ambiguity_scan",
+            "host": fb_matches[0]["host"] if fb_matches else f"http://{fb_default_ip}:8080",
+            "gateway_ip": fb_matches[0]["gateway_ip"] if fb_matches else fb_default_ip,
+            "source": "incomplete_fallback_scan",
+            "source_ip": None,
+            "probe_info": None,
+            "candidates_tried": tried,
+            "matched_hosts": [m["host"] for m in fb_matches],
+            "detail": "Discovery deadline expired or adapter enumeration failed before completing fallback WebUI scan.",
+        }
 
     preferred = recs[0] if recs else {"gateway_ip": "192.168.0.1", "source": "default_fallback", "local_ip": None}
     preferred_ip = str(preferred["gateway_ip"])
@@ -812,7 +949,7 @@ def _attempt_zte_webui_reboot_once(
         raise WebUIAuthError(f"WebUI login failed: {meta.get('raw_result', {'result': meta.get('result_code')})}")
     if meta.get("reason") == "invalid_host":
         raise ValueError(str(meta.get("detail") or "Invalid WebUI host"))
-    if meta.get("reason") in ("wrong_model", "ambiguous_multiple_devices"):
+    if meta.get("reason") in ("wrong_model", "ambiguous_multiple_devices", "incomplete_ambiguity_scan"):
         raise RuntimeError(str(meta.get("detail") or f"WebUI safety block: {meta.get('reason')}"))
     if opener is None or not meta.get("ok"):
         return None

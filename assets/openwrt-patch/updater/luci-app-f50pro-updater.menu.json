@@ -1,0 +1,13 @@
+{
+	"admin/system/f50pro-updater": {
+		"title": "F50 Pro 补丁更新",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "system/f50pro-updater"
+		},
+		"depends": {
+			"acl": [ "luci-app-f50pro-updater" ]
+		}
+	}
+}

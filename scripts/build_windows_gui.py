@@ -45,10 +45,40 @@ HIDDEN_IMPORTS: tuple[str, ...] = (
     "concurrent.futures",
     "queue",
     "socket",
+    "tkinter",
+    "tkinter.ttk",
+    "tkinter.filedialog",
+    "tkinter.messagebox",
+    "tkinter.scrolledtext",
+    "webbrowser",
+    "ast",
+    "stat",
+    "contextlib",
+    "importlib",
+    "importlib.abc",
+    "importlib.machinery",
+    "importlib.util",
+    "argparse",
+    "datetime",
+    "errno",
+    "gzip",
+    "platform",
+    "posixpath",
+    "py_compile",
+    "signal",
+    "string",
+    "struct",
+    "tempfile",
+    "threading",
+    "time",
+    "cryptography.hazmat.primitives.asymmetric.ed25519",
+    "cryptography.hazmat.primitives.serialization",
+    "cryptography.exceptions",
 )
 
 SANITIZE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_header", re.compile(r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|PRIVATE) KEY")),
+    ("raw_ed25519_private_hex", re.compile(r'"private_hex"\s*:\s*"[0-9a-fA-F]{64}"')),
     ("github_or_cloud_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}\b|\b(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{20,})\b")),
     ("ssh_public_key_material", re.compile(r"\b(?:ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp256)\s+[A-Za-z0-9+/=]{32,}")),
     ("raw_imei_15_digits", re.compile(r"(?<![0-9a-fA-F])86\d{13}(?![0-9a-fA-F])")),
@@ -69,6 +99,7 @@ FORBIDDEN_BUNDLE_FILENAMES: frozenset[str] = frozenset(
         "android-ttyd-credentials.json",
         "adbkey",
         "adbkey.pub",
+        "ed25519.key.json",
     }
 )
 
@@ -82,8 +113,8 @@ QUICKSTART_TXT = """============================================================
 1. 请务必先把整个压缩包完整解压到纯英文简短路径（例如 D:\\F50Pro-Flasher），
    不要直接在压缩软件里双击运行，避免中文或编码问题影响底层驱动/刷机工具。
 2. 双击 F50Pro-Flasher.exe 启动（系统弹出 UAC 管理员确认框时请点「是」）。
-3. 仅支持中兴 F50 Pro（型号 MU3356，含插卡版 B28 / 内置双 eSIM 版 B15），
-   严禁用于普通 F50 (MU300)、U30 Air 或 U30 Pro。
+3. 仅支持中兴 F50 Pro（型号 MU3356；已实机验证插卡版 B28 [board_id=6] 与双 eSIM 版 B15 [board_id=1]）。
+   B16 等同代 MU3356 固件目前仅完成备份与干跑兼容支持，实机写入前请先完成只读全量备份与干跑清单核验；严禁用于普通 F50 (MU300)、U30 Air 或 U30 Pro。
 
 【稳妥 3 步】
 1. 在「① 环境体检与自动拉取」点击「一键拉取并完成全部体检」
@@ -113,7 +144,20 @@ def sha256_file(path: Path) -> str:
 
 def _git_working_tree_dirty(repo_root: Path) -> list[str]:
     res = subprocess.run(
-        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=no"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            "gui",
+            "scripts",
+            "assets",
+            "docs/beginner-guide.md",
+            "gui_bootstrap.py",
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -123,26 +167,38 @@ def _git_working_tree_dirty(repo_root: Path) -> list[str]:
     return [ln for ln in res.stdout.splitlines() if ln.strip()]
 
 
-def _list_tracked_bundle_files(repo_root: Path) -> list[Path]:
-    """Return ONLY git-tracked files under scripts/, assets/, and docs/beginner-guide.md (never untracked local files)."""
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files", "-z", "--", "scripts", "assets", "docs/beginner-guide.md"],
-        capture_output=True,
-        check=True,
-    )
-    out: list[Path] = []
+def _list_tracked_bundle_files(
+    repo_root: Path,
+    *,
+    include_untracked: bool = False,
+    commit_sha: str | None = None,
+) -> list[Path]:
+    """Return tracked (or tracked + non-ignored untracked when dirty builds allowed) bundle files."""
+    targets = ("gui", "scripts", "assets", "docs/beginner-guide.md")
+    if commit_sha and not include_untracked:
+        cmd = ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", "-z", commit_sha, "--", *targets]
+        from_tree = True
+    else:
+        cmd = ["git", "-C", str(repo_root), "ls-files"]
+        if include_untracked:
+            cmd.extend(["--cached", "--others", "--exclude-standard"])
+        cmd.extend(["-z", "--", *targets])
+        from_tree = False
+    res = subprocess.run(cmd, capture_output=True, check=True)
+    out_set: set[Path] = set()
     for raw in res.stdout.split(b"\x00"):
         if not raw:
             continue
         rel = raw.decode("utf-8")
-        if rel == "scripts/build_windows_gui.py":
+        if rel in ("scripts/build_windows_gui.py", "scripts/build_patch.py"):
             continue
-        p = repo_root / rel
-        if p.is_file():
-            out.append(Path(rel))
-    if not out:
-        raise RuntimeError("No git-tracked files found to bundle under scripts/ and assets/.")
-    return sorted(out)
+        if "/__pycache__/" in f"/{rel}" or rel.endswith((".pyc", ".pyo")):
+            continue
+        if from_tree or (repo_root / rel).is_file():
+            out_set.add(Path(rel))
+    if not out_set:
+        raise RuntimeError("No git bundle files found under gui/, scripts/, and assets/.")
+    return sorted(out_set)
 
 
 def _scan_bytes_sanitization(rel_label: str, raw: bytes) -> list[str]:
@@ -191,6 +247,10 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
         names = set(zf.namelist())
         required = (
             "F50Pro-Flasher/F50Pro-Flasher.exe",
+            "F50Pro-Flasher/_internal/gui/flasher_app.py",
+            "F50Pro-Flasher/_internal/gui/diagnostics.py",
+            "F50Pro-Flasher/_internal/gui/github_updater.py",
+            "F50Pro-Flasher/_internal/gui/patch_manager.py",
             "F50Pro-Flasher/_internal/scripts/kit.py",
             "F50Pro-Flasher/_internal/scripts/build_images.py",
             "F50Pro-Flasher/_internal/assets/release-manifest.json",
@@ -209,7 +269,8 @@ def _audit_finished_zip(output_zip: Path) -> dict[str, object]:
         for member in sorted(names):
             low_m = member.lower()
             if (
-                member.startswith("F50Pro-Flasher/_internal/scripts/")
+                member.startswith("F50Pro-Flasher/_internal/gui/")
+                or member.startswith("F50Pro-Flasher/_internal/scripts/")
                 or member.startswith("F50Pro-Flasher/_internal/assets/")
                 or Path(low_m).suffix in text_exts
             ):
@@ -253,9 +314,14 @@ def build_portable_gui(
     uac_admin: bool = True,
     allow_dirty: bool = False,
     metadata_out: Path | None = None,
+    patch_pubkey_hex: str | None = None,
 ) -> dict[str, object]:
     if sys.platform != "win32":
         raise RuntimeError("F50Pro-Flasher-win64.zip must be built on Windows.")
+    if patch_pubkey_hex is not None:
+        patch_pubkey_hex = patch_pubkey_hex.strip().lower()
+        if patch_pubkey_hex and not re.fullmatch(r"[0-9a-f]{64}", patch_pubkey_hex):
+            raise ValueError("--patch-pubkey-hex must be a 64-char hex Ed25519 public key")
 
     dirty_files = _git_working_tree_dirty(REPO_ROOT)
     if dirty_files and not allow_dirty:
@@ -287,15 +353,20 @@ def build_portable_gui(
             shutil.rmtree(d)
         d.mkdir(parents=True, exist_ok=True)
 
-    # Stage ONLY git-tracked files (directly from HEAD blob when clean!) and run mandatory PII/sanitization scan.
+    # Stage verified bundle files (strictly from pinned commit_sha when clean; working tree + untracked only if --allow-dirty) and scan.
     clean_data = work_build / "staged-data"
-    tracked_rels = _list_tracked_bundle_files(REPO_ROOT)
+    use_working_tree = bool(allow_dirty or dirty_files)
+    tracked_rels = _list_tracked_bundle_files(
+        REPO_ROOT,
+        include_untracked=use_working_tree,
+        commit_sha=None if use_working_tree else commit_sha,
+    )
     for rel in tracked_rels:
         dst = clean_data / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if not dirty_files:
+        if not use_working_tree:
             blob = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "show", f"HEAD:{rel.as_posix()}"],
+                ["git", "-C", str(REPO_ROOT), "show", f"{commit_sha}:{rel.as_posix()}"],
                 capture_output=True,
                 check=True,
             ).stdout
@@ -303,9 +374,25 @@ def build_portable_gui(
         else:
             shutil.copy2(REPO_ROOT / rel, dst)
     _audit_staged_tree_sanitization(clean_data)
+    staged_bootstrap_dir = work_build / "staged-bootstrap"
+    staged_bootstrap_dir.mkdir(parents=True, exist_ok=True)
+    staged_bootstrap_py = staged_bootstrap_dir / "gui_bootstrap.py"
+    if not use_working_tree:
+        bs_blob = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"{commit_sha}:gui_bootstrap.py"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        staged_bootstrap_py.write_bytes(bs_blob)
+    else:
+        bs_blob = (REPO_ROOT / "gui_bootstrap.py").read_bytes()
+        shutil.copy2(REPO_ROOT / "gui_bootstrap.py", staged_bootstrap_py)
+    bs_viols = _scan_bytes_sanitization("gui_bootstrap.py", bs_blob)
+    if bs_viols:
+        raise RuntimeError("Staging sanitization failed on gui_bootstrap.py:\n  " + "\n  ".join(bs_viols))
     print(
         f"Staged {len(tracked_rels)} git-tracked files from commit {commit_sha[:12]} "
-        f"(dirty={bool(dirty_files)}, sanitization PASS)",
+        f"(dirty={use_working_tree}, sanitization PASS)",
         flush=True,
     )
 
@@ -323,6 +410,10 @@ def build_portable_gui(
         str(work_build / "work"),
         "--specpath",
         str(spec_dir),
+        "--exclude-module",
+        "gui",
+        "--add-data",
+        f"{clean_data / 'gui'};gui",
         "--add-data",
         f"{clean_data / 'scripts'};scripts",
         "--add-data",
@@ -334,11 +425,41 @@ def build_portable_gui(
         "--collect-submodules",
         "serial",
     ]
+    build_paths = work_build / "build-paths"
+    build_paths.mkdir(parents=True, exist_ok=True)
+    clean_pubkey = (patch_pubkey_hex or "").strip().lower()
+    (build_paths / "_f50_build_pubkey.py").write_text(
+        f'EMBEDDED_PATCH_PUBKEY_HEX = "{clean_pubkey}"\nFROZEN_BUILD = True\n',
+        encoding="utf-8",
+    )
+    bundled_hashes = {
+        rel_p.relative_to(clean_data).as_posix(): sha256_file(rel_p)
+        for rel_p in sorted(clean_data.rglob("*"))
+        if rel_p.is_file()
+    }
+    (build_paths / "_f50_build_manifest.py").write_text(
+        f"BUNDLED_FILES_SHA256 = {json.dumps(bundled_hashes, sort_keys=True, indent=2)}\n",
+        encoding="utf-8",
+    )
+    shutil.copy2(clean_data / "gui" / "patch_manager.py", build_paths / "_f50_shell_pm.py")
+    shutil.copy2(clean_data / "gui" / "github_updater.py", build_paths / "_f50_shell_upd.py")
+    cmd += [
+        "--paths",
+        str(build_paths),
+        "--hidden-import",
+        "_f50_build_pubkey",
+        "--hidden-import",
+        "_f50_build_manifest",
+        "--hidden-import",
+        "_f50_shell_pm",
+        "--hidden-import",
+        "_f50_shell_upd",
+    ]
     if uac_admin:
         cmd.append("--uac-admin")
     for mod in HIDDEN_IMPORTS:
         cmd += ["--hidden-import", mod]
-    cmd.append(str(REPO_ROOT / "gui" / "flasher_app.py"))
+    cmd.append(str(staged_bootstrap_py))
 
     print("Running:", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
@@ -393,17 +514,22 @@ def main() -> int:
     parser.add_argument("--no-uac-admin", action="store_true", help="Disable UAC admin manifest (e.g. for non-admin smoke tests)")
     parser.add_argument("--allow-dirty", action="store_true", help="Allow building from an uncommitted working tree (local smoke only)")
     parser.add_argument("--metadata-out", type=Path, help="Optional JSON file to record sanitized build provenance and SHA-256")
+    parser.add_argument("--patch-pubkey-hex", help="Optional 64-hex Ed25519 public key to embed in thin-shell bootstrap")
+    parser.add_argument("--require-patch-pubkey", action="store_true", help="Fail closed if --patch-pubkey-hex was not provided (release CI gate)")
     parser.add_argument("--audit-tarball", type=Path, help="Audit an existing release source .tar.gz for sanitization & 25.12.5 policy and exit")
     args = parser.parse_args()
     if args.audit_tarball:
         res = audit_source_tarball(args.audit_tarball)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
+    if args.require_patch_pubkey and not (args.patch_pubkey_hex or "").strip():
+        raise SystemExit("ERROR: --require-patch-pubkey set without a non-empty --patch-pubkey-hex")
     build_portable_gui(
         output_zip=args.output_zip,
         uac_admin=not args.no_uac_admin,
         allow_dirty=args.allow_dirty,
         metadata_out=args.metadata_out,
+        patch_pubkey_hex=args.patch_pubkey_hex,
     )
     return 0
 

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from common import detect_host_platform, read_json, win_no_window_kwargs, write_json
+from common import detect_host_platform, read_json, win_no_window_kwargs, windows_system_exe, write_json
 
 
 class _GUID(c.Structure):
@@ -74,8 +74,9 @@ def _ps_quote(val: str) -> str:
 
 def _ps(cmd: str, *, timeout: float = 30.0) -> str:
     wrapped = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + cmd
+    ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
     res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", wrapped],
+        [ps_exe, "-NoProfile", "-Command", wrapped],
         capture_output=True,
         text=True,
         encoding="utf-8",

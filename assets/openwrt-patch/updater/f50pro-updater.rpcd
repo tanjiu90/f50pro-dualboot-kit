@@ -1,0 +1,139 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+
+let PY = '/usr/bin/python3';
+let SCRIPT = '/usr/libexec/f50pro-patch-updater.py';
+
+function sh_quote(s) {
+	return "'" + replace(sprintf('%s', s), "'", "'\\''") + "'";
+}
+
+function run_json(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return { ok: false, error: 'popen_failed' };
+	let out = trim(p.read('all') || '');
+	let rc = p.close();
+	try {
+		let parsed = json(out);
+		if (type(parsed) == 'object') return parsed;
+	} catch (e) {}
+	let lines = split(out, '\n');
+	for (let i = length(lines) - 1; i >= 0; i--) {
+		let ln = trim(lines[i] || '');
+		if (substr(ln, 0, 1) != '{') continue;
+		try {
+			let parsed = json(ln);
+			if (type(parsed) == 'object') return parsed;
+		} catch (e) {}
+	}
+	return { ok: false, rc: (rc == null ? 1 : int(rc)), error: (length(out) > 0 ? out : 'empty_response') };
+}
+
+function safe_pack(val) {
+	let s = trim(sprintf('%s', val || 'core'));
+	return match(s, /^[a-z0-9][a-z0-9-]{0,47}$/) ? s : '';
+}
+
+function safe_mirror(val) {
+	let s = trim(sprintf('%s', val || ''));
+	if (length(s) == 0) return '';
+	if (!match(s, /^https:\/\/[^\s\x00-\x1f]+$/)) return null;
+	return s;
+}
+
+let action = ARGV[0] || '';
+if (action == 'list') {
+	print(sprintf('%J\n', {
+		status: {},
+		check: {},
+		set_config: { auto_check: true, interval_hours: 12, mirror_prefix: '' },
+		apply: { pack: '' },
+		apply_upload: { pack: '' },
+		rollback: { backup: '' }
+	}));
+	exit(0);
+}
+
+if (action == 'call') {
+	let method = ARGV[1] || '';
+	let input_raw = fs.stdin.read('all') || '{}';
+	let args = {};
+	try { args = json(input_raw) || {}; } catch (e) { args = {}; }
+
+	let res;
+	if (method == 'status') {
+		res = run_json(PY + ' ' + SCRIPT + ' status');
+	} else if (method == 'check') {
+		res = run_json(PY + ' ' + SCRIPT + ' start-job --op check');
+	} else if (method == 'set_config') {
+		let parts = [PY, SCRIPT, 'set-config'];
+		if (args.auto_check != null) {
+			push(parts, '--auto-check');
+			push(parts, args.auto_check ? '1' : '0');
+		}
+		if (args.interval_hours != null) {
+			let h = int(args.interval_hours);
+			if (h >= 1 && h <= 168) {
+				push(parts, '--interval-hours');
+				push(parts, sprintf('%d', h));
+			}
+		}
+		if (args.mirror_prefix != null) {
+			let m = safe_mirror(args.mirror_prefix);
+			if (m == null) {
+				print('{"ok":false,"error":"镜像地址必须为 https:// 开头且不含空白字符"}\n');
+				exit(0);
+			}
+			push(parts, '--mirror-prefix');
+			push(parts, sh_quote(m));
+		}
+		res = run_json(join(' ', parts));
+	} else if (method == 'apply') {
+		let pack = safe_pack(args.pack || 'core');
+		if (!pack) {
+			res = { ok: false, error: 'invalid_pack_id' };
+		} else if (pack != 'core') {
+			res = { ok: false, error: 'optional_packs_disabled' };
+		} else {
+			res = run_json(PY + ' ' + SCRIPT + ' start-job --op apply --pack ' + sh_quote(pack));
+		}
+	} else if (method == 'apply_upload') {
+		let pack = safe_pack(args.pack || 'core');
+		let up = '/etc/f50pro-updater/inbox/upload.tar.gz';
+		if (!pack) {
+			res = { ok: false, error: 'invalid_pack_id' };
+		} else if (pack != 'core') {
+			res = { ok: false, error: 'optional_packs_disabled' };
+		} else if (!fs.stat(up)) {
+			res = { ok: false, error: '未找到已上传补丁文件 /etc/f50pro-updater/inbox/upload.tar.gz' };
+		} else {
+			res = run_json(PY + ' ' + SCRIPT + ' start-job --op apply-upload --pack ' + sh_quote(pack) + ' --upload-path ' + sh_quote(up));
+		}
+	} else if (method == 'rollback') {
+		let pack = safe_pack(args.pack || 'core');
+		let b = trim(sprintf('%s', args.backup || ''));
+		if (!pack) {
+			res = { ok: false, error: 'invalid_pack_id' };
+		} else if (pack != 'core') {
+			res = { ok: false, error: 'optional_packs_disabled' };
+		} else if (length(b) > 0 && (match(b, /\.\./) || !match(b, /^backup-[A-Za-z0-9._+-]+\.tar\.gz$/))) {
+			res = { ok: false, error: 'invalid_backup_name' };
+		} else {
+			let parts = [PY, SCRIPT, 'start-job', '--op', 'rollback', '--pack', 'core'];
+			if (length(b) > 0) {
+				push(parts, '--backup');
+				push(parts, sh_quote(b));
+			}
+			res = run_json(join(' ', parts));
+		}
+	} else {
+		res = { ok: false, error: 'unknown_method' };
+	}
+
+	print(sprintf('%J\n', res));
+	exit(0);
+}
+
+print('{"ok":false,"error":"invalid_action"}\n');

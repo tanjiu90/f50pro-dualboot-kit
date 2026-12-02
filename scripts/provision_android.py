@@ -25,6 +25,7 @@ from common import (
     opposite_slot,
     parse_boot_control,
     read_json,
+    read_verified_asset_bytes,
     resolve_auth_context,
     resolve_tool,
     sha256_bytes,
@@ -405,10 +406,10 @@ def provision_android(
 
         # 4. Deploy service.d boot automation, daemon, and hardened zero-backdoor ttyd login script
         scr_dir = ASSETS_DIR / "android-scripts"
-        s90 = (scr_dir / "90-ufi-tools.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
-        daemon_tpl = (scr_dir / "ufi-tools-daemon.sh.tpl").read_text(encoding="utf-8").replace("\r\n", "\n")
+        s90 = read_verified_asset_bytes(scr_dir / "90-ufi-tools.sh").decode("utf-8").replace("\r\n", "\n")
+        daemon_tpl = read_verified_asset_bytes(scr_dir / "ufi-tools-daemon.sh.tpl").decode("utf-8").replace("\r\n", "\n")
         daemon_txt = daemon_tpl.replace("__ENABLE_KEY_SWITCH_DAEMON__", "1" if dual_boot else "0")
-        ttyd_login_txt = (scr_dir / "ufi-ttyd-login.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+        ttyd_login_txt = read_verified_asset_bytes(scr_dir / "ufi-ttyd-login.sh").decode("utf-8").replace("\r\n", "\n")
 
         # Generate per-device random ttyd fallback password (eliminating APK hardcoded BACKUP_PASS)
         ttyd_cred_path = out_dir / "android-ttyd-credentials.json"
@@ -478,13 +479,13 @@ def provision_android(
             tmp_key_dm = out_dir / "stage3" / "ufi-key-daemon.sh"
             tmp_sw = out_dir / "stage3" / "switch-to-openwrt.sh"
             tmp_key_dm.write_text(
-                (scr_dir / "ufi-key-daemon.sh").read_text(encoding="utf-8").replace("\r\n", "\n"),
+                read_verified_asset_bytes(scr_dir / "ufi-key-daemon.sh").decode("utf-8").replace("\r\n", "\n"),
                 encoding="utf-8",
                 newline="\n",
             )
             sw_txt = (
-                (scr_dir / "switch-to-openwrt.sh")
-                .read_text(encoding="utf-8")
+                read_verified_asset_bytes(scr_dir / "switch-to-openwrt.sh")
+                .decode("utf-8")
                 .replace("\r\n", "\n")
                 .replace("__ANDROID_SLOT_SUFFIX__", android_suffix)
                 .replace("__OPENWRT_SLOT_SUFFIX__", openwrt_suffix)

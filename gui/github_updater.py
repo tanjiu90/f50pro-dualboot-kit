@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tarfile
+import tempfile
 import threading
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -32,7 +37,12 @@ PRESET_MIRRORS: tuple[tuple[str, str], ...] = (
     ("仅离线本地模式 (不联网)", "__OFFLINE__"),
 )
 
-_TAG_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[A-Za-z0-9._-]+)?$")
+_TAG_RE = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
 _SHA_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(\S+)$")
 _DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$", re.I)
 
@@ -49,32 +59,79 @@ _WIN_RESERVED_NAMES = frozenset(
 _WIN_INVALID_CHARS = frozenset('<>:"|?*')
 
 _TAG_LOCKS_GUARD = threading.Lock()
-_TAG_LOCKS: dict[str, threading.Lock] = {}
+_TAG_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_TAG_LOCK_STATE = threading.local()
 
 
-def parse_semver(tag: str) -> tuple[int, int, int] | None:
+def _get_patch_manager_mod():
+    if __name__ == "_f50_shell_upd":
+        return importlib.import_module("_f50_shell_pm")
+    return importlib.import_module("gui.patch_manager")
+
+
+def parse_semver(tag: str) -> tuple[int, int, int, int, tuple[tuple[int, Any], ...]] | None:
+    """Parse strict SemVer 2.0.0 `vX.Y.Z[-pre]` tag where pre-releases sort strictly below final releases."""
     m = _TAG_RE.match((tag or "").strip())
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = (m.group(4) or "").strip()
+    if not pre:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 1, ())
+    parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok)
+        for tok in pre.split(".")
+    )
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0, parts)
 
 
-def _get_tag_lock(tag: str) -> threading.Lock:
-    with _TAG_LOCKS_GUARD:
-        lock = _TAG_LOCKS.get(tag)
+def _shared_lock_registry() -> dict[str, Any]:
+    reg = getattr(sys, "_f50_tag_lock_registry", None)
+    if not isinstance(reg, dict):
+        reg = {
+            "guard": threading.Lock(),
+            "locks": {},
+            "local": threading.local(),
+        }
+        setattr(sys, "_f50_tag_lock_registry", reg)
+    return reg
+
+
+def _get_tag_lock(store_key: str, tag: str) -> threading.RLock:
+    reg = _shared_lock_registry()
+    key = (store_key, tag)
+    with reg["guard"]:
+        lock = reg["locks"].get(key)
         if lock is None:
-            lock = threading.Lock()
-            _TAG_LOCKS[tag] = lock
+            lock = threading.RLock()
+            reg["locks"][key] = lock
         return lock
 
 
 @contextlib.contextmanager
 def _cross_process_tag_lock(kit_store_dir: Path, tag: str) -> Iterator[None]:
-    """Serialize tag cache extraction/swap across both threads AND separate OS processes."""
-    with _get_tag_lock(tag):
+    """Serialize tag cache extraction/swap across threads (reentrant across module reloads) AND separate OS processes."""
+    reg = _shared_lock_registry()
+    tlocal = reg["local"]
+    store_key = str(kit_store_dir.resolve()).lower()
+    lock_key = (store_key, tag)
+    depths = getattr(tlocal, "depths", None)
+    if depths is None:
+        depths = {}
+        tlocal.depths = depths
+    with _get_tag_lock(store_key, tag):
+        cur_depth = int(depths.get(lock_key, 0))
+        if cur_depth > 0:
+            depths[lock_key] = cur_depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = cur_depth
+            return
+
         kit_store_dir.mkdir(parents=True, exist_ok=True)
         lock_file = kit_store_dir / f".lock-{tag}"
         fh = lock_file.open("a+b")
+        locked = False
         try:
             if os.name == "nt":
                 import msvcrt
@@ -89,21 +146,57 @@ def _cross_process_tag_lock(kit_store_dir: Path, tag: str) -> Iterator[None]:
                 import fcntl
 
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+            depths[lock_key] = 1
             yield
         finally:
-            try:
-                if os.name == "nt":
-                    import msvcrt
+            if depths.get(lock_key) == 1:
+                depths.pop(lock_key, None)
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
 
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
             fh.close()
+
+
+@contextlib.contextmanager
+def _cross_process_store_lock(kit_store_dir: Path) -> Iterator[None]:
+    """Serialize patch/floor/active-state mutations across the entire kit_store_dir."""
+    with _cross_process_tag_lock(kit_store_dir, "__store__"):
+        yield
+
+
+def _read_bounded_member(
+    tf: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    *,
+    max_bytes: int,
+    label: str = "",
+) -> bytes:
+    """Stream-read a regular tar member in 64 KiB chunks enforcing exact byte limits before and during decompression."""
+    nm = label or member.name
+    if member.size < 0 or member.size > max_bytes:
+        raise ValueError(f"压缩包条目体积超过安全上限 ({nm}: {member.size} > {max_bytes})")
+    fh = tf.extractfile(member)
+    if fh is None:
+        raise ValueError(f"无法读取压缩包条目：{nm}")
+    chunks: list[bytes] = []
+    done = 0
+    while buf := fh.read(65536):
+        done += len(buf)
+        if done > max_bytes:
+            raise ValueError(f"压缩包解压流超过安全上限 ({nm}: > {max_bytes})")
+        chunks.append(buf)
+    return b"".join(chunks)
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -124,6 +217,57 @@ def sha256_file(path: Path) -> str:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _read_bounded_file_bytes(path: Path, max_bytes: int = MAX_ARCHIVE_BYTES) -> bytes:
+    """Open regular non-link `path` ONCE and read bounded bytes in 64 KiB chunks."""
+    if _is_link_or_reparse(path) or not path.is_file():
+        raise ValueError(f"Refusing missing, symlink, or non-regular archive: {path}")
+    with path.open("rb") as fh:
+        chunks: list[bytes] = []
+        done = 0
+        while buf := fh.read(65536):
+            done += len(buf)
+            if done > max_bytes:
+                raise ValueError(f"Archive exceeds maximum byte limit ({max_bytes}): {path}")
+            chunks.append(buf)
+        return b"".join(chunks)
+
+
+def _decompress_gzip_bounded(gz_bytes: bytes, *, max_uncompressed_bytes: int) -> bytes:
+    """Stream-decompress gzip payload up to `max_uncompressed_bytes` BEFORE tar header parsing."""
+    if not gz_bytes:
+        raise ValueError("Empty gzip archive")
+    chunks: list[bytes] = []
+    total = 0
+    view = memoryview(gz_bytes)
+    pos = 0
+    total_len = len(view)
+    try:
+        while pos < total_len:
+            dc = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while pos < total_len and not dc.eof:
+                step = view[pos : pos + 65536]
+                pos += len(step)
+                out = dc.decompress(step, max(0, max_uncompressed_bytes - total) + 1)
+                total += len(out)
+                if total > max_uncompressed_bytes:
+                    raise ValueError(f"Tarball extracted size exceeds safety limit ({max_uncompressed_bytes} B)")
+                chunks.append(out)
+                while dc.unconsumed_tail and total <= max_uncompressed_bytes and not dc.eof:
+                    out2 = dc.decompress(dc.unconsumed_tail, max(0, max_uncompressed_bytes - total) + 1)
+                    total += len(out2)
+                    if total > max_uncompressed_bytes:
+                        raise ValueError(f"Tarball extracted size exceeds safety limit ({max_uncompressed_bytes} B)")
+                    chunks.append(out2)
+            if not dc.eof:
+                raise ValueError("Truncated gzip archive stream")
+            pos -= len(dc.unused_data)
+            if pos < total_len and not any(view[pos:]):
+                break
+    except zlib.error as exc:
+        raise ValueError(f"Invalid gzip archive stream: {exc}") from exc
+    return b"".join(chunks)
 
 
 def normalize_mirror_prefix(mirror: str) -> str:
@@ -263,7 +407,7 @@ def _validate_tar_member_path(name: str) -> tuple[str, ...]:
 
 
 def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
-    """Safely stream-extract release source tarball: regular files & dirs ONLY, data filter required, bounded limits."""
+    """Safely stream-extract release source tarball: regular files & dirs ONLY, pre-bounded gzip, data filter required."""
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -274,7 +418,9 @@ def _safe_extract_tar_gz(archive: Path, dst_dir: Path) -> Path:
     total_files = 0
     total_bytes = 0
 
-    with tarfile.open(archive, "r:gz") as tf:
+    gz_bytes = _read_bounded_file_bytes(archive, max_bytes=MAX_ARCHIVE_BYTES)
+    raw_tar = _decompress_gzip_bounded(gz_bytes, max_uncompressed_bytes=MAX_EXTRACTED_BYTES)
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
         while (member := tf.next()) is not None:
             total_entries += 1
             if total_entries > MAX_EXTRACTED_ENTRIES:
@@ -325,6 +471,8 @@ def verify_kit_compatibility(
     min_protocol_version: int = KIT_MIN_PROTOCOL_VERSION,
     max_protocol_version: int = KIT_MAX_PROTOCOL_VERSION,
     expected_openwrt_base_sha256: str = PINNED_PUBLIC_OPENWRT_BASE_SHA256,
+    allow_openwrt_base_sha256: str | None = None,
+    verified_blobs: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Ensure a kit tree implements exact supported GUI worker protocol (AST-checked) AND pins public OpenWrt 25.12.5 pack."""
     import ast
@@ -332,10 +480,38 @@ def verify_kit_compatibility(
     kit_py = kit_root / "scripts" / "kit.py"
     manifest_p = kit_root / "assets" / "release-manifest.json"
     build_py = kit_root / "scripts" / "build_images.py"
-    if not kit_py.is_file() or not manifest_p.is_file() or not build_py.is_file():
-        raise ValueError(f"Kit tree incomplete (missing kit.py, build_images.py, or release-manifest.json): {kit_root}")
+    flasher_py = kit_root / "gui" / "flasher_app.py"
+    if verified_blobs is not None:
+        if (
+            "scripts/kit.py" not in verified_blobs
+            or "assets/release-manifest.json" not in verified_blobs
+            or "scripts/build_images.py" not in verified_blobs
+            or "gui/flasher_app.py" not in verified_blobs
+        ):
+            raise ValueError(
+                f"Kit tree incomplete in verified archive blobs (missing kit.py, build_images.py, flasher_app.py, or release-manifest.json): {kit_root}"
+            )
+        kit_txt = verified_blobs["scripts/kit.py"].decode("utf-8", errors="replace")
+        build_txt = verified_blobs["scripts/build_images.py"].decode("utf-8", errors="replace")
+        manifest_raw = verified_blobs["assets/release-manifest.json"].decode("utf-8", errors="replace")
+        flasher_txt = verified_blobs["gui/flasher_app.py"].decode("utf-8", errors="replace")
+    else:
+        if not kit_py.is_file() or not manifest_p.is_file() or not build_py.is_file() or not flasher_py.is_file():
+            raise ValueError(
+                f"Kit tree incomplete (missing kit.py, build_images.py, flasher_app.py, or release-manifest.json): {kit_root}"
+            )
+        kit_txt = kit_py.read_text(encoding="utf-8", errors="replace")
+        build_txt = build_py.read_text(encoding="utf-8", errors="replace")
+        manifest_raw = manifest_p.read_text(encoding="utf-8", errors="replace")
+        flasher_txt = flasher_py.read_text(encoding="utf-8", errors="replace")
 
-    kit_txt = kit_py.read_text(encoding="utf-8", errors="replace")
+    try:
+        flasher_tree = ast.parse(flasher_txt, filename=str(flasher_py))
+    except SyntaxError as exc:
+        raise ValueError("Kit tree missing valid gui/flasher_app.py main() entry point") from exc
+    if not any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in flasher_tree.body):
+        raise ValueError("Kit tree missing valid gui/flasher_app.py main() entry point")
+
     tree = ast.parse(kit_txt, filename=str(kit_py))
     proto_ver: int | None = None
     str_literals: set[str] = set()
@@ -355,17 +531,16 @@ def verify_kit_compatibility(
         if req_flag not in str_literals:
             raise ValueError(f"Incompatible worker kit missing required CLI capability literal {req_flag!r}")
 
-    build_txt = build_py.read_text(encoding="utf-8", errors="replace")
     if EXPECTED_OPENWRT_ROOTFS not in build_txt:
         raise ValueError(f"Kit build_images.py does not pin public {EXPECTED_OPENWRT_ROOTFS}")
 
-    manifest_raw = manifest_p.read_text(encoding="utf-8", errors="replace")
     manifest = json.loads(manifest_raw)
     ow_pack = (manifest.get("packs") or {}).get("openwrt_base") or {}
     got_ow_sha = str(ow_pack.get("sha256") or "").lower()
-    if got_ow_sha != expected_openwrt_base_sha256.lower():
+    want_ow_sha = (allow_openwrt_base_sha256 or expected_openwrt_base_sha256).lower()
+    if got_ow_sha != want_ow_sha:
         raise ValueError(
-            f"Kit release-manifest.json openwrt_base SHA-256 mismatch ({got_ow_sha[:16]} != {expected_openwrt_base_sha256[:16]}); "
+            f"Kit release-manifest.json openwrt_base SHA-256 mismatch ({got_ow_sha[:16]} != {want_ow_sha[:16]}); "
             "refusing non-pinned OpenWrt firmware catalog."
         )
 
@@ -389,13 +564,181 @@ def _build_kit_file_manifest(kit_root: Path) -> dict[str, dict[str, Any]]:
     return files
 
 
+def _verify_disk_tree_matches_tar_bytes(
+    tar_bytes: bytes,
+    kit_root: Path,
+    *,
+    tag_dir: Path,
+    ignored_root_meta: set[Path] | None = None,
+    expected_kit_root_rel: str | None = None,
+    collect_blobs_out: dict[str, bytes] | None = None,
+) -> bool:
+    """Verify every file under `kit_root` matches `tar_bytes` byte-for-byte with zero extras or links."""
+    top_dirs: set[str] = set()
+    seen_entries: dict[str, str] = {}
+    raw_file_digests: dict[str, tuple[int, str]] = {}
+    raw_file_blobs: dict[str, bytes] = {}
+    total_entries = 0
+    total_files = 0
+    total_bytes = 0
+
+    raw_tar = _decompress_gzip_bounded(tar_bytes, max_uncompressed_bytes=MAX_EXTRACTED_BYTES)
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+        while (member := tf.next()) is not None:
+            total_entries += 1
+            if total_entries > MAX_EXTRACTED_ENTRIES:
+                return False
+            if not (member.isfile() or member.isdir()):
+                return False
+            parts = _validate_tar_member_path(member.name)
+            norm = "/".join(parts)
+            rel_key = norm.lower()
+            kind = "file" if member.isfile() else "dir"
+            if rel_key in seen_entries:
+                return False
+            for depth in range(1, len(parts)):
+                if seen_entries.get("/".join(parts[:depth]).lower()) == "file":
+                    return False
+            seen_entries[rel_key] = kind
+            top_dirs.add(parts[0])
+            if member.isfile():
+                total_files += 1
+                if total_files > MAX_EXTRACTED_FILES:
+                    return False
+                if member.size < 0 or member.size > MAX_EXTRACTED_BYTES:
+                    return False
+                fh = tf.extractfile(member)
+                if fh is None:
+                    return False
+                h = hashlib.sha256()
+                fsize = 0
+                chunks: list[bytes] | None = [] if collect_blobs_out is not None else None
+                while chunk := fh.read(65536):
+                    fsize += len(chunk)
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_EXTRACTED_BYTES:
+                        return False
+                    h.update(chunk)
+                    if chunks is not None:
+                        chunks.append(chunk)
+                raw_file_digests[norm] = (fsize, h.hexdigest())
+                if chunks is not None:
+                    raw_file_blobs[norm] = b"".join(chunks)
+
+    for dp_rel in seen_entries:
+        if "__pycache__" in dp_rel.split("/") or dp_rel.endswith((".pyc", ".pyo")):
+            return False
+
+    expected_files = raw_file_digests
+    expected_blobs = raw_file_blobs
+    expected_rel_str = ""
+    if len(top_dirs) == 1:
+        top = next(iter(top_dirs))
+        if f"{top}/scripts/kit.py" in raw_file_digests:
+            prefix = f"{top}/"
+            expected_files = {k[len(prefix) :]: v for k, v in raw_file_digests.items() if k.startswith(prefix)}
+            if collect_blobs_out is not None:
+                expected_blobs = {k[len(prefix) :]: v for k, v in raw_file_blobs.items() if k.startswith(prefix)}
+            expected_rel_str = top
+    if expected_kit_root_rel is not None and expected_kit_root_rel != expected_rel_str:
+        return False
+    if "scripts/kit.py" not in expected_files or "assets/release-manifest.json" not in expected_files:
+        return False
+
+    tag_resolved = tag_dir.resolve()
+    kit_resolved = kit_root.resolve()
+    try:
+        kit_resolved.relative_to(tag_resolved)
+    except ValueError:
+        return False
+    if expected_rel_str:
+        cur = tag_resolved
+        for part in Path(expected_rel_str).parts:
+            cur = cur / part
+            if _is_link_or_reparse(cur):
+                return False
+
+    for rel_key in expected_files:
+        parts = Path(rel_key).parts
+        if any(part.lower() == "__pycache__" for part in parts) or rel_key.lower().endswith((".pyc", ".pyo")):
+            return False
+
+    for tp in tag_resolved.rglob("*"):
+        if _is_link_or_reparse(tp):
+            return False
+        tp_parts = tp.relative_to(tag_resolved).parts
+        if any(part.lower() == "__pycache__" for part in tp_parts) or tp.suffix.lower() in (".pyc", ".pyo"):
+            return False
+
+    allowed_tag_top = {".kit_verified.json", "patch-manifest.json", "patch-manifest.sig"}
+    if expected_rel_str:
+        allowed_tag_top.add(Path(expected_rel_str).parts[0])
+        for child in tag_resolved.iterdir():
+            if child.name not in allowed_tag_top:
+                return False
+
+    expected_dirs: set[str] = set()
+    if expected_rel_str:
+        prefix_dot = f"{expected_rel_str.lower()}/"
+        for dp_low, d_kind in seen_entries.items():
+            if d_kind == "dir" and dp_low.startswith(prefix_dot):
+                sub_d = dp_low[len(prefix_dot) :].strip("/")
+                if sub_d:
+                    expected_dirs.add(sub_d)
+    else:
+        for dp_low, d_kind in seen_entries.items():
+            if d_kind == "dir" and dp_low:
+                expected_dirs.add(dp_low.strip("/"))
+    for rel_key in expected_files:
+        rel_p = Path(rel_key)
+        for par in rel_p.parents:
+            ps = par.as_posix()
+            if ps and ps != ".":
+                expected_dirs.add(ps.lower())
+
+    ignore_resolved = {p.resolve() for p in (ignored_root_meta or set())}
+    actual_rels: set[str] = set()
+    actual_dirs: set[str] = set()
+    for p in kit_resolved.rglob("*"):
+        if _is_link_or_reparse(p):
+            return False
+        if p.resolve() in ignore_resolved:
+            continue
+        if p.is_dir():
+            actual_dirs.add(p.relative_to(kit_resolved).as_posix().lower())
+        elif p.is_file():
+            actual_rels.add(p.relative_to(kit_resolved).as_posix())
+    if actual_rels != set(expected_files.keys()):
+        return False
+    if not actual_dirs.issubset(expected_dirs):
+        return False
+
+    for rel, (exp_size, exp_sha) in expected_files.items():
+        cur = kit_resolved
+        for part in rel.split("/"):
+            cur = cur / part
+            if _is_link_or_reparse(cur):
+                return False
+        if not cur.is_file() or cur.stat().st_size != exp_size or sha256_file(cur) != exp_sha:
+            return False
+    if collect_blobs_out is not None:
+        collect_blobs_out.clear()
+        for rel, blob in expected_blobs.items():
+            if rel.split("/", 1)[0] in ("gui", "scripts", "assets", "docs"):
+                collect_blobs_out[rel] = blob
+    return True
+
+
 def verify_cached_kit_tree(
     tag_dir: Path,
     *,
     expected_src_sha256: str | None = None,
     min_tag: str = "",
+    pubkey_hex: str | None = None,
+    require_ed25519: bool | None = None,
+    include_verified_blobs: bool = False,
 ) -> dict[str, Any] | None:
-    """Verify `.kit_verified.json`, archive digest binding, every file SHA-256, zero links/extras, and worker protocol."""
+    """Verify cached kit directly against its signed `.f50patch` (or caller-anchored archive digest), zero links/extras."""
     marker = tag_dir / ".kit_verified.json"
     try:
         if _is_link_or_reparse(tag_dir) or not tag_dir.is_dir():
@@ -406,77 +749,101 @@ def verify_cached_kit_tree(
         if not isinstance(rec, dict):
             return None
         tag = str(rec.get("tag") or "")
-        if not _TAG_RE.match(tag) or tag != tag_dir.name:
+        rec_sha = str(rec.get("src_sha256") or "").strip().lower()
+        if not _TAG_RE.match(tag):
+            return None
+        is_content_addressed = "@" in tag_dir.name
+        if is_content_addressed:
+            if len(rec_sha) != 64 or tag_dir.name != f"{tag}@{rec_sha}":
+                return None
+        elif tag != tag_dir.name:
             return None
         if min_tag:
             min_sv = parse_semver(min_tag)
             cur_sv = parse_semver(tag)
             if min_sv is not None and (cur_sv is None or cur_sv < min_sv):
                 return None
-        if rec.get("trust_source") not in ("github_api_digest", "github_direct_sha256sums"):
+
+        pm = _get_patch_manager_mod()
+        pub = pm.resolve_patch_signing_pubkey(pubkey_hex)
+        must_ed25519 = (pub is not None) if require_ed25519 is None else bool(require_ed25519)
+        trust_src = rec.get("trust_source")
+        if is_content_addressed and trust_src != "ed25519_signed_patch":
             return None
-        rec_src_sha = str(rec.get("src_sha256") or "").lower()
-        if len(rec_src_sha) != 64:
+        if must_ed25519 and trust_src != "ed25519_signed_patch":
             return None
-        if expected_src_sha256 is not None and rec_src_sha != expected_src_sha256.lower():
-            return None
-        # Bind against stored source tarball if present next to tag_dir
-        arc_path = tag_dir.parent / f"f50pro-dualboot-kit-{tag}-src.tar.gz"
-        if expected_src_sha256 is not None:
-            if not arc_path.is_file() or _is_link_or_reparse(arc_path) or sha256_file(arc_path) != expected_src_sha256.lower():
+
+        signed_manifest: dict[str, Any] | None = None
+        payload_tar_bytes: bytes | None = None
+        if trust_src == "ed25519_signed_patch":
+            if not is_content_addressed or pub is None:
                 return None
+            arc_path = tag_dir.parent / f"f50pro-patch-{tag_dir.name}.f50patch"
+            verified_arc = pm.verify_signed_patch_archive_integrity(
+                arc_path,
+                expected_tag=tag,
+                expected_archive_sha256=expected_src_sha256,
+                pubkey_hex=pubkey_hex,
+            )
+            if verified_arc is None:
+                return None
+            signed_manifest, payload_tar_bytes, actual_arc_sha = verified_arc
+            if actual_arc_sha != rec_sha or tag_dir.name != f"{tag}@{actual_arc_sha}":
+                return None
+        elif trust_src in ("github_api_digest", "github_direct_sha256sums"):
+            if not expected_src_sha256 or len(expected_src_sha256) != 64:
+                return None
+            arc_path = tag_dir.parent / f"f50pro-dualboot-kit-{tag}-src.tar.gz"
+            payload_tar_bytes = _read_bounded_file_bytes(arc_path, max_bytes=MAX_ARCHIVE_BYTES)
+            actual_arc_sha = hashlib.sha256(payload_tar_bytes).hexdigest()
+            if actual_arc_sha != expected_src_sha256.lower():
+                return None
+        else:
+            return None
 
         rel_root = str(rec.get("kit_root_rel") or "")
+        if rel_root:
+            _validate_tar_member_path(rel_root)
         kit_root = (tag_dir / rel_root).resolve() if rel_root else tag_dir.resolve()
         kit_root.relative_to(tag_dir.resolve())
         if _is_link_or_reparse(kit_root) or not kit_root.is_dir():
             return None
-        files_map = rec.get("files")
-        if not isinstance(files_map, dict) or not files_map:
-            return None
-        if "scripts/kit.py" not in files_map or "assets/release-manifest.json" not in files_map:
-            return None
 
-        expected_rels: set[str] = set()
-        for rel, spec in files_map.items():
-            if not isinstance(rel, str) or not isinstance(spec, dict):
-                return None
-            parts = _validate_tar_member_path(rel)
-            cur = kit_root
-            for part in parts:
-                cur = cur / part
-                if _is_link_or_reparse(cur):
-                    return None
-            cand = cur.resolve()
-            cand.relative_to(kit_root)
-            if not cand.is_file():
-                return None
-            exp_sha = spec.get("sha256")
-            if not isinstance(exp_sha, str) or len(exp_sha) != 64:
-                return None
-            if cand.stat().st_size != int(spec["size"]) or sha256_file(cand) != exp_sha:
-                return None
-            expected_rels.add(cur.relative_to(kit_root).as_posix())
+        ignored_root_meta = {marker}
+        if trust_src == "ed25519_signed_patch" and kit_root == tag_dir.resolve():
+            ignored_root_meta.add(tag_dir / "patch-manifest.json")
+            ignored_root_meta.add(tag_dir / "patch-manifest.sig")
 
-        actual_rels: set[str] = set()
-        for p in kit_root.rglob("*"):
-            if _is_link_or_reparse(p):
-                return None
-            if p == marker:
-                continue
-            if p.is_file():
-                actual_rels.add(p.relative_to(kit_root).as_posix())
-        if actual_rels != expected_rels:
+        assert payload_tar_bytes is not None
+        archive_blobs: dict[str, bytes] = {}
+        if not _verify_disk_tree_matches_tar_bytes(
+            payload_tar_bytes,
+            kit_root,
+            tag_dir=tag_dir,
+            ignored_root_meta=ignored_root_meta,
+            expected_kit_root_rel=rel_root,
+            collect_blobs_out=archive_blobs,
+        ):
             return None
 
-        compat = verify_kit_compatibility(kit_root)
-        return {
+        allow_ow = str(signed_manifest.get("openwrt_base_sha256") or "") if signed_manifest else None
+        compat = verify_kit_compatibility(
+            kit_root,
+            allow_openwrt_base_sha256=allow_ow or None,
+            verified_blobs=archive_blobs,
+        )
+        out_res: dict[str, Any] = {
             "tag": tag,
+            "cache_dir": tag_dir.name,
             "kit_root": kit_root,
-            "src_sha256": rec_src_sha,
-            "trust_source": rec["trust_source"],
+            "src_sha256": actual_arc_sha,
+            "trust_source": trust_src,
             "protocol_version": compat["protocol_version"],
+            "openwrt_base_sha256": compat["openwrt_base_sha256"],
         }
+        if include_verified_blobs:
+            out_res["verified_blobs"] = archive_blobs
+        return out_res
     except Exception:
         return None
 
@@ -539,14 +906,31 @@ def download_and_verify_kit_release(
                 f"远端 Release {tag} 低于当前内置安全基线版本 {min_tag}，拒绝降级（将继续使用内置脚本）。"
             )
 
+    pm = _get_patch_manager_mod()
+    if pm.resolve_patch_signing_pubkey(None) is not None:
+        raise RuntimeError("当前程序启用了发布者 Ed25519 公钥验签，拒绝安装未签名的源码归档。")
+
     src_name = f"f50pro-dualboot-kit-{tag}-src.tar.gz"
     # ALWAYS anchor expected_sha directly from GitHub BEFORE inspecting any local cache!
     src_url, expected_sha, trust_source = _resolve_trusted_source_digest(release_info, src_name, log_cb=log_cb)
 
-    with _cross_process_tag_lock(kit_store_dir, tag):
+    with _cross_process_store_lock(kit_store_dir):
+        eff_min = pm.effective_min_tag(kit_store_dir, min_tag)
+        if eff_min:
+            eff_sv = parse_semver(eff_min)
+            cur_sv = parse_semver(tag)
+            if eff_sv is not None and (cur_sv is None or cur_sv < eff_sv):
+                raise RuntimeError(f"远端 Release {tag} 低于持久化安全基线 {eff_min}，拒绝降级。")
+
         target_wrap = kit_store_dir / tag
-        cached = verify_cached_kit_tree(target_wrap, expected_src_sha256=expected_sha, min_tag=min_tag)
+        cached = verify_cached_kit_tree(
+            target_wrap,
+            expected_src_sha256=expected_sha,
+            min_tag=eff_min,
+            require_ed25519=False,
+        )
         if cached is not None:
+            pm.update_version_floor(kit_store_dir, tag)
             if log_cb:
                 log_cb(f"[OK] 本地可信缓存的 {tag} 脚本与官方摘要及协议完全一致，直接使用。")
             return {"status": "cached", **cached}
@@ -555,29 +939,39 @@ def download_and_verify_kit_release(
         stage_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         archive_part = kit_store_dir / f".{src_name}.{stage_id}.part"
         stage_dir = kit_store_dir / f".stage-{tag}-{stage_id}"
+        old_archive: Path | None = None
+        old_tmp: Path | None = None
+        arc_moved_aside = False
+        arc_swapped = False
+        dir_moved_aside = False
+        dir_swapped = False
 
         verified = False
         last_err: Exception | None = None
         try:
-            for cand in build_candidate_urls(src_url, mirror_prefix):
-                if log_cb:
-                    log_cb(f"下载 {tag} 刷机脚本包正文：{cand}")
-                try:
-                    data = _http_get_bytes(cand, timeout=90.0, max_bytes=MAX_ARCHIVE_BYTES)
-                    archive_part.write_bytes(data)
-                    actual_sha = sha256_file(archive_part)
-                    if actual_sha != expected_sha:
-                        archive_part.unlink(missing_ok=True)
-                        raise ValueError(
-                            f"SHA-256 校验不匹配（镜像文件可能已被篡改或损坏）：{actual_sha[:16]} != {expected_sha[:16]}"
-                        )
-                    verified = True
-                    break
-                except Exception as exc:
-                    last_err = exc
-                    archive_part.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(prefix="f50src_dl_") as dl_td:
+                dl_arc = Path(dl_td) / "download.tar.gz"
+                for cand in build_candidate_urls(src_url, mirror_prefix):
                     if log_cb:
-                        log_cb(f"[WARN] 下载/校验失败（自动回退备用地址）：{exc}")
+                        log_cb(f"下载 {tag} 刷机脚本包正文：{cand}")
+                    try:
+                        data = _http_get_bytes(cand, timeout=90.0, max_bytes=MAX_ARCHIVE_BYTES)
+                        dl_arc.write_bytes(data)
+                        actual_sha = hashlib.sha256(data).hexdigest()
+                        if actual_sha != expected_sha:
+                            dl_arc.unlink(missing_ok=True)
+                            raise ValueError(
+                                f"SHA-256 校验不匹配（镜像文件可能已被篡改或损坏）：{actual_sha[:16]} != {expected_sha[:16]}"
+                            )
+                        shutil.copy2(dl_arc, archive_part)
+                        verified = True
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        dl_arc.unlink(missing_ok=True)
+                        archive_part.unlink(missing_ok=True)
+                        if log_cb:
+                            log_cb(f"[WARN] 下载/校验失败（自动回退备用地址）：{exc}")
             if not verified:
                 raise RuntimeError(f"无法获取通过官方 SHA-256 校验的 {src_name}：{last_err}")
 
@@ -606,45 +1000,148 @@ def download_and_verify_kit_release(
             )
 
             final_archive = kit_store_dir / src_name
-            os.replace(archive_part, final_archive)
+            floor_p = kit_store_dir / "version_floor.json"
+            prev_floor_bytes = floor_p.read_bytes() if floor_p.is_file() and not _is_link_or_reparse(floor_p) else None
+            floor_mutated = False
+            try:
+                if final_archive.exists():
+                    old_archive = kit_store_dir / f".old-{src_name}.{stage_id}"
+                    os.replace(final_archive, old_archive)
+                    arc_moved_aside = True
+                os.replace(archive_part, final_archive)
+                arc_swapped = True
 
-            # Atomically swap staged directory into target_wrap
-            if target_wrap.exists():
-                old_tmp = kit_store_dir / f".old-{tag}-{stage_id}"
-                os.replace(target_wrap, old_tmp)
-                try:
-                    os.replace(stage_dir, target_wrap)
-                except Exception:
-                    os.replace(old_tmp, target_wrap)
-                    raise
-                shutil.rmtree(old_tmp, ignore_errors=True)
-            else:
+                if target_wrap.exists():
+                    old_tmp = kit_store_dir / f".old-{tag}-{stage_id}"
+                    os.replace(target_wrap, old_tmp)
+                    dir_moved_aside = True
                 os.replace(stage_dir, target_wrap)
+                dir_swapped = True
 
-            final_check = verify_cached_kit_tree(target_wrap, expected_src_sha256=expected_sha, min_tag=min_tag)
-            if final_check is None:
-                raise RuntimeError(f"落盘后复核 {tag} 缓存完整性或协议兼容性失败。")
-            return {"status": "downloaded", **final_check}
+                final_check = verify_cached_kit_tree(
+                    target_wrap,
+                    expected_src_sha256=expected_sha,
+                    min_tag=eff_min,
+                    require_ed25519=False,
+                )
+                if final_check is None:
+                    raise RuntimeError(f"落盘后复核 {tag} 缓存完整性或协议兼容性失败。")
+                floor_mutated = True
+                pm.update_version_floor(kit_store_dir, tag)
+                if old_archive is not None:
+                    old_archive.unlink(missing_ok=True)
+                if old_tmp is not None:
+                    shutil.rmtree(old_tmp, ignore_errors=True)
+                return {"status": "downloaded", **final_check}
+            except Exception as orig_exc:
+                rb_errors: list[str] = []
+                if floor_mutated:
+                    try:
+                        if prev_floor_bytes is None:
+                            if not _is_link_or_reparse(floor_p):
+                                floor_p.unlink(missing_ok=True)
+                        else:
+                            tmp_fl = floor_p.with_name(f".{floor_p.name}.{stage_id}.rb")
+                            tmp_fl.write_bytes(prev_floor_bytes)
+                            os.replace(tmp_fl, floor_p)
+                    except Exception as rbe:
+                        rb_errors.append(f"version_floor restore: {rbe}")
+                try:
+                    if dir_swapped and target_wrap.exists():
+                        shutil.rmtree(target_wrap)
+                    if dir_moved_aside and old_tmp is not None and old_tmp.exists():
+                        os.replace(old_tmp, target_wrap)
+                    if arc_swapped and not arc_moved_aside:
+                        final_archive.unlink(missing_ok=True)
+                    if arc_moved_aside and old_archive is not None and old_archive.exists():
+                        os.replace(old_archive, final_archive)
+                except Exception as rbe:
+                    rb_errors.append(f"file swap restore: {rbe}")
+                if rb_errors:
+                    raise RuntimeError(f"缓存更新失败 ({orig_exc})，且回滚恢复异常 ({'; '.join(rb_errors)})") from orig_exc
+                raise
         finally:
             archive_part.unlink(missing_ok=True)
             if stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
 
 
-def resolve_kit_version(kit_root: Path) -> str:
-    """Read human-friendly version label from a local or cached kit directory."""
-    for candidate_dir in (kit_root, kit_root.parent):
-        marker = candidate_dir / ".kit_verified.json"
-        if marker.is_file():
+def _read_guide_text_verified(kit_root: Path, guide: Path) -> str | None:
+    """Read docs/beginner-guide.md via verified RAM bytes when inside an authenticated frozen/patched runtime."""
+    is_frozen = bool(getattr(sys, "frozen", False))
+    rt_root = getattr(sys, "_f50_verified_runtime_root", None)
+    rt_blobs = getattr(sys, "_f50_verified_runtime_blobs", None)
+    roots: list[tuple[Any, Any]] = []
+    if rt_root is not None:
+        roots.append((rt_root, rt_blobs))
+    if is_frozen:
+        roots.append((getattr(sys, "_f50_verified_bundled_root", None), getattr(sys, "_f50_verified_bundled_blobs", None)))
+
+    g_norm = os.path.normpath(os.path.abspath(os.fspath(guide)))
+    g_cmp = os.path.normcase(g_norm)
+    allow_disk_resolve = not (is_frozen or rt_root is not None)
+    for root, blobs in roots:
+        if root is None:
+            continue
+        r_norm = os.path.normpath(os.path.abspath(os.fspath(root)))
+        r_cmp = os.path.normcase(r_norm)
+        prefix = r_cmp if r_cmp.endswith(os.sep) else (r_cmp + os.sep)
+        matched = False
+        rel = ""
+        if g_cmp != r_cmp and g_cmp.startswith(prefix):
+            rel = g_norm[len(r_norm) :].lstrip("\\/").replace("\\", "/")
+            if rel and rel != ".":
+                matched = True
+        if not matched and allow_disk_resolve:
             try:
-                return str(json.loads(marker.read_text(encoding="utf-8")).get("tag") or "local")
+                rel_res = guide.resolve().relative_to(Path(root).resolve()).as_posix()
+                if rel_res and rel_res != ".":
+                    rel = rel_res
+                    matched = True
+            except ValueError:
+                pass
+        if matched:
+            if not isinstance(blobs, dict) or rel not in blobs:
+                raise RuntimeError(f"Missing verified guide blob in authenticated runtime: {rel}")
+            return blobs[rel].decode("utf-8", errors="ignore")
+
+    if is_frozen:
+        raise RuntimeError(f"Refusing unauthenticated guide read outside verified RAM store: {guide}")
+
+    if guide.is_file() and not _is_link_or_reparse(guide):
+        return guide.read_text(encoding="utf-8", errors="ignore")
+    return None
+
+
+def resolve_kit_version(kit_root: Path, *, prefer_cache_marker: bool = False) -> str:
+    """Read version label; bundled roots anchor on sealed `docs/beginner-guide.md` before any cache marker."""
+    guide = kit_root / "docs" / "beginner-guide.md"
+    if not prefer_cache_marker:
+        guide_txt = _read_guide_text_verified(kit_root, guide)
+        if guide_txt:
+            m = re.search(
+                r"f50pro-dualboot-kit\s+(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))",
+                guide_txt,
+            )
+            if m:
+                return m.group(1)
+
+    search_dirs = (kit_root, kit_root.parent) if prefer_cache_marker else (kit_root,)
+    for candidate_dir in search_dirs:
+        marker = candidate_dir / ".kit_verified.json"
+        if marker.is_file() and not _is_link_or_reparse(marker):
+            try:
+                tag = str(json.loads(marker.read_text(encoding="utf-8")).get("tag") or "").strip()
+                if _TAG_RE.match(tag):
+                    return tag
             except Exception:
                 pass
-    guide = kit_root / "docs" / "beginner-guide.md"
-    if guide.is_file():
+
+    guide_txt = _read_guide_text_verified(kit_root, guide)
+    if guide_txt:
         m = re.search(
-            r"f50pro-dualboot-kit\s+(v[0-9]+\.[0-9]+\.[0-9]+)",
-            guide.read_text(encoding="utf-8", errors="ignore"),
+            r"f50pro-dualboot-kit\s+(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))",
+            guide_txt,
         )
         if m:
             return m.group(1)

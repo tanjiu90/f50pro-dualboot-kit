@@ -1,4 +1,4 @@
-"""Unified CLI and one-click turnkey entrypoint for ZTE F50 Pro (B15 & B28) dual-boot provisioning."""
+"""Unified CLI and one-click turnkey entrypoint for ZTE F50 Pro (MU3356: B15 / B16 / B28) dual-boot provisioning."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,7 @@ from common import (
     AuthContext,
     detect_host_platform,
     read_json,
+    read_verified_json,
     resolve_auth_context,
     resolve_tool,
     write_json,
@@ -35,7 +36,11 @@ from flash_images import execute_flash, execute_rollback_a
 from host_network import audit_default_routes
 from inspect_backup import inspect_backup_dir
 from provision_android import provision_android
-from provision_openwrt import VALID_USB_NET_MODES, provision_openwrt
+from provision_openwrt import (
+    VALID_USB_NET_MODES,
+    _assert_openwrt_updater_pubkey_ready,
+    provision_openwrt,
+)
 from verify_e2e import verify_environment
 
 # Worker protocol version checked by the Windows GUI updater before activating a downloaded kit.
@@ -383,6 +388,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         profile=args.profile,
         adb_pubkey=args.adb_pubkey,
     )
+    if PROFILES[args.profile]["openwrt"] and not getattr(args, "skip_openwrt_updater", False):
+        _assert_openwrt_updater_pubkey_ready()
     steps: dict[str, Any] = {
         "mode": "live_execute",
         "fetch_assets": fetch_res,
@@ -588,6 +595,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             auth_context=pre_auth_ctx,
             credentials_file=cred_file,
             plan_path=out_dir / "flash_plan.json",
+            skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
         )
         steps["device_mutations"].append("provision_openwrt_ssh")
         if not args.no_host_isolate:
@@ -762,6 +770,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--zonename", default="Asia/Shanghai")
     p_ow.add_argument("--timezone", default="CST-8")
     p_ow.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
+    p_ow.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
 
     p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on Android _a")
     p_an.add_argument("--plan", type=Path, required=True)
@@ -821,6 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
     p_au.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_au.add_argument("--execute", action="store_true")
+    p_au.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     p_au.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_au.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     return parser
@@ -862,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.strict and not out["ready"]:
             exit_code = 1
     elif cmd == "fetch-assets":
-        manifest = read_json(MANIFEST_PATH)
+        manifest = read_verified_json(MANIFEST_PATH)
         if args.list_packs:
             out = {
                 "release_tag": manifest["release_tag"],
@@ -989,6 +999,7 @@ def main(argv: list[str] | None = None) -> int:
             target_iface=args.target_iface,
             plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
             credentials_file=_rel(args.credentials_file) if getattr(args, "credentials_file", None) else None,
+            skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
         )
     elif cmd == "provision-android":
         plan_path = _rel(args.plan)

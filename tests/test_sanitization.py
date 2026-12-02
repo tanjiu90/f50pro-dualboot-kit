@@ -11,6 +11,7 @@ from common import MANIFEST_PATH, REPO_ROOT, sha256_file
 
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_header", re.compile(r"BEGIN (?:RSA|EC|DSA|OPENSSH|PGP|PRIVATE) KEY")),
+    ("raw_ed25519_private_hex", re.compile(r'"private_hex"\s*:\s*"[0-9a-fA-F]{64}"')),
     (
         "github_or_cloud_token",
         re.compile(
@@ -55,6 +56,7 @@ FORBIDDEN_TRACKED_FILENAMES: frozenset[str] = frozenset(
         "android-ttyd-credentials.json",
         "adbkey",
         "adbkey.pub",
+        "ed25519.key.json",
     }
 )
 

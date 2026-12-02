@@ -4,13 +4,18 @@ from __future__ import annotations
 import ctypes
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -24,6 +29,13 @@ def _no_window_kwargs() -> dict[str, Any]:
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {}
+
+
+def _popen_process_group_kwargs() -> dict[str, Any]:
+    """Ensure child subprocesses spawn in an isolated process group on POSIX or CREATE_NO_WINDOW on Windows."""
+    if sys.platform == "win32":
+        return _no_window_kwargs()
+    return {"start_new_session": True}
 
 
 def is_windows_admin() -> bool:
@@ -94,10 +106,75 @@ def check_native_tool_path_compat(path: Path) -> dict[str, Any]:
     return {"ok": True, "path": raw}
 
 
+def _windows_system_dir() -> Path:
+    """Resolve the genuine Windows System32 directory via kernel32!GetSystemDirectoryW."""
+    if sys.platform != "win32":
+        raise RuntimeError("windows_system_exe called on non-Windows host")
+    for mod_name in ("scripts.common", "common"):
+        try:
+            mod = __import__(mod_name, fromlist=["windows_system_dir"])
+            fn = getattr(mod, "windows_system_dir", None)
+            if callable(fn):
+                return fn()
+        except ImportError:
+            continue
+    import ctypes.wintypes as wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+    cap = 260
+    while True:
+        buf = ctypes.create_unicode_buffer(cap)
+        n = kernel32.GetSystemDirectoryW(buf, cap)
+        if n == 0:
+            raise OSError(ctypes.get_last_error(), "GetSystemDirectoryW failed")
+        if n < cap:
+            sys_dir = Path(buf.value)
+            break
+        cap = int(n) + 1
+    if not sys_dir.is_absolute() or _is_link_or_reparse(sys_dir) or not sys_dir.is_dir():
+        raise RuntimeError(f"Unsafe or invalid Windows system directory: {sys_dir}")
+    return sys_dir
+
+
+def _windows_system_exe(rel_exe: str) -> str:
+    """Resolve a Windows system executable strictly inside System32 (never PATH/CWD/app-dir bare names)."""
+    if sys.platform != "win32":
+        raise RuntimeError("windows_system_exe called on non-Windows host")
+    for mod_name in ("scripts.common", "common"):
+        try:
+            mod = __import__(mod_name, fromlist=["windows_system_exe"])
+            fn = getattr(mod, "windows_system_exe", None)
+            if callable(fn):
+                return fn(rel_exe)
+        except ImportError:
+            continue
+    raw = str(rel_exe or "").strip()
+    if not raw or "\x00" in raw or any(ord(c) < 32 for c in raw):
+        raise ValueError(f"Invalid system executable relative path: {rel_exe!r}")
+    if raw.startswith(("/", "\\")) or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError(f"Expected relative path under System32, got: {rel_exe!r}")
+    parts = [p for p in raw.replace("/", "\\").split("\\") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe system executable relative path: {rel_exe!r}")
+    sys_dir = _windows_system_dir()
+    cur = sys_dir
+    for part in parts[:-1]:
+        cur = cur / part
+        if _is_link_or_reparse(cur) or not cur.is_dir():
+            raise RuntimeError(f"Unsafe System32 subdirectory component: {cur}")
+    cand = cur / parts[-1]
+    if _is_link_or_reparse(cand) or not cand.is_file():
+        raise FileNotFoundError(f"Trusted Windows system executable missing or unsafe: {cand}")
+    return str(cand)
+
+
 def _run_powershell(script: str, *, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
     wrapped = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script
+    ps_exe = _windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
     return subprocess.run(
-        ["powershell", "-NoProfile", "-Command", wrapped],
+        [ps_exe, "-NoProfile", "-Command", wrapped],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -108,6 +185,11 @@ def _run_powershell(script: str, *, timeout: float = 15.0) -> subprocess.Complet
 
 
 def _default_windows_inf_dir() -> Path:
+    if sys.platform == "win32":
+        try:
+            return _windows_system_dir().parent / "INF"
+        except Exception:
+            pass
     return Path(os.environ.get("WINDIR") or r"C:\Windows") / "INF"
 
 
@@ -173,8 +255,9 @@ def inspect_unisoc_drivers() -> dict[str, Any]:
     if sys.platform != "win32":
         return {"installed": True, "has_4d00_winusb": True, "has_4d03_winusb": True, "winusb_infs": [], "conflicting_serial_infs": []}
     try:
+        pnputil_exe = _windows_system_exe("pnputil.exe")
         res = subprocess.run(
-            ["pnputil", "/enum-drivers"],
+            [pnputil_exe, "/enum-drivers"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -194,12 +277,79 @@ def inspect_unisoc_drivers() -> dict[str, Any]:
         }
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
+def _read_verified_manifest_bytes(path: Path) -> bytes:
+    """Read manifest bytes via verified RAM store when inside an authenticated runtime/frozen bundle."""
+    for mod_name in ("scripts.common", "common"):
+        try:
+            mod = __import__(mod_name, fromlist=["read_verified_asset_bytes"])
+            fn = getattr(mod, "read_verified_asset_bytes", None)
+            if callable(fn):
+                return fn(path)
+        except ImportError:
+            continue
+    if getattr(sys, "frozen", False) or getattr(sys, "_f50_verified_runtime_root", None) is not None:
+        raise RuntimeError("安全拦截：已认证/冻结运行环境下缺少已认证清单读取器。")
+    return path.read_bytes()
+
+
 def _sha256_path(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         while chunk := fh.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _open_verified_win64_zip_spool(
+    manifest_path: Path,
+    cache_dir: Path,
+) -> tuple[tempfile.SpooledTemporaryFile[bytes] | None, str, str]:
+    """Read manifest safely and spool SHA-256-verified host-tools-win64.zip once (zero check/use reopen race)."""
+    try:
+        manifest_raw = _read_verified_manifest_bytes(manifest_path)
+    except FileNotFoundError:
+        return None, "", f"缺少官方资产校验清单：{manifest_path}"
+    except Exception as exc:
+        return None, "", f"读取官方资产清单失败：{exc}"
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+        pack = (manifest.get("packs") or {}).get("host_tools_win64") or {}
+        fname = str(pack.get("filename") or "")
+        exp_zip_sha = str(pack.get("sha256") or "").lower()
+    except Exception as exc:
+        return None, "", f"读取官方资产清单失败：{exc}"
+    if not fname or len(exp_zip_sha) != 64:
+        return None, "", "官方资产清单缺少 host_tools_win64 有效 SHA-256"
+
+    arc_cands = [cache_dir / fname, manifest_path.parents[1] / "dist" / f"release-{manifest.get('release_tag', '')}" / fname]
+    for cand in arc_cands:
+        if _is_link_or_reparse(cand) or not cand.is_file():
+            continue
+        spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+        try:
+            h = hashlib.sha256()
+            with cand.open("rb") as fh:
+                while chunk := fh.read(1 << 20):
+                    h.update(chunk)
+                    spool.write(chunk)
+            if h.hexdigest().lower() == exp_zip_sha:
+                spool.seek(0)
+                return spool, exp_zip_sha, ""
+            spool.close()
+        except Exception:
+            spool.close()
+    return None, "", f"未找到通过官方 SHA-256 校验的 {fname}，拒绝执行未认证的本地工具。"
 
 
 def verify_win64_driver_installer_integrity(
@@ -209,45 +359,98 @@ def verify_win64_driver_installer_integrity(
     cache_dir: Path,
 ) -> dict[str, Any]:
     """Bind qmk_driver_installer.exe and unisoc_drivers.txt byte-for-byte to the manifest-verified host-tools-win64.zip."""
-    if not manifest_path.is_file():
-        return {"ok": False, "error": f"缺少官方资产校验清单：{manifest_path}"}
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        pack = (manifest.get("packs") or {}).get("host_tools_win64") or {}
-        fname = str(pack.get("filename") or "")
-        exp_zip_sha = str(pack.get("sha256") or "").lower()
-    except Exception as exc:
-        return {"ok": False, "error": f"读取官方资产清单失败：{exc}"}
-    if not fname or len(exp_zip_sha) != 64:
-        return {"ok": False, "error": "官方资产清单缺少 host_tools_win64 有效 SHA-256"}
-
-    arc_cands = [cache_dir / fname, manifest_path.parents[1] / "dist" / f"release-{manifest.get('release_tag', '')}" / fname]
-    arc: Path | None = None
-    for cand in arc_cands:
-        if cand.is_file() and _sha256_path(cand) == exp_zip_sha:
-            arc = cand
-            break
-    if arc is None:
-        return {"ok": False, "error": f"未找到通过官方 SHA-256 校验的 {fname}，拒绝执行未认证的本地驱动安装程序。"}
-
-    qmk_dir = tools_dir / "host-tools-win64" / "qmk_driver_installer"
-    installer = qmk_dir / "qmk_driver_installer.exe"
-    drv_list = qmk_dir / "unisoc_drivers.txt"
-    if not installer.is_file() or not drv_list.is_file():
-        return {"ok": False, "error": "驱动安装器或 unisoc_drivers.txt 缺失，请重新拉取并解压 host-tools-win64。"}
+    spool, exp_zip_sha, err = _open_verified_win64_zip_spool(manifest_path, cache_dir)
+    if spool is None:
+        return {"ok": False, "error": err or "未找到通过官方 SHA-256 校验的 host-tools-win64 压缩包，拒绝执行未认证的本地驱动安装程序。"}
 
     try:
-        with zipfile.ZipFile(arc) as zf:
-            exp_exe = hashlib.sha256(zf.read("qmk_driver_installer/qmk_driver_installer.exe")).hexdigest()
-            exp_txt = hashlib.sha256(zf.read("qmk_driver_installer/unisoc_drivers.txt")).hexdigest()
-    except Exception as exc:
-        return {"ok": False, "error": f"读取已认证压缩包成员失败：{exc}"}
+        pack_dir = tools_dir / "host-tools-win64"
+        qmk_dir = pack_dir / "qmk_driver_installer"
+        installer = qmk_dir / "qmk_driver_installer.exe"
+        drv_list = qmk_dir / "unisoc_drivers.txt"
+        for p in (pack_dir, qmk_dir, installer, drv_list):
+            if _is_link_or_reparse(p):
+                return {"ok": False, "error": f"安全拦截：检测到符号链接或重解析点 ({p.name})，拒绝执行！"}
+        if not installer.is_file() or not drv_list.is_file():
+            return {"ok": False, "error": "驱动安装器或 unisoc_drivers.txt 缺失，请重新拉取并解压 host-tools-win64。"}
 
-    if _sha256_path(installer) != exp_exe:
-        return {"ok": False, "error": "安全拦截：qmk_driver_installer.exe 与官方认证压缩包哈希不一致，已拒绝提权运行！"}
-    if _sha256_path(drv_list) != exp_txt:
-        return {"ok": False, "error": "安全拦截：unisoc_drivers.txt 与官方认证压缩包哈希不一致，已拒绝运行！"}
-    return {"ok": True, "archive_sha256": exp_zip_sha, "installer_sha256": exp_exe}
+        try:
+            spool.seek(0)
+            with zipfile.ZipFile(spool) as zf:
+                exp_exe = hashlib.sha256(zf.read("qmk_driver_installer/qmk_driver_installer.exe")).hexdigest()
+                exp_txt = hashlib.sha256(zf.read("qmk_driver_installer/unisoc_drivers.txt")).hexdigest()
+        except Exception as exc:
+            return {"ok": False, "error": f"读取已认证压缩包成员失败：{exc}"}
+
+        if _sha256_path(installer) != exp_exe:
+            return {"ok": False, "error": "安全拦截：qmk_driver_installer.exe 与官方认证压缩包哈希不一致，已拒绝提权运行！"}
+        if _sha256_path(drv_list) != exp_txt:
+            return {"ok": False, "error": "安全拦截：unisoc_drivers.txt 与官方认证压缩包哈希不一致，已拒绝运行！"}
+        return {"ok": True, "archive_sha256": exp_zip_sha, "installer_sha256": exp_exe}
+    finally:
+        spool.close()
+
+
+def verify_win64_adb_integrity(
+    tools_dir: Path,
+    *,
+    manifest_path: Path,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """Bind platform-tools/adb.exe and companion DLLs byte-for-byte to manifest-verified host-tools-win64.zip."""
+    spool, exp_zip_sha, err = _open_verified_win64_zip_spool(manifest_path, cache_dir)
+    if spool is None:
+        return {"ok": False, "error": err}
+    try:
+        pack_dir = tools_dir / "host-tools-win64"
+        pt_dir = pack_dir / "platform-tools"
+        adb_exe = pt_dir / "adb.exe"
+        for p in (pack_dir, pt_dir, adb_exe):
+            if _is_link_or_reparse(p):
+                return {"ok": False, "error": f"安全拦截：检测到 platform-tools 符号链接或重解析点 ({p.name})，拒绝执行 adb.exe！"}
+        if not adb_exe.is_file():
+            return {"ok": False, "error": "未找到 adb.exe，请先拉取并校验 Windows 工具包。"}
+
+        expected_pt: dict[str, str] = {}
+        try:
+            spool.seek(0)
+            with zipfile.ZipFile(spool) as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = Path(info.filename).as_posix().lstrip("./")
+                    if rel.startswith("platform-tools/"):
+                        expected_pt[rel] = hashlib.sha256(zf.read(info)).hexdigest()
+        except Exception as exc:
+            return {"ok": False, "error": f"读取已认证 platform-tools 成员失败：{exc}"}
+
+        if "platform-tools/adb.exe" not in expected_pt:
+            return {"ok": False, "error": "官方认证压缩包缺少 platform-tools/adb.exe，拒绝运行。"}
+
+        actual_pt: set[str] = set()
+        for p in pt_dir.rglob("*"):
+            if _is_link_or_reparse(p):
+                return {"ok": False, "error": f"安全拦截：platform-tools 目录包含非法符号链接 ({p.name})！"}
+            if p.is_file():
+                actual_pt.add(f"platform-tools/{p.relative_to(pt_dir).as_posix()}")
+
+        if actual_pt != set(expected_pt.keys()):
+            return {"ok": False, "error": "安全拦截：platform-tools 文件集合与官方认证压缩包不一致，拒绝提权执行 adb.exe！"}
+
+        for rel, exp_sha in expected_pt.items():
+            cand = pack_dir / rel
+            if _is_link_or_reparse(cand) or not cand.is_file():
+                return {"ok": False, "error": f"安全拦截：缺少或非法文件 {rel}。"}
+            if _sha256_path(cand) != exp_sha:
+                return {"ok": False, "error": f"安全拦截：{rel} 与官方认证压缩包哈希不一致，已拒绝执行 adb.exe！"}
+
+        return {
+            "ok": True,
+            "archive_sha256": exp_zip_sha,
+            "adb_sha256": expected_pt["platform-tools/adb.exe"],
+        }
+    finally:
+        spool.close()
 
 
 def evaluate_driver_install_result(
@@ -295,14 +498,214 @@ def evaluate_driver_install_result(
     return {"ok": ok, "reason": reason}
 
 
+_PROC_JOB_LOCK = threading.Lock()
+_PROC_JOB_HANDLES: dict[int, list[Any]] = {}  # id(proc) -> [job_handle, terminated_once, pid]
+
+
+def _attach_windows_job_object(pid: Any) -> int | None:
+    """Attach a Win32 Job Object to `pid` (best-effort) so timeout/close kills parent and descendants in kernel."""
+    if sys.platform != "win32" or type(pid) is not int or pid <= 0:
+        return None
+    import ctypes.wintypes as wintypes
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    h_job = None
+    h_proc = None
+    assigned = False
+    try:
+        h_job = kernel32.CreateJobObjectW(None, None)
+        if not h_job or h_job == -1:
+            h_job = None
+            return None
+        ext_info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        ext_info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(h_job, 9, ctypes.byref(ext_info), ctypes.sizeof(ext_info))
+        h_proc = kernel32.OpenProcess(0x0101, False, pid)
+        if not h_proc or h_proc == -1:
+            h_proc = None
+            return None
+        if not kernel32.AssignProcessToJobObject(h_job, h_proc):
+            return None
+        assigned = True
+        return int(h_job)
+    except Exception:
+        return None
+    finally:
+        if h_proc and h_proc != -1:
+            try:
+                kernel32.CloseHandle(h_proc)
+            except Exception:
+                pass
+        if h_job and h_job != -1 and not assigned:
+            try:
+                kernel32.CloseHandle(h_job)
+            except Exception:
+                pass
+
+
+def _terminate_windows_job_object(job_handle: int | None) -> bool:
+    """Terminate all processes inside `job_handle`; return True iff the kernel accepted termination."""
+    if sys.platform != "win32" or not job_handle:
+        return False
+    import ctypes.wintypes as wintypes
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        return bool(kernel32.TerminateJobObject(job_handle, 1))
+    except Exception:
+        return False
+
+
+def _close_windows_job_object(job_handle: int | None) -> None:
+    """Close a Win32 Job Object handle safely."""
+    if sys.platform != "win32" or not job_handle:
+        return
+    import ctypes.wintypes as wintypes
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(job_handle)
+    except Exception:
+        pass
+
+
+def _register_windows_job_object(proc: Any) -> None:
+    """Attach and register a Win32 Job Object handle keyed by `id(proc)`."""
+    pid = getattr(proc, "pid", None)
+    jh = _attach_windows_job_object(pid)
+    if not jh:
+        return
+    stale_jh: int | None = None
+    stored = False
+    try:
+        with _PROC_JOB_LOCK:
+            prev = _PROC_JOB_HANDLES.get(id(proc))
+            if prev is not None and prev[0] != jh:
+                stale_jh = prev[0]
+            _PROC_JOB_HANDLES[id(proc)] = [jh, False, pid]
+            stored = True
+    except BaseException:
+        if not stored:
+            _close_windows_job_object(jh)
+        raise
+    finally:
+        if stale_jh:
+            _close_windows_job_object(stale_jh)
+
+
+def _unregister_windows_job_object(proc: Any) -> None:
+    """Unregister and close any Win32 Job Object handle associated with `proc`."""
+    with _PROC_JOB_LOCK:
+        entry = _PROC_JOB_HANDLES.pop(id(proc), None)
+    if entry and entry[0]:
+        _close_windows_job_object(entry[0])
+
+
+def _kill_process_tree(proc: Any) -> None:
+    """Best-effort terminate a child process and all descendants without blocking on synchronous pipe close."""
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32":
+        job_killed = False
+        with _PROC_JOB_LOCK:
+            entry = _PROC_JOB_HANDLES.get(id(proc))
+            if entry is not None and entry[2] == pid and not entry[1]:
+                job_killed = _terminate_windows_job_object(entry[0])
+                if job_killed:
+                    entry[1] = True
+        if not job_killed and isinstance(pid, int) and pid > 0:
+            try:
+                taskkill_exe = _windows_system_exe("taskkill.exe")
+                if taskkill_exe:
+                    subprocess.run(
+                        [taskkill_exe, "/PID", str(pid), "/T", "/F"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=5.0,
+                        **_no_window_kwargs(),
+                    )
+            except Exception:
+                pass
+    elif isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=0.2)
+            except Exception:
+                pass
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def install_unisoc_winusb_drivers(
     tools_dir: Path,
     *,
     manifest_path: Path | None = None,
     cache_dir: Path | None = None,
     log_cb: Callable[[str], None] | None = None,
+    on_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    timeout_sec: float = 150.0,
 ) -> dict[str, Any]:
-    """Authenticate qmk_driver_installer.exe against manifest zip, run `--force --all`, and strictly verify Driver Store + live binding."""
+    """Authenticate qmk_driver_installer.exe against manifest zip, stream `--force --all`, and strictly verify Driver Store + live binding."""
     qmk_dir = tools_dir / "host-tools-win64" / "qmk_driver_installer"
     installer = qmk_dir / "qmk_driver_installer.exe"
     drv_list = qmk_dir / "unisoc_drivers.txt"
@@ -328,30 +731,116 @@ def install_unisoc_winusb_drivers(
         }
     cmd = [str(installer), "--force", "--all", str(drv_list)]
     if log_cb:
-        log_cb("正在以 --force --all 离线预装展锐 WinUSB 驱动（1782:4D00 / 1782:4D03）...")
+        log_cb("正在以 --force --all 离线预装展锐 WinUSB 驱动（1782:4D00 / 1782:4D03），若系统弹出安全确认框请点「安装」...")
+    out_lines: list[str] = []
+    out_lock = threading.Lock()
+    timed_out = threading.Event()
+    proc: subprocess.Popen[str] | None = None
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=150.0,
-            **_no_window_kwargs(),
+            **_popen_process_group_kwargs(),
         )
-    except subprocess.TimeoutExpired:
+    except OSError as exc:
+        return {"ok": False, "error": f"启动驱动安装器失败：{exc}", "output": ""}
+
+    kill_lock = threading.Lock()
+    killed_tree = False
+    proc_done = False
+
+    def _kill_once(*, from_watchdog: bool = False, retry: bool = False) -> None:
+        nonlocal killed_tree
+        with kill_lock:
+            if proc_done:
+                return
+            if from_watchdog:
+                timed_out.set()
+            if killed_tree and not retry:
+                return
+            killed_tree = True
+            _kill_process_tree(proc)
+
+    reader_thread: threading.Thread | None = None
+    timer: threading.Timer | None = None
+    rc = -1
+    try:
+        _register_windows_job_object(proc)
+        if on_proc is not None:
+            on_proc(proc)
+
+        def _drain_stdout() -> None:
+            if proc is None or proc.stdout is None:
+                return
+            try:
+                for raw in proc.stdout:
+                    line = raw.rstrip("\r\n")
+                    with out_lock:
+                        out_lines.append(line)
+                    if log_cb and line:
+                        log_cb(f"  [driver] {line}")
+            except Exception:
+                pass
+
+        def _watchdog() -> None:
+            _kill_once(from_watchdog=True)
+
+        if proc.stdout is not None:
+            reader_thread = threading.Thread(target=_drain_stdout, daemon=True)
+            reader_thread.start()
+
+        timer = threading.Timer(timeout_sec, _watchdog)
+        timer.daemon = True
+        timer.start()
+
+        try:
+            rc = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out.set()
+            _kill_once()
+            try:
+                rc = proc.wait(timeout=2.0)
+            except Exception:
+                rc = -1
+
+        if reader_thread is not None:
+            reader_thread.join(timeout=1.0)
+            if reader_thread.is_alive():
+                _kill_once(retry=True)
+                reader_thread.join(timeout=0.5)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        with kill_lock:
+            proc_done = True
+        try:
+            _unregister_windows_job_object(proc)
+        finally:
+            if proc.stdout is not None and (reader_thread is None or not reader_thread.is_alive()):
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if on_proc is not None:
+                on_proc(None)
+
+    with out_lock:
+        combined = "\n".join(out_lines).strip()
+    if timed_out.is_set():
         return {
             "ok": False,
-            "error": "驱动安装超时（150 秒），请检查是否被系统驱动安全确认弹窗阻塞在后台。",
+            "error": f"驱动安装超时（{int(timeout_sec)} 秒），请检查是否被系统驱动安全确认弹窗阻塞在后台。",
+            "output": combined,
         }
-    combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-    if log_cb and combined:
-        for line in combined.splitlines():
-            log_cb(f"  [driver] {line}")
     post_check = inspect_unisoc_drivers()
     live_usb = detect_usb_device_state(probe_network=False)
     verdict = evaluate_driver_install_result(
-        returncode=res.returncode,
+        returncode=rc,
         output=combined,
         driver_store=post_check,
         live_usb=live_usb,
@@ -359,7 +848,7 @@ def install_unisoc_winusb_drivers(
     return {
         "ok": verdict["ok"],
         "error": verdict["reason"],
-        "returncode": res.returncode,
+        "returncode": rc,
         "output": combined,
         "driver_store": post_check,
         "live_usb": live_usb,
@@ -387,9 +876,18 @@ def _sanitize_webui_identity(raw: dict[str, Any] | None) -> dict[str, str] | Non
 
 
 def _import_brom_webui_helpers():
-    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
+    has_mem_finder = any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path)
+    is_frozen = bool(getattr(sys, "frozen", False))
+    has_rt_root = getattr(sys, "_f50_verified_runtime_root", None) is not None
+    if is_frozen and not has_mem_finder:
+        raise RuntimeError("Refusing unauthenticated scripts import in frozen mode without verified memory finder.")
+    if has_rt_root and not has_mem_finder:
+        raise RuntimeError("Refusing unauthenticated scripts import under verified runtime root without memory finder.")
+    if not (has_mem_finder or is_frozen or has_rt_root):
+        diag_path = Path(__file__).resolve()
+        scripts_dir = diag_path.parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
     from brom_backup import (
         candidate_explicit_webui_urls,
         discover_zte_webui_host,
@@ -740,16 +1238,31 @@ def detect_usb_device_state(*, probe_network: bool = True, webui_host: str = "au
     return parse_pnp_usb_devices(devices, webui_info=webui_info, openwrt_ssh_open=openwrt_ssh_open, query_ok=query_ok)
 
 
-def ensure_adb_pubkey(tools_dir: Path) -> dict[str, Any]:
-    """Ensure ~/.android/adbkey.pub exists (auto-generates via bundled adb.exe if absent)."""
+def ensure_adb_pubkey(
+    tools_dir: Path,
+    *,
+    manifest_path: Path | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure ~/.android/adbkey.pub exists (auto-generates via integrity-verified bundled adb.exe if absent)."""
     pub = Path.home() / ".android" / "adbkey.pub"
+    if _is_link_or_reparse(pub.parent) or _is_link_or_reparse(pub):
+        return {"ok": False, "error": "安全拦截：~/.android 目录或 adbkey.pub 为符号链接。"}
     if pub.is_file():
         return {"ok": True, "created": False, "path": str(pub)}
+
     adb = tools_dir / "host-tools-win64" / "platform-tools" / "adb.exe"
-    if not adb.is_file():
-        found = shutil.which("adb")
-        adb = Path(found) if found else adb
-    if not adb.is_file():
+    if manifest_path is not None and cache_dir is not None:
+        integrity = verify_win64_adb_integrity(
+            tools_dir, manifest_path=manifest_path, cache_dir=cache_dir
+        )
+        if not integrity.get("ok"):
+            return {"ok": False, "error": str(integrity.get("error"))}
+    else:
+        if _is_link_or_reparse(adb) or not adb.is_file():
+            found = shutil.which("adb")
+            adb = Path(found) if found else adb
+    if _is_link_or_reparse(adb) or not adb.is_file():
         return {"ok": False, "error": "未找到 adb.exe，请先下载 Windows 工具包。"}
     pub.parent.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
@@ -788,8 +1301,9 @@ def repair_usb_network_via_worker(
     notes: list[str] = []
     if sys.platform == "win32":
         try:
+            pnputil_exe = _windows_system_exe("pnputil.exe")
             r = subprocess.run(
-                ["pnputil", "/scan-devices"],
+                [pnputil_exe, "/scan-devices"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1139,7 +1653,7 @@ def sanitize_diagnostic_text(
 
 _TYPED_EVENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("DRIVER_VERIFIED", re.compile(r"WinUSB 驱动.*(已就绪|已入库|预装并复核|复核通过)", re.I)),
-    ("BACKUP_COMPLETED", re.compile(r"原厂全量备份成功", re.I)),
+    ("BACKUP_COMPLETED", re.compile(r"(原厂全量备份成功|原厂分区备份已校验)", re.I)),
     ("DRY_RUN_APPROVED", re.compile(r"离线干跑预览通过", re.I)),
     ("FLASH_COMPLETED", re.compile(r"一键刷机、自动配网与端到端验收全部通过", re.I)),
     ("ROLLBACK_RESET_SENT", re.compile(r"发送重启指令", re.I)),

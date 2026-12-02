@@ -883,7 +883,7 @@ def main() -> int:
     parser.add_argument("--usb-dev", help="Explicit Termux OTG /dev/bus/usb/XXX/YYY path for --spd-mode termux-usb")
     parser.add_argument("--confirm-weak-identity", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-dirty-target", action="store_true", help="Allow overwriting live partitions that differ from verified backup baseline")
-    parser.add_argument("--board-id", help="Expected target board_id (1 or 6)")
+    parser.add_argument("--board-id", help="Expected target board_id (0..6)")
     parser.add_argument("--execute", action="store_true", help="Actually flash device (default is dry-run)")
     args = parser.parse_args()
     p = args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)

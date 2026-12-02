@@ -27,8 +27,13 @@ jobs:
         run: python -m pytest -v
 
       - name: Build portable F50Pro-Flasher-win64.zip & audit source tarball from clean commit
+        shell: pwsh
         run: |
-          python scripts/build_windows_gui.py --output-zip dist/F50Pro-Flasher-win64.zip --metadata-out dist/F50Pro-Flasher-win64.metadata.json
+          $pub = "${{ vars.F50PRO_PATCH_PUBKEY_HEX }}"
+          $extraArgs = @()
+          if ($pub) { $extraArgs += @("--patch-pubkey-hex", $pub) }
+          if ("${{ github.ref }}" -like "refs/tags/v*") { $extraArgs += "--require-patch-pubkey" }
+          python scripts/build_windows_gui.py --output-zip dist/F50Pro-Flasher-win64.zip --metadata-out dist/F50Pro-Flasher-win64.metadata.json @extraArgs
           git archive --format=tar.gz --prefix=f50pro-dualboot-kit-ci/ -o dist/source-audit.tar.gz HEAD
           python scripts/build_windows_gui.py --audit-tarball dist/source-audit.tar.gz
 

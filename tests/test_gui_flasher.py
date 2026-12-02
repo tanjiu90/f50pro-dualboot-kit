@@ -83,10 +83,12 @@ def _build_compat_kit_tar_bytes(
     manifest_body = json.dumps(
         {"release_tag": "v1.1.0", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
+    flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel, body in (
             (f"{prefix}/scripts/kit.py", kit_body),
             (f"{prefix}/scripts/build_images.py", build_body),
+            (f"{prefix}/gui/flasher_app.py", flasher_body),
             (f"{prefix}/assets/release-manifest.json", manifest_body),
         ):
             tf.addfile(_make_file_info(rel, body), io.BytesIO(body))
@@ -780,6 +782,7 @@ def test_offline_plan_sha256_binding_and_unit_identity_roundtrip(synthetic_env: 
         ]
     )
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch.object(kit_mod, "fetch_and_extract", return_value={"status": "cached", "network_downloads": []}),
         patch.object(kit_mod, "assert_preflight_ready", return_value=None),
         patch.object(kit_mod, "execute_flash", side_effect=AssertionError("must not flash on mismatch")),
@@ -814,6 +817,7 @@ def test_offline_plan_sha256_binding_and_unit_identity_roundtrip(synthetic_env: 
         raise RuntimeError("STOP_AFTER_FLASH_CHECK")
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch.object(kit_mod, "fetch_and_extract", return_value={"status": "cached", "network_downloads": []}),
         patch.object(kit_mod, "assert_preflight_ready", return_value=None),
         patch.object(kit_mod, "execute_flash", side_effect=_stop_after_flash),
@@ -925,6 +929,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
 
     cred_out = tmp_path / "prov_out"
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch.object(po, "wait_for_openwrt_ssh", return_value=_DummySSH()),
         patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "u30pro", "usb_mode": "rndis"}),
         patch.object(
@@ -938,6 +943,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
         patch.object(po, "_ensure_capacity_ui", return_value={"status": "ok"}),
         patch.object(po, "_ensure_5s_buttons", return_value={"status": "ok"}),
         patch.object(po, "_ensure_wifi_repeater", return_value={"status": "ok"}),
+        patch.object(po, "_ensure_openwrt_updater", return_value={"status": "ok"}),
         patch.object(po, "ssh_run", return_value="ok"),
         patch.object(po, "sftp_get_bytes", return_value=bytes(valid_b_bcab)),
     ):
@@ -1200,8 +1206,16 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
     # Replace synthetic tools initramfs with realistic upstream-shaped etc/mu300-android-slot CPIO
     tools_copy = tmp_path / "tools_sym"
     shutil.copytree(synthetic_env["tools_dir"], tools_copy)
+    sym_init = (
+        b"#!/bin/sh\nrescue() {\n"
+        b"    log \"stage=rescue reason=$*\"\n"
+        b"    [ -z \"$misc\" ] || restore_android || log 'Android next-boot restoration failed'\n"
+        b"    setup_usb_gadget || true\n"
+        b"}\n"
+    )
     upstream_cpio = encode_newc_cpio(
         [
+            {"name": "init", "mode": 0o100755, "data": sym_init},
             {"name": "etc", "mode": 0o040755, "data": b""},
             {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
             {"name": "etc/misc-bc-slot-a.bin", "mode": 0o100644, "data": build_slot_bcab_block("a", trial=False)},
@@ -1421,3 +1435,246 @@ def test_issue1_symmetric_post_ota_android_b_openwrt_a_initramfs_build_rollback_
 
     with pytest.raises(FileNotFoundError, match="Requested --plan file does not exist"):
         verify_environment(plan_path=tmp_path / "does_not_exist_plan.json")
+
+
+def test_driver_install_streaming_timeout_and_backup_completed_event(tmp_path: Path) -> None:
+    """Driver installer streams Popen lines, calls on_proc lifecycle, handles timeout, and matches BACKUP_COMPLETED."""
+    import threading
+    from gui.diagnostics import extract_typed_diagnostic_events, install_unisoc_winusb_drivers
+
+    qmk_dir = tmp_path / "tools" / "host-tools-win64" / "qmk_driver_installer"
+    qmk_dir.mkdir(parents=True)
+    (qmk_dir / "qmk_driver_installer.exe").write_bytes(b"MZ")
+    (qmk_dir / "unisoc_drivers.txt").write_text("winusb,Unisoc BROM,1782,4D00,guid\n", encoding="utf-8")
+
+    # 1. Streaming success: live lines emitted + on_proc(proc) then on_proc(None)
+    streamed_lines: list[str] = []
+    proc_events: list[object] = []
+
+    class _StreamProc:
+        def __init__(self, *a, **kw) -> None:
+            self.stdout = io.StringIO("line one installing\r\nline two complete\r\n")
+            self.returncode = 0
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    ok_store = {"installed": True, "has_4d00_winusb": True, "has_4d03_winusb": True, "winusb_infs": ["oem1.inf"]}
+    ok_usb = {"query_ok": True, "issues": []}
+    with (
+        patch("gui.diagnostics.is_windows_admin", return_value=True),
+        patch("gui.diagnostics.check_native_tool_path_compat", return_value={"ok": True}),
+        patch("gui.diagnostics.subprocess.Popen", _StreamProc),
+        patch("gui.diagnostics.inspect_unisoc_drivers", return_value=ok_store),
+        patch("gui.diagnostics.detect_usb_device_state", return_value=ok_usb),
+    ):
+        res_ok = install_unisoc_winusb_drivers(
+            tmp_path / "tools",
+            log_cb=streamed_lines.append,
+            on_proc=proc_events.append,
+            timeout_sec=10.0,
+        )
+    assert res_ok["ok"] is True
+    assert any("[driver] line one installing" in ln for ln in streamed_lines)
+    assert any("[driver] line two complete" in ln for ln in streamed_lines)
+    assert len(proc_events) == 2 and isinstance(proc_events[0], _StreamProc) and proc_events[1] is None
+
+    # 2. Hanging process triggers watchdog termination cleanly and clears on_proc
+    hang_proc_events: list[object] = []
+
+    class _HangStdout:
+        def __init__(self, done_ev: threading.Event) -> None:
+            self._ev = done_ev
+            self._sent = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            if not self._sent:
+                self._sent = True
+                return "waiting for security prompt...\n"
+            self._ev.wait(timeout=5.0)
+            raise StopIteration
+
+        def close(self) -> None:
+            self._ev.set()
+
+    class _HangProc:
+        def __init__(self, *a, **kw) -> None:
+            self._ev = threading.Event()
+            self.stdout = _HangStdout(self._ev)
+
+        def terminate(self) -> None:
+            self._ev.set()
+
+        def kill(self) -> None:
+            self._ev.set()
+
+        def wait(self, timeout=None) -> int:
+            self._ev.wait(timeout=2.0)
+            return -15
+
+    with (
+        patch("gui.diagnostics.is_windows_admin", return_value=True),
+        patch("gui.diagnostics.check_native_tool_path_compat", return_value={"ok": True}),
+        patch("gui.diagnostics.subprocess.Popen", _HangProc),
+    ):
+        res_to = install_unisoc_winusb_drivers(
+            tmp_path / "tools",
+            on_proc=hang_proc_events.append,
+            timeout_sec=0.05,
+        )
+    assert res_to["ok"] is False
+    assert "超时" in res_to["error"]
+    assert "waiting for security prompt..." in res_to["output"]
+    assert len(hang_proc_events) == 2 and hang_proc_events[1] is None
+
+    # 3. Both legacy and current backup completion log messages emit BACKUP_COMPLETED
+    ev_old = extract_typed_diagnostic_events("[12:00:00] [OK] 原厂全量备份成功")
+    ev_new = extract_typed_diagnostic_events("[12:00:00] [OK] 原厂分区备份已校验。已校验启动槽和刷写目标。")
+    assert [e["event_code"] for e in ev_old] == ["BACKUP_COMPLETED"]
+    assert [e["event_code"] for e in ev_new] == ["BACKUP_COMPLETED"]
+
+
+def test_post_ota_bcab_promotion_init_boot_sig_zero_rescue_init_and_coproc_visibility(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Cover fallback tries=0 promotion, init_boot signature_size=0, rescue() hardening, and opp coproc audit."""
+    import hashlib
+    import struct
+    import zlib
+    from common import (
+        build_slot_bcab_block,
+        build_trial_bcab,
+        decompress_lz4_legacy,
+        encode_lz4_legacy_stored,
+        encode_newc_cpio,
+        parse_newc_cpio,
+    )
+    from build_images import retarget_openwrt_initramfs_for_slots
+    from inspect_backup import inspect_backup_dir
+
+    # 1. build_trial_bcab promotes healthy stock 0x8F (succ=1, tries=0) -> 0x9E (succ=1, tries=1, prio=14),
+    #    preserves non-zero tries (0xFF -> 0xFE), and preserves unbootable 0x0F (succ=0, tries=0) -> 0x0E
+    bc_b_canon = bytearray(build_slot_bcab_block("b", trial=False))
+    assert bc_b_canon[14] == 0xFF
+    assert build_trial_bcab(bytes(bc_b_canon), "a", tries=3)[14] == 0xFE
+
+    bc_b_stock = bytearray(bc_b_canon)
+    bc_b_stock[14] = 0x8F
+    struct.pack_into("<I", bc_b_stock, 28, zlib.crc32(bytes(bc_b_stock[:28])) & 0xFFFFFFFF)
+    trial_a = build_trial_bcab(bytes(bc_b_stock), "a", tries=3)
+    assert trial_a[12] == (15 | (3 << 4))
+    assert trial_a[14] == 0x9E
+
+    bc_unbootable = bytearray(bc_b_stock)
+    bc_unbootable[14] = 0x0F
+    struct.pack_into("<I", bc_unbootable, 28, zlib.crc32(bytes(bc_unbootable[:28])) & 0xFFFFFFFF)
+    trial_unboot = build_trial_bcab(bytes(bc_unbootable), "a", tries=3)
+    assert trial_unboot[14] == 0x0E
+
+    # 2. retarget_openwrt_initramfs_for_slots patches rescue() cleanly (LF-only, resolves misc, writes rescue log)
+    realistic_init = (
+        "#!/bin/busybox sh\n"
+        "rescue() {\n"
+        '    log "stage=rescue reason=$*"\n'
+        "    # Restore the trial's next boot only when the verified misc node exists.\n"
+        "    [ -z \"$misc\" ] || restore_android || log 'Android next-boot restoration failed'\n"
+        "    setup_usb_gadget || log 'USB rescue gadget unavailable'\n"
+        "}\n"
+    ).encode("utf-8")
+    ram_in = encode_lz4_legacy_stored(
+        encode_newc_cpio(
+            [
+                {"name": "init", "mode": 0o100755, "data": realistic_init},
+                {"name": "etc", "mode": 0o040755, "data": b""},
+                {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+            ]
+        )
+    )
+    ram_out = retarget_openwrt_initramfs_for_slots(
+        ram_in,
+        android_slot="b",
+        openwrt_slot="a",
+        stock_android_bcab=bytes(bc_b_stock),
+    )
+    out_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(ram_out))}
+    patched_init_bytes = out_entries["init"]
+    assert b"\r\n" not in patched_init_bytes
+    patched_init = patched_init_bytes.decode("utf-8")
+    assert "MU300-PERSIST-BEGIN (initramfs-rescue" in patched_init
+    assert "/run/mu300-rescue.txt" in patched_init
+    assert "seek=12288" not in patched_init and "of=\"$_bdev\"" not in patched_init
+    assert '[ -b "$misc" ] || misc=$(readlink -f /dev/block/by-name/misc' in patched_init
+    assert patched_init.index('[ -b "$misc" ] || misc=') < patched_init.index(
+        "[ -z \"$misc\" ] || restore_android"
+    ) < patched_init.index("MU300-PERSIST-BEGIN (initramfs-rescue")
+    # Factory layout (android_slot='a', openwrt_slot='b') preserves slot 'a' AND enforces safe rescue invariant!
+    ram_ab = retarget_openwrt_initramfs_for_slots(ram_in, android_slot="a", openwrt_slot="b")
+    ab_entries = {e["name"]: e["data"] for e in parse_newc_cpio(decompress_lz4_legacy(ram_ab))}
+    ab_init = ab_entries["init"].decode("utf-8")
+    assert ab_entries["etc/mu300-android-slot"] == b"a\n"
+    assert "MU300-PERSIST-BEGIN (initramfs-rescue" in ab_init and "/run/mu300-rescue.txt" in ab_init
+    assert "seek=12288" not in ab_init and 'of="$_bdev"' not in ab_init
+    assert '[ -b "$misc" ] || misc=$(readlink -f /dev/block/by-name/misc' in ab_init
+
+    # Initramfs missing expected rescue_anchor MUST fail loudly on ALL layouts instead of silently skipping
+    bad_ram = encode_lz4_legacy_stored(encode_newc_cpio([{"name": "init", "mode": 0o100755, "data": b"#!/bin/sh\necho no_anchor\n"}]))
+    with pytest.raises(ValueError, match="restore_android anchor"):
+        retarget_openwrt_initramfs_for_slots(bad_ram, android_slot="a", openwrt_slot="b")
+
+    # 3. build_profile zeroes signature_size (offset 1580) on init_boot_ow + inspect_backup_dir surfaces opp coproc
+    bdir = tmp_path / "b28_ota_bak"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    for base in (
+        "boot", "vendor_boot", "init_boot", "trustos", "sml", "uboot", "teecfg", "dtbo",
+        "vbmeta", "vbmeta_system", "vbmeta_vendor", "vbmeta_system_ext", "vbmeta_product", "vbmeta_odm",
+        "logo", "fbootlogo",
+    ):
+        shutil.copy2(bdir / f"{base}_a", bdir / f"{base}_b")
+    # Set non-zero signature_size at offset 1580 in stock init_boot_b template
+    ib_b = bytearray((bdir / "init_boot_b").read_bytes())
+    struct.pack_into("<I", ib_b, 1580, 4096)
+    (bdir / "init_boot_b").write_bytes(bytes(ib_b))
+    # Set misc active slot to _b
+    misc_raw = bytearray((bdir / "misc").read_bytes())
+    misc_raw[2048:2080] = bc_b_stock
+    (bdir / "misc").write_bytes(bytes(misc_raw))
+    # Add opposite-slot co-processor partitions: l_agdsp_a non-zero, pm_sys_a all-zero
+    (bdir / "l_agdsp_a").write_bytes(b"\x5a" * 4096)
+    (bdir / "pm_sys_a").write_bytes(b"\x00" * 4096)
+    (bdir / "SHA256SUMS.txt").write_text(
+        "\n".join(
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
+            for f in sorted(bdir.iterdir())
+            if f.is_file() and f.name not in ("SHA256SUMS.txt", "verification_report.json")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    hw = inspect_backup_dir(bdir)
+    assert hw["slot_opposite_coprocessor_populated"]["l_agdsp_a"] is True
+    assert hw["slot_opposite_coprocessor_populated"]["pm_sys_a"] is False
+
+    tools_copy = tmp_path / "tools_b28"
+    shutil.copytree(synthetic_env["tools_dir"], tools_copy)
+    (tools_copy / "openwrt-base" / "initramfs-f50pro-generic.cpio.lz4").write_bytes(ram_in)
+    out_b28 = tmp_path / "out_b28"
+    plan = build_profile(
+        backup_dir=bdir,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out_b28,
+        tools_dir=tools_copy,
+    )
+    assert plan["slot_opposite_coprocessor_populated"]["l_agdsp_a"] is True
+    assert "l_agdsp_a" in plan["slot_layout_verification_note"]
+    ib_a_out = (out_b28 / "stage3" / "init_boot_a.img").read_bytes()
+    assert struct.unpack_from("<I", ib_a_out, 1580)[0] == 0

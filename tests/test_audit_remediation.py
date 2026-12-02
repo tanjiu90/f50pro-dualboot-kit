@@ -1317,6 +1317,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     (out_res / "flash-run" / "flash_result.json").write_text(json.dumps(ok_flash_rec), encoding="utf-8")
     (out_res / "flash-run" / "flash_state.json").write_text(json.dumps({"status": "FLASH_FAILED"}), encoding="utf-8")
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("kit.fetch_and_extract", return_value={"status": "cached"}),
         patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": []}),
         patch("kit.execute_flash", side_effect=RuntimeError("expected_reflash_on_stale")) as mock_exec_stale,
@@ -1341,6 +1342,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     # Now both flash_result.json AND flash_state.json match -> resume skips BROM flash AND passes plan_path + credentials_file
     (out_res / "flash-run" / "flash_state.json").write_text(json.dumps(ok_flash_rec), encoding="utf-8")
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("kit.fetch_and_extract", return_value={"status": "cached"}),
         patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": []}),
         patch("kit.execute_flash") as mock_exec_flash,
@@ -1392,6 +1394,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         return (0, "usb_mode=ncm\nboard_id=6\n", "")
 
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=_capture_wait),
         patch("provision_openwrt.ssh_run", side_effect=_wrong_unit_ssh),
@@ -1469,6 +1472,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
 
     b_bcab = build_trial_bcab(valid_bcab, "b", tries=6)
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda _h, *, passwords=(), **k: seen_order.append(tuple(passwords)) or MagicMock()),
         patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
@@ -1477,6 +1481,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
         patch("provision_openwrt._set_root_password_ssh") as mock_set_pw,
         patch("provision_openwrt.sftp_get_bytes", return_value=b_bcab),
@@ -1583,6 +1588,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     keep_cred_f = keep_cred_dir / "openwrt-credentials.json"
     keep_cred_f.write_text(json.dumps({"host": "192.168.77.1", "username": "root", "password": "WorkingOldPassword!"}), encoding="utf-8")
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=MagicMock()),
         patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
@@ -1591,6 +1597,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
         patch("provision_openwrt._set_root_password_ssh", side_effect=RuntimeError("router rejected passwd")),
     ):
@@ -1663,10 +1670,11 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     # (a) JSON null --plan file & mismatched plan profile rejected by provision_openwrt
     null_plan_f = tmp_path / "null_plan.json"
     null_plan_f.write_text("null\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Flash plan must be a JSON object"):
-        provision_openwrt(profile_id="2-dual-stock-openwrt", plan_path=null_plan_f, isolate_host=False)
-    with pytest.raises(ValueError, match="Flash plan profile mismatch"):
-        provision_openwrt(profile_id="2-dual-stock-openwrt", plan_path=out_res / "flash_plan.json", isolate_host=False)
+    with patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}):
+        with pytest.raises(ValueError, match="Flash plan must be a JSON object"):
+            provision_openwrt(profile_id="2-dual-stock-openwrt", plan_path=null_plan_f, isolate_host=False)
+        with pytest.raises(ValueError, match="Flash plan profile mismatch"):
+            provision_openwrt(profile_id="2-dual-stock-openwrt", plan_path=out_res / "flash_plan.json", isolate_host=False)
 
     # (b) Post-SSH route audit failure resets route_audit_ok=False so serial recovery does NOT fire in the same iteration
     mono_post_leak = iter([0.0, 6.0, 6.5, 50.0])
@@ -1701,6 +1709,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
     authed_ssh = MagicMock()
     authed_ssh._f50pro_auth_password = "LivePendingPassword!"
     with (
+        patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=authed_ssh),
         patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
@@ -1709,6 +1718,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
+        patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
         patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
         patch("provision_openwrt._set_root_password_ssh", side_effect=RuntimeError("second rotation failed")),
     ):

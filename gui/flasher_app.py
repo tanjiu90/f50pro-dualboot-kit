@@ -2,28 +2,46 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import datetime
+import importlib
+import importlib.abc
+import importlib.machinery
 import io
 import json
 import os
 import queue
 import runpy
 import secrets as _secrets
+import stat
 import string
 import subprocess
 import sys
 import threading
+import time
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
-# Ensure repo/bundle root is importable both in source checkout and frozen PyInstaller runtime.
-_THIS_FILE = Path(__file__).resolve()
-_BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", _THIS_FILE.parents[1])).resolve()
-if str(_BUNDLE_ROOT) not in sys.path:
-    sys.path.insert(0, str(_BUNDLE_ROOT))
+# Ensure active code root (patched or bundled) uses lexical origin when frozen/authenticated to avoid post-auth disk resolution.
+_USE_LEXICAL_ORIGIN = bool(getattr(sys, "frozen", False) or getattr(sys, "_f50_verified_runtime_root", None) is not None)
+_THIS_FILE = Path(os.path.normpath(os.path.abspath(__file__))) if _USE_LEXICAL_ORIGIN else Path(__file__).resolve()
+_CODE_ROOT = _THIS_FILE.parents[1]
+_BUNDLE_ROOT = (
+    Path(os.path.normpath(os.path.abspath(os.fspath(getattr(sys, "_f50_verified_bundled_root")))))
+    if (getattr(sys, "frozen", False) and getattr(sys, "_f50_verified_bundled_root", None) is not None)
+    else Path(os.environ.get("F50PRO_BUNDLED_ROOT") or getattr(sys, "_MEIPASS", _CODE_ROOT)).resolve()
+)
+if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+    if str(_CODE_ROOT) in sys.path:
+        sys.path.remove(str(_CODE_ROOT))
+    sys.path.insert(0, str(_CODE_ROOT))
 
 from gui.diagnostics import (  # noqa: E402
+    _import_brom_webui_helpers,
+    _kill_process_tree,
+    _popen_process_group_kwargs,
     build_sanitized_diagnostic_report,
     check_disk_space,
     check_native_tool_path_compat,
@@ -38,6 +56,8 @@ from gui.diagnostics import (  # noqa: E402
     repair_usb_network_via_worker,
     sanitize_diagnostic_text,
     test_webui_password,
+    verify_win64_adb_integrity,
+    verify_win64_driver_installer_integrity,
 )
 from gui.github_updater import (  # noqa: E402
     PRESET_MIRRORS,
@@ -48,6 +68,193 @@ from gui.github_updater import (  # noqa: E402
     verify_cached_kit_tree,
     verify_kit_compatibility,
 )
+from gui.patch_manager import (  # noqa: E402
+    apply_online_patch_update,
+    check_for_patch_update,
+    clear_active_patch,
+    confirm_boot_healthy,
+    effective_min_tag,
+    install_signed_patch_archive,
+    read_active_patch,
+    read_bad_patches,
+    reset_boot_guard,
+    resolve_patch_signing_pubkey,
+    update_version_floor,
+    write_active_patch,
+)
+
+
+def _verifier_pm():
+    return sys.modules.get("_f50_shell_pm") or importlib.import_module("gui.patch_manager")
+
+
+def _verifier_upd():
+    return sys.modules.get("_f50_shell_upd") or importlib.import_module("gui.github_updater")
+
+
+_SAFE_ADMIN_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
+
+
+def _path_is_link_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+
+def _has_reparse_in_ancestry(target: Path) -> bool:
+    cur = Path(os.path.abspath(str(target)))
+    chain: list[Path] = []
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for comp in reversed(chain):
+        if _path_is_link_or_reparse(comp):
+            return True
+    return False
+
+
+def _abort_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _has_reparse_in_subtree(root: Path) -> bool:
+    if _path_is_link_or_reparse(root):
+        return True
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_abort_walk_error):
+            dp = Path(dirpath)
+            for nm in list(dirnames) + list(filenames):
+                if _path_is_link_or_reparse(dp / nm):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _known_program_data_dir() -> Path:
+    if sys.platform == "win32":
+        try:
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+            folder_id = uuid.UUID("{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}").bytes_le
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.c_char_p,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.LPWSTR),
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole32.CoTaskMemFree.restype = None
+            ptr = wintypes.LPWSTR()
+            hr = shell32.SHGetKnownFolderPath(folder_id, 0, None, ctypes.byref(ptr))
+            if hr == 0 and ptr.value:
+                try:
+                    return Path(ptr.value)
+                finally:
+                    ole32.CoTaskMemFree(ptr)
+        except Exception:
+            pass
+        sys_drive = os.environ.get("SystemDrive") or "C:"
+        return Path(f"{sys_drive}\\ProgramData")
+    return Path("/var/lib")
+
+
+def _verify_windows_admin_acl(path: Path) -> bool:
+    if sys.platform != "win32" or _has_reparse_in_ancestry(path):
+        return False
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _ACL_SIZE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("AceCount", wintypes.DWORD),
+                ("AclBytesInUse", wintypes.DWORD),
+                ("AclBytesFree", wintypes.DWORD),
+            ]
+
+        class _ACE_HEADER(ctypes.Structure):
+            _fields_ = [
+                ("AceType", ctypes.c_ubyte),
+                ("AceFlags", ctypes.c_ubyte),
+                ("AceSize", wintypes.WORD),
+            ]
+
+        class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+            _fields_ = [
+                ("Header", _ACE_HEADER),
+                ("Mask", wintypes.DWORD),
+                ("SidStart", wintypes.DWORD),
+            ]
+
+        advapi32.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
+        advapi32.GetAclInformation.restype = wintypes.BOOL
+        advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.GetAce.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        def _sid_str(psid: int) -> str:
+            out_ptr = wintypes.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(psid, ctypes.byref(out_ptr)):
+                return ""
+            try:
+                return str(out_ptr.value or "")
+            finally:
+                kernel32.LocalFree(out_ptr)
+
+        owner = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = advapi32.GetNamedSecurityInfoW(
+            str(path), 1, 0x00000005, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sd)
+        )
+        if rc != 0 or not owner.value or not dacl.value:
+            return False
+        try:
+            if _sid_str(owner.value) not in _SAFE_ADMIN_SIDS:
+                return False
+            info = _ACL_SIZE_INFO()
+            if not advapi32.GetAclInformation(dacl.value, ctypes.byref(info), ctypes.sizeof(info), 2):
+                return False
+            if info.AceCount < 1:
+                return False
+            for idx in range(info.AceCount):
+                p_ace = ctypes.c_void_p()
+                if not advapi32.GetAce(dacl.value, idx, ctypes.byref(p_ace)):
+                    return False
+                hdr = _ACE_HEADER.from_address(p_ace.value)
+                if hdr.AceType != 0:
+                    return False
+                sid_ptr = p_ace.value + _ACCESS_ALLOWED_ACE.SidStart.offset
+                if _sid_str(sid_ptr) not in _SAFE_ADMIN_SIDS:
+                    return False
+            return True
+        finally:
+            kernel32.LocalFree(sd)
+    except Exception:
+        return False
 
 
 def default_workspace_dir() -> Path:
@@ -60,36 +267,168 @@ def default_workspace_dir() -> Path:
     return Path.home() / ".f50pro-flasher"
 
 
+def _windows_system_exe(rel_exe: str) -> str | None:
+    """Resolve a Windows system helper strictly under kernel32!GetSystemDirectoryW (never bare PATH names)."""
+    if sys.platform != "win32":
+        return None
+    raw = str(rel_exe or "").strip()
+    if not raw or "\x00" in raw or any(ord(c) < 32 for c in raw):
+        return None
+    if raw.startswith(("/", "\\")) or (len(raw) >= 2 and raw[1] == ":"):
+        return None
+    parts = [p for p in raw.replace("/", "\\").split("\\") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+        kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+        cap = 260
+        while True:
+            buf = ctypes.create_unicode_buffer(cap)
+            n = kernel32.GetSystemDirectoryW(buf, cap)
+            if n == 0:
+                return None
+            if n < cap:
+                sys_dir = Path(buf.value)
+                break
+            cap = int(n) + 1
+        if not sys_dir.is_absolute() or _path_is_link_or_reparse(sys_dir) or not sys_dir.is_dir():
+            return None
+        cur = sys_dir
+        for part in parts[:-1]:
+            cur = cur / part
+            if _path_is_link_or_reparse(cur) or not cur.is_dir():
+                return None
+        cand = cur / parts[-1]
+        if _path_is_link_or_reparse(cand) or not cand.is_file():
+            return None
+        return str(cand)
+    except Exception:
+        return None
+
+
+def _apply_windows_admin_root_sddl(path: Path) -> bool:
+    """Atomically set owner=Administrators and protected SYSTEM+Administrators DACL via Win32 SDDL."""
+    if sys.platform != "win32" or _has_reparse_in_ancestry(path):
+        return False
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorOwner.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.GetSecurityDescriptorOwner.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_int,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, ctypes.byref(sd), None
+        ):
+            return False
+        try:
+            owner = ctypes.c_void_p()
+            owner_def = wintypes.BOOL()
+            dacl_pres = wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            dacl_def = wintypes.BOOL()
+            if not advapi32.GetSecurityDescriptorOwner(sd, ctypes.byref(owner), ctypes.byref(owner_def)):
+                return False
+            if not advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(dacl_pres), ctypes.byref(dacl), ctypes.byref(dacl_def)):
+                return False
+            if not dacl_pres.value or not owner.value or not dacl.value:
+                return False
+            sec_info = 0x00000001 | 0x00000004 | 0x80000000
+            rc = advapi32.SetNamedSecurityInfoW(str(path), 1, sec_info, owner.value, None, dacl.value, None)
+            if rc != 0:
+                icacls_exe = _windows_system_exe("icacls.exe")
+                if icacls_exe is None:
+                    return False
+                subprocess.run(
+                    [icacls_exe, str(path), "/setowner", "*S-1-5-32-544"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10.0,
+                    **_no_window_kwargs(),
+                )
+                rc = advapi32.SetNamedSecurityInfoW(str(path), 1, sec_info, owner.value, None, dacl.value, None)
+            return rc == 0
+        finally:
+            kernel32.LocalFree(sd)
+    except Exception:
+        return False
+
+
 def _harden_admin_dir_acl(path: Path) -> bool:
-    """Reset any prior explicit grants and restrict elevated ProgramData runtime directory strictly to SYSTEM & Administrators."""
+    """Atomically lock ProgramData root via SDDL before touching descendants, reset child ACLs, and verify every node."""
     if sys.platform != "win32" or not is_windows_admin():
         return True
     try:
-        path.mkdir(parents=True, exist_ok=True)
-        r_reset = subprocess.run(
-            ["icacls", str(path), "/reset", "/T", "/C"],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            **_no_window_kwargs(),
-        )
-        if r_reset.returncode != 0:
+        icacls_exe = _windows_system_exe("icacls.exe")
+        if icacls_exe is None:
             return False
-        res = subprocess.run(
-            [
-                "icacls",
-                str(path),
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            **_no_window_kwargs(),
-        )
-        return res.returncode == 0
+        if _has_reparse_in_ancestry(path):
+            return False
+        path.mkdir(parents=True, exist_ok=True)
+        if _has_reparse_in_ancestry(path) or _path_is_link_or_reparse(path):
+            return False
+        if not _apply_windows_admin_root_sddl(path) or not _verify_windows_admin_acl(path):
+            return False
+        if _has_reparse_in_subtree(path):
+            return False
+        for child in sorted(path.iterdir()):
+            if _path_is_link_or_reparse(child):
+                return False
+            for cmd in (
+                [icacls_exe, str(child), "/setowner", "*S-1-5-32-544", "/T", "/C"],
+                [icacls_exe, str(child), "/reset", "/T", "/C"],
+            ):
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10.0, **_no_window_kwargs())
+                if r.returncode != 0:
+                    return False
+        if _has_reparse_in_subtree(path):
+            return False
+        if not _verify_windows_admin_acl(path):
+            return False
+        try:
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False, onerror=_abort_walk_error):
+                dp = Path(dirpath)
+                for nm in list(dirnames) + list(filenames):
+                    node = dp / nm
+                    if _path_is_link_or_reparse(node) or not _verify_windows_admin_acl(node):
+                        return False
+        except OSError:
+            return False
+        return True
     except Exception:
         return False
 
@@ -97,8 +436,7 @@ def _harden_admin_dir_acl(path: Path) -> bool:
 def default_trusted_runtime_dir() -> Path:
     """Protected directory for elevated executable tools & verified updated kits (fail-closed ACL check on Windows)."""
     if getattr(sys, "frozen", False) and sys.platform == "win32" and is_windows_admin():
-        prog_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-        root = Path(prog_data) / "F50Pro-Flasher"
+        root = _known_program_data_dir() / "F50Pro-Flasher"
         if not _harden_admin_dir_acl(root):
             raise RuntimeError(f"Failed hardening Administrator-only ACL on protected runtime directory: {root}")
         return root
@@ -106,6 +444,9 @@ def default_trusted_runtime_dir() -> Path:
 
 
 def default_trusted_kit_store_dir() -> Path:
+    env_override = os.environ.get("F50PRO_KIT_STORE_DIR", "").strip()
+    if env_override and not getattr(sys, "frozen", False):
+        return Path(env_override).resolve()
     return default_trusted_runtime_dir() / "trusted-kits"
 
 
@@ -114,14 +455,12 @@ def default_trusted_tools_dir() -> Path:
 
 
 def bundled_kit_root() -> Path:
-    """Return immutable bundled offline fallback kit root (containing scripts/kit.py and assets/)."""
-    cand = _BUNDLE_ROOT
-    if (cand / "scripts" / "kit.py").is_file():
-        return cand
-    alt = _THIS_FILE.parents[1]
-    if (alt / "scripts" / "kit.py").is_file():
-        return alt
-    return cand
+    """Return immutable bundled offline fallback kit root (never falls back to active mutable patch code)."""
+    if getattr(sys, "frozen", False):
+        mem_root = getattr(sys, "_f50_verified_bundled_root", None)
+        if mem_root is not None:
+            return Path(os.path.normpath(os.path.abspath(os.fspath(mem_root))))
+    return _BUNDLE_ROOT
 
 
 def _ensure_worker_streams() -> None:
@@ -147,26 +486,306 @@ def _ensure_worker_streams() -> None:
             pass
 
 
-def _is_allowed_worker_kit_root(kit_root: Path) -> bool:
-    """Allow worker execution ONLY from immutable bundled_kit_root OR a verified kit inside trusted-kits."""
+def _load_gui_prefs(workspace_dir: Path) -> dict[str, Any]:
+    """Load non-secret UI preferences (update check toggle & download mirror)."""
+    cfg_p = workspace_dir / "gui-settings.json"
+    if not cfg_p.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_gui_prefs(workspace_dir: Path, data: dict[str, Any]) -> None:
+    cfg_p = workspace_dir / "gui-settings.json"
+    try:
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        cfg_p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _matches_parent_session_pin(trusted_store: Path, *, req_root: Path, src_sha256: str) -> bool:
+    try:
+        ppid = os.getppid()
+    except Exception:
+        return False
+    p = trusted_store / ".active_sessions" / f"{ppid}.json"
+    if _path_is_link_or_reparse(p) or not p.is_file():
+        return False
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            return False
+        pid_val = rec.get("pid")
+        return (
+            type(pid_val) is int
+            and pid_val == ppid
+            and Path(str(rec.get("kit_root") or "")).resolve() == req_root.resolve()
+            and str(rec.get("src_sha256") or "").strip().lower() == src_sha256.lower()
+        )
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def _resolve_allowed_worker_kit_meta(kit_root: Path) -> dict[str, str] | None:
+    """Resolve and verify worker kit root; return {'tag', 'src_sha256', 'kind'} or None if untrusted."""
+    if os.environ.get("F50PRO_KIT_STORE_DISABLED") == "1":
+        return None
+    upd = _verifier_upd()
+    if getattr(sys, "frozen", False):
+        mem_root = getattr(sys, "_f50_verified_bundled_root", None)
+        if mem_root is not None:
+            mem_root_p = Path(os.path.normpath(os.path.abspath(os.fspath(mem_root))))
+            arg_norm_p = Path(os.path.normpath(os.path.abspath(os.fspath(kit_root))))
+            arg_norm = os.path.normcase(str(arg_norm_p))
+            if arg_norm == os.path.normcase(str(mem_root_p)):
+                if _path_is_link_or_reparse(kit_root) or _has_reparse_in_ancestry(arg_norm_p):
+                    return None
+                try:
+                    default_trusted_kit_store_dir()
+                except Exception:
+                    return None
+                return {"tag": upd.resolve_kit_version(mem_root_p), "src_sha256": "", "kind": "bundled"}
     resolved = kit_root.resolve()
-    if resolved == bundled_kit_root().resolve():
-        return True
-    trusted_store = default_trusted_kit_store_dir().resolve()
+    bundled_resolved = bundled_kit_root().resolve()
+    bundled_ver = upd.resolve_kit_version(bundled_kit_root())
+    if resolved == bundled_resolved:
+        if _path_is_link_or_reparse(kit_root) or _has_reparse_in_ancestry(Path(os.path.normpath(os.path.abspath(os.fspath(kit_root))))):
+            return None
+        if getattr(sys, "frozen", False):
+            try:
+                default_trusted_kit_store_dir()
+            except Exception:
+                return None
+        return {"tag": bundled_ver, "src_sha256": "", "kind": "bundled"}
+    pm = _verifier_pm()
+    # Keyless builds NEVER execute worker scripts from mutable patch store caches.
+    if pm.resolve_patch_signing_pubkey(None) is None:
+        return None
+    env_active = os.environ.get("F50PRO_ACTIVE_PATCH_ROOT", "").strip()
+    env_sha = os.environ.get("F50PRO_ACTIVE_PATCH_SHA256", "").strip().lower()
+    if env_active and resolved != Path(env_active).resolve():
+        return None
+    try:
+        trusted_store = default_trusted_kit_store_dir().resolve()
+    except Exception:
+        return None
+    if _path_is_link_or_reparse(trusted_store):
+        return None
     try:
         resolved.relative_to(trusted_store)
     except ValueError:
-        return False
+        return None
     for cand_tag_dir in (resolved, resolved.parent):
         if cand_tag_dir.parent == trusted_store:
-            verified = verify_cached_kit_tree(cand_tag_dir)
+            cand_tag = cand_tag_dir.name.split("@", 1)[0]
+            active = pm.read_active_patch(trusted_store)
+            active_sha = str(active.get("src_sha256") or "").strip().lower() if isinstance(active, dict) else ""
+            same_session = bool(
+                env_active
+                and len(env_sha) == 64
+                and _matches_parent_session_pin(trusted_store, req_root=resolved, src_sha256=env_sha)
+            )
+            if same_session:
+                expected_arc_sha = env_sha
+                min_tag = bundled_ver
+            else:
+                expected_cache = pm.patch_generation_key(cand_tag, active_sha)
+                if (
+                    not active
+                    or active.get("tag") != cand_tag
+                    or (active.get("cache_dir") or expected_cache) != cand_tag_dir.name
+                    or len(active_sha) != 64
+                ):
+                    return None
+                if env_active and (len(env_sha) != 64 or env_sha != active_sha):
+                    return None
+                expected_arc_sha = active_sha
+                min_tag = pm.effective_min_tag(trusted_store, bundled_ver)
+            if pm.is_patch_quarantined(trusted_store, cand_tag, src_sha256=expected_arc_sha):
+                return None
+            verified = upd.verify_cached_kit_tree(
+                cand_tag_dir,
+                expected_src_sha256=expected_arc_sha,
+                min_tag=min_tag,
+                require_ed25519=True,
+                include_verified_blobs=True,
+            )
             if verified is not None and Path(verified["kit_root"]).resolve() == resolved:
-                try:
-                    verify_kit_compatibility(resolved)
-                    return True
-                except Exception:
-                    return False
-    return False
+                return {
+                    "tag": str(verified["tag"]),
+                    "src_sha256": str(verified["src_sha256"]).lower(),
+                    "kind": "patched",
+                    "verified_blobs": verified.get("verified_blobs"),
+                }
+    return None
+
+
+def _is_allowed_worker_kit_root(kit_root: Path) -> bool:
+    """Allow worker execution ONLY from immutable bundled_kit_root OR the active Ed25519-signed generation+digest pin."""
+    return _resolve_allowed_worker_kit_meta(kit_root) is not None
+
+
+def _snapshot_worker_runtime_assets(kit_root: Path) -> dict[str, bytes]:
+    resolved = kit_root.resolve()
+    if _path_is_link_or_reparse(resolved):
+        raise RuntimeError(f"Refusing symlink/reparse worker root: {resolved}")
+    blobs: dict[str, bytes] = {}
+    for top in ("gui", "scripts", "assets", "docs"):
+        sub = resolved / top
+        if not sub.exists():
+            continue
+        if _path_is_link_or_reparse(sub) or not sub.is_dir():
+            raise RuntimeError(f"Refusing symlink/reparse worker asset dir: {sub}")
+        for item in sorted(sub.rglob("*")):
+            if _path_is_link_or_reparse(item):
+                raise RuntimeError(f"Refusing symlink/reparse worker asset: {item}")
+            if item.is_file():
+                blobs[item.relative_to(resolved).as_posix()] = item.read_bytes()
+    return blobs
+
+
+_WORKER_KIT_SCRIPT_MODULES = frozenset(
+    {
+        "brom_backup",
+        "build_images",
+        "common",
+        "fetch_assets",
+        "flash_images",
+        "host_network",
+        "inspect_backup",
+        "kit",
+        "provision_android",
+        "provision_openwrt",
+        "verify_e2e",
+    }
+)
+
+
+def _worker_bare_script_names(blobs: dict[str, bytes] | None) -> set[str]:
+    names = set(_WORKER_KIT_SCRIPT_MODULES)
+    if isinstance(blobs, dict):
+        for rel_k in blobs:
+            if rel_k.startswith("scripts/") and rel_k.endswith(".py"):
+                stem = rel_k[len("scripts/") : -3]
+                if stem and "/" not in stem and stem != "__init__":
+                    names.add(stem)
+    return names
+
+
+class _WorkerVerifiedMemoryLoader(importlib.abc.Loader):
+    def __init__(self, source_bytes: bytes, origin: str, *, is_package: bool = False) -> None:
+        self._source_bytes = source_bytes
+        self._origin = origin
+        self._is_package = is_package
+
+    def create_module(self, spec: Any) -> Any:
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        module.__file__ = self._origin
+        if self._is_package:
+            module.__path__ = [str(Path(self._origin).parent)]
+        code_obj = compile(self._source_bytes, self._origin, "exec")
+        exec(code_obj, module.__dict__)
+
+
+class _WorkerVerifiedMemoryFinder(importlib.abc.MetaPathFinder):
+    _f50_verified_mem_finder = True
+
+    def __init__(self, kit_root: Path, blobs: dict[str, bytes], *, allow_scripts_bare: bool = True) -> None:
+        self._root = Path(os.path.normpath(os.path.abspath(os.fspath(kit_root))))
+        self._blobs = blobs
+        self._allow_scripts_bare = allow_scripts_bare
+        self._has_gui_blobs = any(k.startswith("gui/") for k in blobs)
+        self._strict_gui = bool(self._has_gui_blobs or getattr(sys, "frozen", False))
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        del path, target
+        if fullname == "gui" or fullname.startswith("gui."):
+            if not self._strict_gui:
+                return None
+            rel_base = fullname.replace(".", "/")
+            pkg_rel = f"{rel_base}/__init__.py"
+            mod_rel = f"{rel_base}.py"
+            if pkg_rel in self._blobs:
+                origin = str(self._root / pkg_rel)
+                spec = importlib.machinery.ModuleSpec(
+                    fullname,
+                    _WorkerVerifiedMemoryLoader(self._blobs[pkg_rel], origin, is_package=True),
+                    origin=origin,
+                    is_package=True,
+                )
+                spec.submodule_search_locations = [str(Path(origin).parent)]
+                return spec
+            if mod_rel in self._blobs:
+                origin = str(self._root / mod_rel)
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _WorkerVerifiedMemoryLoader(self._blobs[mod_rel], origin, is_package=False),
+                    origin=origin,
+                )
+            if fullname == "gui" and self._has_gui_blobs:
+                spec = importlib.machinery.ModuleSpec(fullname, loader=None, is_package=True)
+                spec.submodule_search_locations = [str(self._root / "gui")]
+                return spec
+            raise ModuleNotFoundError(f"Unverified gui module blocked: {fullname}")
+
+        if fullname == "scripts":
+            pkg_rel = "scripts/__init__.py"
+            if pkg_rel in self._blobs:
+                origin = str(self._root / pkg_rel)
+                spec = importlib.machinery.ModuleSpec(
+                    fullname,
+                    _WorkerVerifiedMemoryLoader(self._blobs[pkg_rel], origin, is_package=True),
+                    origin=origin,
+                    is_package=True,
+                )
+                spec.submodule_search_locations = [str(self._root / "scripts")]
+                return spec
+            spec = importlib.machinery.ModuleSpec(fullname, loader=None, is_package=True)
+            spec.submodule_search_locations = [str(self._root / "scripts")]
+            return spec
+
+        if fullname.startswith("scripts."):
+            mod_rel = fullname.replace(".", "/") + ".py"
+            if mod_rel in self._blobs:
+                origin = str(self._root / mod_rel)
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _WorkerVerifiedMemoryLoader(self._blobs[mod_rel], origin, is_package=False),
+                    origin=origin,
+                )
+            raise ModuleNotFoundError(f"Unverified scripts module blocked: {fullname}")
+
+        if "." not in fullname:
+            if self._allow_scripts_bare:
+                mod_rel = f"scripts/{fullname}.py"
+                if mod_rel in self._blobs:
+                    origin = str(self._root / mod_rel)
+                    return importlib.machinery.ModuleSpec(
+                        fullname,
+                        _WorkerVerifiedMemoryLoader(self._blobs[mod_rel], origin, is_package=False),
+                        origin=origin,
+                    )
+                if fullname in _WORKER_KIT_SCRIPT_MODULES:
+                    raise ModuleNotFoundError(f"Unverified scripts module blocked: {fullname}")
+            elif fullname in _WORKER_KIT_SCRIPT_MODULES:
+                raise ModuleNotFoundError(f"Bare script module blocked while allow_scripts_bare=False: {fullname}")
+        return None
+
+
+def _install_worker_memory_finder(
+    kit_root: Path,
+    blobs: dict[str, bytes],
+    *,
+    allow_scripts_bare: bool = True,
+) -> None:
+    sys.meta_path[:] = [f for f in sys.meta_path if not getattr(f, "_f50_verified_mem_finder", False)]
+    sys.meta_path.insert(0, _WorkerVerifiedMemoryFinder(kit_root, blobs, allow_scripts_bare=allow_scripts_bare))
 
 
 def _emit_worker_error(err_type: str, message: str) -> None:
@@ -182,28 +801,268 @@ def _dispatch_embedded_script(mode_flag: str, argv: list[str]) -> int:
     if len(argv) < 2:
         _emit_worker_error("UsageError", f"Usage: {mode_flag} <kit_root> [script args...]")
         return 2
-    kit_root = Path(argv[1]).resolve()
-    if not _is_allowed_worker_kit_root(kit_root):
-        _emit_worker_error("UntrustedKitRoot", "Refusing to execute elevated worker from untrusted or unverified kit root.")
-        return 2
+    raw_kit_arg = Path(argv[1])
+    is_frozen = bool(getattr(sys, "frozen", False))
+    mem_root_raw = getattr(sys, "_f50_verified_bundled_root", None) if is_frozen else None
+
+    def _lex_path(p: Path | str) -> Path:
+        return Path(os.path.normpath(os.path.abspath(os.fspath(p))))
+
+    arg_lex = _lex_path(raw_kit_arg)
+    arg_lex_key = os.path.normcase(str(arg_lex))
+    boot_auth = getattr(sys, "_f50_bootstrap_worker_auth", None)
+    use_boot_auth = False
+    ba_store_pinned: Path | None = None
+    if isinstance(boot_auth, dict):
+        ba_root = boot_auth.get("kit_root")
+        ba_store = boot_auth.get("store_dir")
+        ba_blobs = boot_auth.get("verified_blobs")
+        if (
+            ba_root is not None
+            and ba_store is not None
+            and isinstance(ba_blobs, dict)
+            and bool(ba_blobs)
+            and getattr(sys, "_f50_verified_runtime_root", None) == ba_root
+            and getattr(sys, "_f50_verified_runtime_blobs", None) is ba_blobs
+            and os.path.normcase(str(_lex_path(ba_root))) == arg_lex_key
+        ):
+            ba_store_cand = _lex_path(ba_store)
+            if not _path_is_link_or_reparse(ba_store_cand):
+                try:
+                    arg_lex.relative_to(ba_store_cand)
+                    ba_store_pinned = ba_store_cand
+                    use_boot_auth = True
+                except ValueError:
+                    use_boot_auth = False
+        if not use_boot_auth:
+            _emit_worker_error("UntrustedKitRoot", "Worker kit_root does not match bootstrap-authenticated patched generation.")
+            return 2
+
+    if use_boot_auth:
+        kit_root = arg_lex
+        is_bundled = False
+    else:
+        b_lex_key = os.path.normcase(str(_lex_path(bundled_kit_root())))
+        env_active = os.environ.get("F50PRO_ACTIVE_PATCH_ROOT", "").strip()
+        env_sha = os.environ.get("F50PRO_ACTIVE_PATCH_SHA256", "").strip().lower()
+        env_wants_patched = bool(
+            env_sha
+            or (env_active and os.path.normcase(str(_lex_path(env_active))) != b_lex_key)
+        )
+        if mem_root_raw is not None:
+            mem_root_p = _lex_path(mem_root_raw)
+            if arg_lex_key == os.path.normcase(str(mem_root_p)):
+                if env_wants_patched or _path_is_link_or_reparse(raw_kit_arg) or _has_reparse_in_ancestry(arg_lex):
+                    _emit_worker_error("UntrustedKitRoot", "Refusing bundled worker fallback under patched or aliased root.")
+                    return 2
+                kit_root = mem_root_p
+                is_bundled = True
+            else:
+                kit_root = raw_kit_arg.resolve()
+                bundled_res = bundled_kit_root().resolve()
+                if kit_root == bundled_res:
+                    _emit_worker_error("UntrustedKitRoot", "Refusing bundled worker fallback for aliased or patched root.")
+                    return 2
+                is_bundled = False
+        else:
+            kit_root = raw_kit_arg.resolve()
+            bundled_res = bundled_kit_root().resolve()
+            if kit_root == bundled_res:
+                if arg_lex_key != b_lex_key or env_wants_patched or _path_is_link_or_reparse(raw_kit_arg) or _has_reparse_in_ancestry(arg_lex):
+                    _emit_worker_error("UntrustedKitRoot", "Refusing bundled worker fallback for patched or aliased root.")
+                    return 2
+                is_bundled = True
+            else:
+                is_bundled = False
     script_name = "kit.py" if mode_flag == "--run-kit" else "host_network.py"
     script_path = kit_root / "scripts" / script_name
-    if not script_path.is_file():
-        _emit_worker_error("FileNotFoundError", f"Script not found: {script_name}")
-        return 2
-
     scripts_dir = str(kit_root / "scripts")
-    sys.path.insert(0, scripts_dir)
-    os.chdir(str(kit_root))
-    sys.argv = [str(script_path), *argv[2:]]
+    script_bytes: bytes | None = None
+
+    installed_mem_finder = False
+    created_pin: Path | None = None
+    active_bare_scripts: set[str] = set(_WORKER_KIT_SCRIPT_MODULES)
     try:
-        runpy.run_path(str(script_path), run_name="__main__")
+        prev_cwd: str | None = os.getcwd()
+    except OSError:
+        prev_cwd = None
+    prev_argv = list(sys.argv)
+    prev_sys_path = list(sys.path)
+    prev_bc = sys.dont_write_bytecode
+    prev_mem_finders = [f for f in sys.meta_path if getattr(f, "_f50_verified_mem_finder", False)]
+    saved_sibling_mods: dict[str, Any] = {}
+    popped_gui = False
+    has_rt_prev = hasattr(sys, "_f50_verified_runtime_root")
+    prev_rt_root = getattr(sys, "_f50_verified_runtime_root", None)
+    prev_rt_blobs = getattr(sys, "_f50_verified_runtime_blobs", None)
+    try:
+        if is_bundled:
+            if not _is_allowed_worker_kit_root(kit_root):
+                _emit_worker_error("UntrustedKitRoot", "Refusing to execute elevated worker from untrusted or unverified kit root.")
+                return 2
+            if is_frozen:
+                mem_blobs = getattr(sys, "_f50_verified_bundled_blobs", None)
+                mem_root = getattr(sys, "_f50_verified_bundled_root", None)
+                installer = getattr(sys, "_f50_install_verified_memory_finder", None)
+                mem_rel = f"scripts/{script_name}"
+                if (
+                    not isinstance(mem_blobs, dict)
+                    or mem_root is None
+                    or os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(mem_root))))
+                    != os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(kit_root))))
+                    or mem_rel not in mem_blobs
+                    or not callable(installer)
+                ):
+                    _emit_worker_error("UntrustedKitRoot", "Refusing frozen worker execution without authenticated RAM bundle.")
+                    return 2
+                active_bare_scripts = _worker_bare_script_names(mem_blobs)
+                pop_names = [
+                    *active_bare_scripts,
+                    "scripts",
+                    *[k for k in list(sys.modules) if k == "scripts" or k.startswith("scripts.")],
+                    "gui",
+                    *[k for k in list(sys.modules) if k.startswith("gui.")],
+                ]
+                popped_gui = True
+                for mod_name in pop_names:
+                    if mod_name not in saved_sibling_mods:
+                        saved_sibling_mods[mod_name] = sys.modules.get(mod_name)
+                    sys.modules.pop(mod_name, None)
+                script_bytes = mem_blobs[mem_rel]
+                installer(kit_root, mem_blobs, allow_scripts_bare=True)
+                installed_mem_finder = True
+            else:
+                if _path_is_link_or_reparse(script_path) or not script_path.is_file():
+                    _emit_worker_error("FileNotFoundError", f"Script not found: {script_name}")
+                    return 2
+                if scripts_dir in sys.path:
+                    sys.path.remove(scripts_dir)
+                sys.path.insert(0, scripts_dir)
+        else:
+            if os.environ.get("F50PRO_KIT_STORE_DISABLED") == "1":
+                _emit_worker_error("UntrustedKitRoot", "Refusing to execute elevated worker while protected store is disabled.")
+                return 2
+            rt_blobs: Any = None
+            try:
+                trusted_store = ba_store_pinned if use_boot_auth and ba_store_pinned is not None else default_trusted_kit_store_dir().resolve()
+                if _path_is_link_or_reparse(trusted_store):
+                    raise RuntimeError("Trusted store dir is a reparse point")
+                kit_root.relative_to(trusted_store)
+            except Exception:
+                _emit_worker_error("UntrustedKitRoot", "Refusing to execute elevated worker from untrusted or unverified kit root.")
+                return 2
+
+            if use_boot_auth:
+                assert isinstance(boot_auth, dict)
+                rt_blobs = boot_auth["verified_blobs"]
+            else:
+                upd = _verifier_upd()
+                with upd._cross_process_store_lock(trusted_store):
+                    meta = _resolve_allowed_worker_kit_meta(kit_root)
+                    if meta is None:
+                        _emit_worker_error("UntrustedKitRoot", "Refusing to execute elevated worker from untrusted or unverified kit root.")
+                        return 2
+                    if _path_is_link_or_reparse(script_path) or not script_path.is_file():
+                        _emit_worker_error("FileNotFoundError", f"Script not found: {script_name}")
+                        return 2
+                    sess_dir = trusted_store / ".active_sessions"
+                    sess_dir.mkdir(parents=True, exist_ok=True)
+                    if _path_is_link_or_reparse(sess_dir):
+                        _emit_worker_error("UntrustedKitRoot", "Trusted store .active_sessions is a reparse point.")
+                        return 2
+                    pin_p = sess_dir / f"{os.getpid()}.json"
+                    if _path_is_link_or_reparse(pin_p):
+                        _emit_worker_error("UntrustedKitRoot", "Worker session pin is a reparse point.")
+                        return 2
+                    need_pin = not pin_p.is_file()
+                    if not need_pin:
+                        try:
+                            cur_pin = json.loads(pin_p.read_text(encoding="utf-8"))
+                            need_pin = not (
+                                isinstance(cur_pin, dict)
+                                and cur_pin.get("pid") == os.getpid()
+                                and Path(str(cur_pin.get("kit_root") or "")).resolve() == kit_root
+                                and str(cur_pin.get("src_sha256") or "").lower() == meta["src_sha256"]
+                            )
+                        except Exception:
+                            need_pin = True
+                    if need_pin:
+                        tmp_pin = pin_p.with_name(f".{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+                        tmp_pin.write_text(
+                            json.dumps(
+                                {
+                                    "pid": os.getpid(),
+                                    "tag": meta["tag"],
+                                    "kit_root": str(kit_root),
+                                    "src_sha256": meta["src_sha256"],
+                                },
+                                indent=2,
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        os.replace(tmp_pin, pin_p)
+                        created_pin = pin_p
+                    rt_blobs = meta.get("verified_blobs")
+
+            if not isinstance(rt_blobs, dict) or not rt_blobs:
+                _emit_worker_error("UntrustedKitRoot", "Patched worker archive-verified RAM snapshot missing.")
+                return 2
+            mem_rel = f"scripts/{script_name}"
+            if mem_rel not in rt_blobs:
+                _emit_worker_error("FileNotFoundError", f"Script not found in verified snapshot: {script_name}")
+                return 2
+            sys._f50_verified_runtime_root = kit_root  # type: ignore[attr-defined]
+            sys._f50_verified_runtime_blobs = rt_blobs  # type: ignore[attr-defined]
+            script_bytes = rt_blobs[mem_rel]
+            active_bare_scripts = _worker_bare_script_names(rt_blobs)
+            pop_names = [
+                *active_bare_scripts,
+                "scripts",
+                *[k for k in list(sys.modules) if k == "scripts" or k.startswith("scripts.")],
+            ]
+            popped_gui = bool(is_frozen or any(k.startswith("gui/") for k in rt_blobs))
+            if popped_gui:
+                pop_names.extend(["gui", *[k for k in list(sys.modules) if k.startswith("gui.")]])
+            for mod_name in pop_names:
+                if mod_name not in saved_sibling_mods:
+                    saved_sibling_mods[mod_name] = sys.modules.get(mod_name)
+                sys.modules.pop(mod_name, None)
+            installer = getattr(sys, "_f50_install_verified_memory_finder", None)
+            if callable(installer):
+                installer(kit_root, rt_blobs, allow_scripts_bare=True)
+            else:
+                _install_worker_memory_finder(kit_root, rt_blobs, allow_scripts_bare=True)
+            installed_mem_finder = True
+            sys.dont_write_bytecode = True
+
+        if script_bytes is not None:
+            if not _path_is_link_or_reparse(kit_root) and kit_root.is_dir():
+                os.chdir(str(kit_root))
+        else:
+            os.chdir(str(kit_root))
+        sys.argv = [str(script_path), *argv[2:]]
+        if script_bytes is None:
+            if getattr(sys, "frozen", False):
+                _emit_worker_error("UntrustedKitRoot", "Refusing path-based execution in frozen worker runtime.")
+                return 2
+            runpy.run_path(str(script_path), run_name="__main__")
+        else:
+            code_obj = compile(script_bytes, str(script_path), "exec")
+            glb: dict[str, Any] = {
+                "__name__": "__main__",
+                "__file__": str(script_path),
+                "__package__": None,
+            }
+            exec(code_obj, glb, glb)
         return 0
     except SystemExit as exc:
         code = exc.code
         if code is None:
             return 0
         if isinstance(code, int):
+            if code != 0:
+                _emit_worker_error("UsageError" if code == 2 else "SystemExit", f"Worker exited with status {code}")
             return code
         _emit_worker_error("SystemExit", str(code))
         return 1
@@ -211,6 +1070,45 @@ def _dispatch_embedded_script(mode_flag: str, argv: list[str]) -> int:
         _emit_worker_error(type(exc).__name__, str(exc))
         return 1
     finally:
+        if prev_cwd is not None:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+        sys.argv = prev_argv
+        sys.path[:] = prev_sys_path
+        if not is_frozen:
+            sys.dont_write_bytecode = prev_bc
+        if installed_mem_finder:
+            for mod_name in list(sys.modules):
+                if (
+                    mod_name in active_bare_scripts
+                    or mod_name == "scripts"
+                    or mod_name.startswith("scripts.")
+                    or (popped_gui and (mod_name == "gui" or mod_name.startswith("gui.")))
+                ):
+                    sys.modules.pop(mod_name, None)
+        for mod_name, prev_mod in saved_sibling_mods.items():
+            if prev_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev_mod
+        if installed_mem_finder:
+            sys.meta_path[:] = [f for f in sys.meta_path if not getattr(f, "_f50_verified_mem_finder", False)]
+            for mf in reversed(prev_mem_finders):
+                sys.meta_path.insert(0, mf)
+        if has_rt_prev:
+            sys._f50_verified_runtime_root = prev_rt_root  # type: ignore[attr-defined]
+            sys._f50_verified_runtime_blobs = prev_rt_blobs  # type: ignore[attr-defined]
+        else:
+            for attr in ("_f50_verified_runtime_root", "_f50_verified_runtime_blobs"):
+                if hasattr(sys, attr):
+                    delattr(sys, attr)
+        if created_pin is not None:
+            try:
+                created_pin.unlink(missing_ok=True)
+            except OSError:
+                pass
         for stream in (sys.stdout, sys.stderr):
             if stream is not None:
                 try:
@@ -223,7 +1121,11 @@ def build_worker_command(mode_flag: str, kit_root: Path, script_args: list[str])
     """Build subprocess argv invoking this app's embedded Python runtime in isolated worker mode."""
     if getattr(sys, "frozen", False):
         return [sys.executable, mode_flag, str(kit_root), *script_args]
-    return [sys.executable, str(_THIS_FILE), mode_flag, str(kit_root), *script_args]
+    b_root = bundled_kit_root()
+    boot_py = b_root / "gui_bootstrap.py"
+    if boot_py.is_file() and not _path_is_link_or_reparse(boot_py):
+        return [sys.executable, "-B", str(boot_py), mode_flag, str(kit_root), *script_args]
+    raise RuntimeError(f"Immutable bundled worker bootstrap missing or untrusted: {boot_py}")
 
 
 def _no_window_kwargs() -> dict[str, Any]:
@@ -285,17 +1187,17 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         (
             "3-dual-full",
             "⭐ 方案 3：双系统全功能（最推荐）",
-            "安卓 _a（Magisk Root + UFI-TOOLS + 防劫持）+ OpenWrt 25.12.5 _b（2GB 扩容 + Wi-Fi 中继 + 5 秒物理按键双向热切换）",
+            "当前原厂活动安卓槽（Magisk Root + UFI-TOOLS + 防劫持）+ 对面空闲槽 OpenWrt 25.12.5（自动适配 _a/_b · 2GB 扩容 + Wi-Fi 中继 + 5 秒按键双向热切换）",
         ),
         (
             "2-dual-stock-openwrt",
             "方案 2：原厂安卓零改动 + OpenWrt",
-            "安卓 _a 槽 100% 保持原厂不动；OpenWrt 25.12.5 装在 _b 槽（长按按键 5 秒切回原厂安卓）",
+            "当前原厂活动安卓槽 100% 保持原厂不动；OpenWrt 25.12.5 装在对面空闲槽（自动适配 _a/_b · 长按按键 5 秒切回原厂安卓）",
         ),
         (
             "1-android-ufi",
             "方案 1：仅安卓 Root + UFI-TOOLS",
-            "只给原厂安卓 _a 槽刷入 Magisk 28103 与 UFI-TOOLS 高级管理后台（:2333 / 网页终端 :1146），不装 OpenWrt",
+            "只给当前原厂活动安卓槽刷入 Magisk 28103 与 UFI-TOOLS 高级管理后台（自动适配 _a/_b · :2333 / 网页终端 :1146），不装 OpenWrt",
         ),
     ]
 
@@ -324,33 +1226,114 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self.root.configure(bg=PALETTE["bg"])
 
             self.workspace_dir = default_workspace_dir()
-            self.kit_store_dir = default_trusted_kit_store_dir()
-            self.tools_dir = default_trusted_tools_dir()
+            self._trusted_runtime_available = True
+            self._trusted_runtime_error = ""
+            if os.environ.get("F50PRO_KIT_STORE_DISABLED") == "1":
+                self._trusted_runtime_available = False
+                self._trusted_runtime_error = "admin_programdata_hardening_failed"
+                self.kit_store_dir: Path | None = None
+                self.tools_dir: Path | None = None
+            else:
+                try:
+                    self.kit_store_dir = default_trusted_kit_store_dir()
+                    self.tools_dir = default_trusted_tools_dir()
+                except Exception as exc:
+                    self._trusted_runtime_available = False
+                    self._trusted_runtime_error = str(exc)
+                    self.kit_store_dir = None
+                    self.tools_dir = None
             self.cache_dir = self.workspace_dir / "bundle-cache"
             self.workspace_dir.mkdir(parents=True, exist_ok=True)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-            # Security rule (P0-1): startup ALWAYS anchors to immutable bundled kit (never trusts writable caches unverified).
-            self.active_kit_root: Path = bundled_kit_root()
-            self.bundled_kit_version: str = resolve_kit_version(self.active_kit_root)
+            # Security rule (P0-1): anchor to bundled root unless verified patch was activated via bootstrap/cache.
+            if getattr(sys, "frozen", False) and getattr(sys, "_f50_verified_bundled_root", None) is not None:
+                b_root = bundled_kit_root()
+            else:
+                b_root = bundled_kit_root().resolve()
+            self.bundled_kit_version: str = resolve_kit_version(b_root)
+            self.active_kit_root: Path = b_root
             self.active_kit_version: str = self.bundled_kit_version
+            self.active_kit_sha256: str = ""
+            env_active = os.environ.get("F50PRO_ACTIVE_PATCH_ROOT", "").strip()
+            env_sha = os.environ.get("F50PRO_ACTIVE_PATCH_SHA256", "").strip().lower()
+            code_root_cmp = _CODE_ROOT if _USE_LEXICAL_ORIGIN else _CODE_ROOT.resolve()
+            rt_vroot = getattr(sys, "_f50_verified_runtime_root", None)
+            b_lex_cmp = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(b_root))))
+            rt_lex_cmp = (
+                os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(rt_vroot))))
+                if rt_vroot is not None
+                else ""
+            )
+            if env_active:
+                try:
+                    env_lex = Path(os.path.normpath(os.path.abspath(env_active)))
+                    env_lex_cmp = os.path.normcase(str(env_lex))
+                    if env_lex_cmp == b_lex_cmp:
+                        pass
+                    elif rt_lex_cmp and env_lex_cmp == rt_lex_cmp and _is_allowed_worker_kit_root(env_lex):
+                        self.active_kit_root = env_lex
+                        self.active_kit_version = (
+                            (os.environ.get("F50PRO_ACTIVE_PATCH_TAG") or "").strip()
+                            or resolve_kit_version(env_lex, prefer_cache_marker=True)
+                        )
+                        if len(env_sha) == 64:
+                            self.active_kit_sha256 = env_sha
+                        elif self.kit_store_dir is not None:
+                            ap_rec = _verifier_pm().read_active_patch(self.kit_store_dir)
+                            self.active_kit_sha256 = str((ap_rec or {}).get("src_sha256") or "").strip().lower()
+                    else:
+                        cand_active = Path(env_active).resolve()
+                        if cand_active != b_root and _is_allowed_worker_kit_root(cand_active):
+                            self.active_kit_root = cand_active
+                            self.active_kit_version = (
+                                (os.environ.get("F50PRO_ACTIVE_PATCH_TAG") or "").strip()
+                                or resolve_kit_version(cand_active, prefer_cache_marker=True)
+                            )
+                            if len(env_sha) == 64:
+                                self.active_kit_sha256 = env_sha
+                            elif self.kit_store_dir is not None:
+                                ap_rec = _verifier_pm().read_active_patch(self.kit_store_dir)
+                                self.active_kit_sha256 = str((ap_rec or {}).get("src_sha256") or "").strip().lower()
+                except Exception:
+                    pass
+            elif code_root_cmp != b_root and _is_allowed_worker_kit_root(code_root_cmp):
+                self.active_kit_root = code_root_cmp
+                self.active_kit_version = resolve_kit_version(self.active_kit_root, prefer_cache_marker=True)
+                if self.kit_store_dir is not None:
+                    ap_rec = _verifier_pm().read_active_patch(self.kit_store_dir)
+                    self.active_kit_sha256 = str((ap_rec or {}).get("src_sha256") or "").strip().lower()
 
             # Single thread-safe UI event queue: workers NEVER touch Tk widgets or Tk vars directly!
             self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
             self.full_log_lines: list[str] = []
             self.busy = False
             self.active_proc: subprocess.Popen[str] | None = None
+            self._active_cancel_event: threading.Event | None = None
             self.active_is_flash = False
             self.last_diag: dict[str, Any] | None = None
             self.last_usb_state: dict[str, Any] = {"state": "unknown", "query_ok": True, "present_modes": [], "label": "正在检测 USB 设备...", "issues": []}
+            self._last_drv_store: dict[str, Any] | None = None
             self._radar_running = False
+            self._update_check_running = False
+            self._update_check_seq = 0
+            self._pending_update_info: dict[str, Any] | None = None
             self._closing = False
             self._approved_plan: dict[str, Any] | None = None
             self._dynamic_wrap_labels: list[tuple[tk.Label, int]] = []
 
+            prefs = _load_gui_prefs(self.workspace_dir)
+            valid_mirrors = {m[0] for m in PRESET_MIRRORS}
+            saved_mirror = prefs.get("mirror_choice")
+            init_mirror = saved_mirror if isinstance(saved_mirror, str) and saved_mirror in valid_mirrors else PRESET_MIRRORS[0][0]
+
             # Form variables (read/written ONLY on the main Tk thread)
-            self.mirror_choice_var = tk.StringVar(value=PRESET_MIRRORS[0][0])
+            self.mirror_choice_var = tk.StringVar(value=init_mirror)
+            self._offline_event = threading.Event()
+            if self._is_offline_mode():
+                self._offline_event.set()
             self.custom_mirror_var = tk.StringVar(value="")
+            self.auto_check_updates_var = tk.BooleanVar(value=bool(prefs.get("auto_check_updates", True)))
             self.profile_var = tk.StringVar(value="3-dual-full")
             self.openclash_var = tk.BooleanVar(value=True)
             self.webui_host_var = tk.StringVar(value="auto")
@@ -371,10 +1354,18 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
             self._setup_styles()
             self._build_ui()
+            if not self._trusted_runtime_available:
+                self.status_step_var.set("受限降级模式：受保护运行目录 ACL 校验未通过（仅支持内置只读诊断/导出）")
+                self.log_ui(
+                    f"[WARN] ProgramData 安全运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已以受限只读模式启动，禁止写入补丁缓存或从外部目录执行提权工具。",
+                    "WARN",
+                )
             if not self._smoke_test:
                 self._drain_ui_queue()
                 self._refresh_env_cards_async()
                 self._schedule_usb_radar()
+                self.root.after(1500, self._confirm_startup_patch_healthy)
+                self.root.after(1200, self._maybe_auto_check_updates)
             self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         def _snapshot_config(self) -> dict[str, Any]:
@@ -393,10 +1384,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 mirror_prefix = normalize_mirror_prefix(custom) if custom else preset_val
 
             webui_host_raw = self.webui_host_var.get().strip() or "auto"
-            scripts_dir = bundled_kit_root() / "scripts"
-            if str(scripts_dir) not in sys.path:
-                sys.path.insert(0, str(scripts_dir))
-            from brom_backup import normalize_webui_host
+            _, normalize_webui_host, _, _, _, _ = _import_brom_webui_helpers()
 
             # Validate early, then pass raw validated input so bare IP (e.g. 192.168.10.1) keeps :8080 -> :80 fallback.
             normalize_webui_host(webui_host_raw)
@@ -471,7 +1459,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ).pack(anchor="w")
             tk.Label(
                 left_h,
-                text="仅支持中兴 F50 Pro 插卡版(B28) / 双eSIM版(B15) · 纯净公开 OpenWrt 25.12.5 · 官方摘要校验与自动排障",
+                text="支持中兴 F50 Pro (MU3356 · 已实测 B15/B28 · B16 支持备份与干跑兼容核验) · 纯净 OpenWrt 25.12.5 · 官方验签与热更新",
                 bg=PALETTE["header"],
                 fg="#94A3B8",
                 font=("Microsoft YaHei UI", 9),
@@ -479,6 +1467,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
             right_h = tk.Frame(hdr, bg=PALETTE["header"])
             right_h.pack(side="right")
+            ttk.Button(
+                right_h,
+                text="检查更新",
+                style="Action.TButton",
+                command=lambda: self._action_check_updates(manual=True),
+            ).pack(side="left", padx=(0, 8))
             self.kit_ver_badge = tk.Label(
                 right_h,
                 text=f"工具脚本: {self.active_kit_version}",
@@ -536,28 +1530,64 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             radar_btns.pack(side="right", padx=(8, 0))
             self.radar_btns = radar_btns
             ttk.Button(radar_btns, text="刷新设备", style="Action.TButton", command=self._trigger_radar_now).pack(side="left", padx=(0, 6))
-            ttk.Button(radar_btns, text="一键修驱动", style="Action.TButton", command=self._action_install_drivers).pack(side="left")
+            # Packed dynamically ONLY when driver store is missing 4D00/4D03 or live USB reports a driver issue
+            self.radar_drv_btn = ttk.Button(radar_btns, text="一键修驱动", style="Action.TButton", command=self._action_install_drivers)
 
-            # --- Main Notebook (4 Scrollable Guided Tabs) ---
-            self.nb = ttk.Notebook(self.root)
-            self.nb.pack(fill="both", expand=True, padx=12, pady=4)
+            # --- New Patch Notification Banner (shown dynamically above nb on update available) ---
+            self.update_banner_frame = tk.Frame(self.root, bg=PALETTE["info_bg"], highlightbackground="#60A5FA", highlightthickness=1, padx=12, pady=8)
+            upd_left = tk.Frame(self.update_banner_frame, bg=PALETTE["info_bg"])
+            upd_left.pack(side="left", fill="x", expand=True)
+            self.update_title_lbl = tk.Label(
+                upd_left, text="", bg=PALETTE["info_bg"], fg=PALETTE["info_fg"], font=("Microsoft YaHei UI", 10, "bold"), anchor="w"
+            )
+            self.update_title_lbl.pack(fill="x")
+            self.update_body_lbl = tk.Label(
+                upd_left, text="", bg=PALETTE["info_bg"], fg=PALETTE["text"], font=("Microsoft YaHei UI", 9), justify="left", anchor="w", wraplength=660
+            )
+            self.update_body_lbl.pack(fill="x", pady=(2, 0))
+            self._dynamic_wrap_labels.append((self.update_body_lbl, 280))
+            upd_btns = tk.Frame(self.update_banner_frame, bg=PALETTE["info_bg"])
+            upd_btns.pack(side="right", padx=(8, 0))
+            self.update_apply_btn = ttk.Button(upd_btns, text="一键下载并热更新", style="Primary.TButton", command=self._action_apply_pending_update)
+            self.update_apply_btn.pack(side="left", padx=(0, 6))
+            ttk.Button(upd_btns, text="查看详情", command=self._action_show_update_details).pack(side="left", padx=(0, 6))
+            ttk.Button(upd_btns, text="稍后提醒", command=self._hide_update_banner).pack(side="left")
 
-            self.tab_env = ScrollableTab(self.nb)
-            self.tab_cfg = ScrollableTab(self.nb)
-            self.tab_run = ScrollableTab(self.nb)
-            self.tab_tools = ScrollableTab(self.nb)
+            # --- Bottom Progress & Live Log Console (packed BEFORE nb so it is never pushed off-screen!) ---
+            bottom = tk.Frame(self.root, bg=PALETTE["bg"], padx=12, pady=6)
+            bottom.pack(side="bottom", fill="x", pady=(0, 4))
+            self.bottom_frame = bottom
 
-            self.nb.add(self.tab_env, text=" ① 环境体检与自动拉取 ")
-            self.nb.add(self.tab_cfg, text=" ② 方案与密码设置 ")
-            self.nb.add(self.tab_run, text=" ③ 备份、预览与一键刷机 ")
-            self.nb.add(self.tab_tools, text=" ④ 刷后体检与受控回退 ")
+            prog_row = tk.Frame(bottom, bg=PALETTE["bg"])
+            prog_row.pack(fill="x", pady=(0, 4))
+            tk.Label(prog_row, textvariable=self.status_step_var, bg=PALETTE["bg"], fg=PALETTE["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+            self.stop_btn = ttk.Button(prog_row, text="停止当前任务", command=self._action_stop_task, state="disabled")
+            self.stop_btn.pack(side="right", padx=(6, 0))
+            ttk.Button(prog_row, text="导出脱敏报告", command=self._action_export_diag).pack(side="right", padx=(6, 0))
+            ttk.Button(prog_row, text="清空日志", command=self._clear_log).pack(side="right")
 
-            self._build_tab_env()
-            self._build_tab_cfg()
-            self._build_tab_run()
-            self._build_tab_tools()
+            self.progress = ttk.Progressbar(bottom, mode="indeterminate")
+            self.progress.pack(fill="x", pady=(0, 6))
 
-            # --- Smart Auto-Troubleshooter Banner (shown automatically on error) ---
+            self.log_box = scrolledtext.ScrolledText(
+                bottom,
+                height=7,
+                font=("Consolas", 9),
+                bg="#0F172A",
+                fg="#E2E8F0",
+                insertbackground="#E2E8F0",
+                relief="flat",
+                padx=8,
+                pady=6,
+            )
+            self.log_box.pack(fill="both", expand=True)
+            self.log_box.tag_config("OK", foreground="#34D399")
+            self.log_box.tag_config("WARN", foreground="#FBBF24")
+            self.log_box.tag_config("ERR", foreground="#F87171")
+            self.log_box.tag_config("INFO", foreground="#93C5FD")
+            self.log_box.configure(state="disabled")
+
+            # --- Smart Auto-Troubleshooter Banner (shown dynamically above bottom_frame on error) ---
             self.diag_frame = tk.Frame(self.root, bg=PALETTE["err_bg"], highlightbackground="#FCA5A5", highlightthickness=1, padx=12, pady=8)
             self.diag_title_lbl = tk.Label(
                 self.diag_frame, text="", bg=PALETTE["err_bg"], fg=PALETTE["err_fg"], font=("Microsoft YaHei UI", 10, "bold"), anchor="w"
@@ -575,39 +1605,24 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ttk.Button(diag_btn_row, text="导出脱敏诊断报告", style="Action.TButton", command=self._action_export_diag).pack(side="left", padx=(0, 8))
             ttk.Button(diag_btn_row, text="关闭提示", command=self._hide_diag_banner).pack(side="right")
 
-            # --- Bottom Progress & Live Log Console ---
-            bottom = tk.Frame(self.root, bg=PALETTE["bg"], padx=12, pady=6)
-            bottom.pack(fill="x", pady=(0, 4))
-            self.bottom_frame = bottom
+            # --- Main Notebook (4 Scrollable Guided Tabs) ---
+            self.nb = ttk.Notebook(self.root)
+            self.nb.pack(side="top", fill="both", expand=True, padx=12, pady=4)
 
-            prog_row = tk.Frame(bottom, bg=PALETTE["bg"])
-            prog_row.pack(fill="x", pady=(0, 4))
-            tk.Label(prog_row, textvariable=self.status_step_var, bg=PALETTE["bg"], fg=PALETTE["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
-            self.stop_btn = ttk.Button(prog_row, text="停止当前任务", command=self._action_stop_task, state="disabled")
-            self.stop_btn.pack(side="right", padx=(6, 0))
-            ttk.Button(prog_row, text="导出脱敏报告", command=self._action_export_diag).pack(side="right", padx=(6, 0))
-            ttk.Button(prog_row, text="清空日志", command=self._clear_log).pack(side="right")
+            self.tab_env = ScrollableTab(self.nb)
+            self.tab_cfg = ScrollableTab(self.nb)
+            self.tab_run = ScrollableTab(self.nb)
+            self.tab_tools = ScrollableTab(self.nb)
 
-            self.progress = ttk.Progressbar(bottom, mode="indeterminate")
-            self.progress.pack(fill="x", pady=(0, 6))
+            self.nb.add(self.tab_env, text=" ① 环境体检与自动拉取 ")
+            self.nb.add(self.tab_cfg, text=" ② 方案与密码设置 ")
+            self.nb.add(self.tab_run, text=" ③ 备份、预览与一键刷机 ")
+            self.nb.add(self.tab_tools, text=" ④ 刷后体检与受控回退 ")
 
-            self.log_box = scrolledtext.ScrolledText(
-                bottom,
-                height=8,
-                font=("Consolas", 9),
-                bg="#0F172A",
-                fg="#E2E8F0",
-                insertbackground="#E2E8F0",
-                relief="flat",
-                padx=8,
-                pady=6,
-            )
-            self.log_box.pack(fill="both", expand=True)
-            self.log_box.tag_config("OK", foreground="#34D399")
-            self.log_box.tag_config("WARN", foreground="#FBBF24")
-            self.log_box.tag_config("ERR", foreground="#F87171")
-            self.log_box.tag_config("INFO", foreground="#93C5FD")
-            self.log_box.configure(state="disabled")
+            self._build_tab_env()
+            self._build_tab_cfg()
+            self._build_tab_run()
+            self._build_tab_tools()
 
             self.root.bind("<Configure>", self._on_root_resize)
 
@@ -619,13 +1634,34 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     except Exception:
                         pass
 
-        def _on_mirror_choice_changed(self, _event: Any = None) -> None:
-            is_off = False
+        def _is_offline_mode(self) -> bool:
             for name, val in PRESET_MIRRORS:
                 if name == self.mirror_choice_var.get():
-                    is_off = val == "__OFFLINE__"
-                    break
-            self.custom_mirror_entry.configure(state="disabled" if is_off else "normal")
+                    return val == "__OFFLINE__"
+            return False
+
+        def _on_mirror_choice_changed(self, _event: Any = None) -> None:
+            is_off = self._is_offline_mode()
+            self._update_check_seq += 1
+            if is_off:
+                self._offline_event.set()
+            else:
+                self._offline_event.clear()
+            if hasattr(self, "custom_mirror_entry"):
+                self.custom_mirror_entry.configure(state="disabled" if (is_off or self.busy) else "normal")
+            if is_off:
+                self._pending_update_info = None
+                self._hide_update_banner()
+            self._persist_gui_prefs()
+
+        def _persist_gui_prefs(self) -> None:
+            _save_gui_prefs(
+                self.workspace_dir,
+                {
+                    "auto_check_updates": bool(self.auto_check_updates_var.get()),
+                    "mirror_choice": self.mirror_choice_var.get(),
+                },
+            )
 
         def _build_tab_env(self) -> None:
             pad = self.tab_env.body
@@ -644,10 +1680,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 state="readonly",
                 width=34,
             )
+            self.mirror_combo = cb
             cb.pack(side="left", padx=(4, 12))
             cb.bind("<<ComboboxSelected>>", self._on_mirror_choice_changed)
             ttk.Label(row1, text="自定义 HTTPS 镜像（离线模式自动禁用）：", style="Card.TLabel").pack(side="left")
             self.custom_mirror_entry = ttk.Entry(row1, textvariable=self.custom_mirror_var, width=22)
+            self.custom_mirror_entry.configure(state="disabled" if self._is_offline_mode() else "normal")
             self.custom_mirror_entry.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
             row1b = tk.Frame(c1.inner, bg=PALETTE["card"])
@@ -658,6 +1696,35 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 style="Muted.TLabel",
             ).pack(side="left")
             ttk.Button(row1b, text="打开缓存目录", command=lambda: self._open_folder(self.cache_dir)).pack(side="right")
+
+            row1c = tk.Frame(c1.inner, bg=PALETTE["card"])
+            row1c.pack(fill="x", pady=(6, 0))
+            ttk.Checkbutton(
+                row1c,
+                text="启动时自动检查 GitHub 补丁更新（发现新补丁显示提醒）",
+                variable=self.auto_check_updates_var,
+                style="Card.TCheckbutton",
+                command=self._persist_gui_prefs,
+            ).pack(side="left")
+            is_patched_now = self.active_kit_root.resolve() != bundled_kit_root().resolve()
+            self.btn_revert_patch = ttk.Button(
+                row1c,
+                text="回退内置基线",
+                command=self._action_revert_patch,
+                state="normal" if is_patched_now else "disabled",
+            )
+            self.btn_revert_patch.pack(side="right")
+            ttk.Button(
+                row1c,
+                text="导入离线补丁 (.f50patch)",
+                command=self._action_import_offline_patch,
+            ).pack(side="right", padx=(0, 6))
+            ttk.Button(
+                row1c,
+                text="立即检查更新",
+                style="Action.TButton",
+                command=lambda: self._action_check_updates(manual=True),
+            ).pack(side="right", padx=(0, 6))
 
             c2 = self._make_card(pad)
             c2.pack(fill="x", pady=(0, 10))
@@ -840,7 +1907,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ttk.Label(left3, text="步骤 C：按已批准计划正式刷入与自动配网（约 5~10 分钟）", style="Title.TLabel").pack(anchor="w")
             d3 = tk.Label(
                 left3,
-                text="严格绑定步骤 B 的 flash_plan.json 摘要与本机设备指纹（方案 3 含二阶段写入安卓 _a），逐分区读回核对并保持防断网隔离。",
+                text="严格绑定步骤 B 的 flash_plan.json 摘要与本机设备指纹（方案 3 含二阶段写入活动安卓槽），逐分区读回核对并保持防断网隔离。",
                 bg=PALETTE["card"],
                 fg=PALETTE["muted"],
                 font=("Microsoft YaHei UI", 9),
@@ -850,7 +1917,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             )
             d3.pack(anchor="w", fill="x")
             self._dynamic_wrap_labels.append((d3, 290))
-            self.btn_execute = ttk.Button(r3, text="🚀 ③ 开始正式刷入", style="Primary.TButton", command=self._action_execute_auto)
+            degraded_init_state = "normal" if self._trusted_runtime_available else "disabled"
+            self.btn_execute = ttk.Button(r3, text="🚀 ③ 开始正式刷入", style="Primary.TButton", command=self._action_execute_auto, state=degraded_init_state)
             self.btn_execute.pack(side="right")
 
             c4 = self._make_card(pad, padding=10)
@@ -870,9 +1938,17 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ttk.Label(c1.inner, text="1. 刷后只读巡检 & 电脑防断网隔离管理（绝不在线解除隔离）", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
             row1 = tk.Frame(c1.inner, bg=PALETTE["card"])
             row1.pack(fill="x")
-            ttk.Button(row1, text="一键只读体检 (probe)", style="Action.TButton", command=self._action_probe).pack(side="left", padx=(0, 8))
-            ttk.Button(row1, text="修复 USB 网卡 + 防断网隔离", style="Action.TButton", command=self._action_repair_usb_net).pack(side="left", padx=(0, 8))
-            ttk.Button(row1, text="拔线后恢复原网卡快照", command=self._action_restore_host_net).pack(side="left")
+            degraded_state = "normal" if self._trusted_runtime_available else "disabled"
+            self.btn_probe = ttk.Button(row1, text="一键只读体检 (probe)", style="Action.TButton", command=self._action_probe, state=degraded_state)
+            self.btn_probe.pack(side="left", padx=(0, 8))
+            self.btn_repair_usb_net = ttk.Button(
+                row1, text="修复 USB 网卡 + 防断网隔离", style="Action.TButton", command=self._action_repair_usb_net, state=degraded_state
+            )
+            self.btn_repair_usb_net.pack(side="left", padx=(0, 8))
+            self.btn_restore_host_net = ttk.Button(
+                row1, text="拔线后恢复原网卡快照", command=self._action_restore_host_net, state=degraded_state
+            )
+            self.btn_restore_host_net.pack(side="left")
 
             c2 = self._make_card(pad)
             c2.pack(fill="x", pady=(0, 10))
@@ -891,8 +1967,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self._dynamic_wrap_labels.append((d2, 90))
             row2 = tk.Frame(c2.inner, bg=PALETTE["card"])
             row2.pack(fill="x")
-            ttk.Button(row2, text="受控切回原厂安卓", style="Action.TButton", command=self._action_rollback_a).pack(side="left", padx=(0, 8))
-            ttk.Button(row2, text="重装展锐 WinUSB 驱动 (--force --all)", command=self._action_install_drivers).pack(side="left", padx=(0, 8))
+            self.btn_rollback_a = ttk.Button(row2, text="受控切回原厂安卓", style="Action.TButton", command=self._action_rollback_a, state=degraded_state)
+            self.btn_rollback_a.pack(side="left", padx=(0, 8))
+            self.btn_install_drivers = ttk.Button(
+                row2, text="重装展锐 WinUSB 驱动 (--force --all)", command=self._action_install_drivers, state=degraded_state
+            )
+            self.btn_install_drivers.pack(side="left", padx=(0, 8))
             ttk.Button(row2, text="导出脱敏诊断报告 (.txt)", command=self._action_export_diag).pack(side="left")
 
         # ------------------------------------------------------------------
@@ -949,8 +2029,30 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 elif ev == "call":
                     try:
                         payload()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        err_msg = sanitize_diagnostic_text(
+                            f"[ERR] UI 回调执行异常：{type(exc).__name__}: {exc}",
+                            secrets=[
+                                s
+                                for s in (self.webui_pw_var.get(), self.wifi_pw_var.get(), self.custom_root_pw_var.get())
+                                if s
+                            ],
+                            extra_redact_paths=[self.workspace_dir, self.session_dir_var.get()],
+                        )
+                        try:
+                            print(err_msg, file=sys.stderr, flush=True)
+                        except Exception:
+                            pass
+                        ts = datetime.datetime.now().strftime("%H:%M:%S")
+                        formatted = f"[{ts}] {err_msg}"
+                        self.full_log_lines.append(formatted)
+                        try:
+                            self.log_box.configure(state="normal")
+                            self.log_box.insert("end", formatted + "\n", "ERR")
+                            self.log_box.see("end")
+                            self.log_box.configure(state="disabled")
+                        except Exception:
+                            pass
             self.root.after(60, self._drain_ui_queue)
 
         def _clear_log(self) -> None:
@@ -972,6 +2074,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self.active_is_flash = is_flash if is_busy else False
             if step_text:
                 self.status_step_var.set(step_text)
+            if hasattr(self, "mirror_combo"):
+                self.mirror_combo.configure(state="disabled" if is_busy else "readonly")
+            if hasattr(self, "custom_mirror_entry"):
+                self.custom_mirror_entry.configure(state="disabled" if (is_busy or self._is_offline_mode()) else "normal")
             if is_busy:
                 self.progress.start(12)
                 if self.active_is_flash:
@@ -988,7 +2094,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             steps_txt = "\n".join(f"  {i}. {s}" for i, s in enumerate(diag.get("steps") or [], 1))
             self.diag_body_lbl.configure(text=f"原因：{diag['cause']}\n建议操作：\n{steps_txt}")
             self.diag_fix_btn.configure(text=diag.get("fix_label") or "一键修复")
-            self.diag_frame.pack(fill="x", padx=12, pady=(4, 2), before=self.bottom_frame)
+            self.diag_frame.pack_forget()
+            self.diag_frame.pack(side="bottom", fill="x", padx=12, pady=(4, 2), before=self.nb)
 
         def _hide_diag_banner(self) -> None:
             self.diag_frame.pack_forget()
@@ -1033,6 +2140,13 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["F50PRO_ACTIVE_PATCH_ROOT"] = str(cfg["kit_root"])
+            env["F50PRO_ACTIVE_PATCH_TAG"] = str(cfg["kit_version"])
+            if cfg["kit_root"] != bundled_kit_root().resolve() and self.active_kit_sha256:
+                env["F50PRO_ACTIVE_PATCH_SHA256"] = self.active_kit_sha256
+            else:
+                env.pop("F50PRO_ACTIVE_PATCH_SHA256", None)
             mirror = cfg["mirror_prefix"]
             if mirror and mirror != "__OFFLINE__":
                 env["F50PRO_GITHUB_MIRROR"] = mirror
@@ -1128,7 +2242,24 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             elif state == "brom":
                 self.radar_hint_lbl.configure(text="已处于展锐刷机口且全部接口均绑定 WinUSB，可执行受控操作。", bg=bg, fg=PALETTE["text"])
 
-            self.btn_execute.configure(state="disabled" if wrong_model else "normal")
+            self.btn_execute.configure(state="disabled" if (wrong_model or not self._trusted_runtime_available) else "normal")
+            self._update_radar_driver_btn()
+
+        def _update_radar_driver_btn(self) -> None:
+            if not self._trusted_runtime_available:
+                if self.radar_drv_btn.winfo_manager():
+                    self.radar_drv_btn.pack_forget()
+                return
+            drv = self._last_drv_store
+            drv_bad = drv is not None and (not drv.get("installed") or bool(drv.get("conflicting_serial_infs")))
+            usb_bad = any(
+                i.get("code") == "BROM_DRIVER_NOT_WINUSB" for i in (self.last_usb_state.get("issues") or [])
+            )
+            if drv_bad or usb_bad:
+                if self.radar_drv_btn.winfo_manager() != "pack":
+                    self.radar_drv_btn.pack(side="left")
+            elif self.radar_drv_btn.winfo_manager():
+                self.radar_drv_btn.pack_forget()
 
         # ------------------------------------------------------------------
         # Environment Cards Refresh
@@ -1137,17 +2268,23 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             session_dir = Path(self.session_dir_var.get())
             tools_dir = self.tools_dir
             kit_ver = self.active_kit_version
+            trusted_ok = self._trusted_runtime_available
+            trusted_err = self._trusted_runtime_error
 
             def worker() -> None:
                 admin = is_windows_admin()
-                p_tools = check_native_tool_path_compat(tools_dir)
                 p_sess = check_native_tool_path_compat(session_dir)
+                if not trusted_ok or tools_dir is None:
+                    p_tools = {"ok": False, "reason": f"受保护目录 ACL 校验未通过 ({trusted_err or 'ProgramData'})"}
+                    spd_ok = False
+                else:
+                    p_tools = check_native_tool_path_compat(tools_dir)
+                    spd_ok = (tools_dir / "host-tools-win64" / "spd_dump_251" / "spd_dump.exe").is_file()
                 path_ok = p_tools["ok"] and p_sess["ok"]
                 path_msg = "通过" if path_ok else (p_tools.get("reason") or p_sess.get("reason") or "路径不兼容")
                 disk = check_disk_space(session_dir)
                 drv = inspect_unisoc_drivers()
                 adb_pub = (Path.home() / ".android" / "adbkey.pub").is_file()
-                spd_ok = (tools_dir / "host-tools-win64" / "spd_dump_251" / "spd_dump.exe").is_file()
                 self._post_ui("call", lambda: self._render_env_cards(admin, path_ok, path_msg, disk, drv, adb_pub, spd_ok, kit_ver))
 
             threading.Thread(target=worker, daemon=True).start()
@@ -1163,6 +2300,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             spd_ok: bool,
             kit_ver: str,
         ) -> None:
+            self._last_drv_store = drv
             self.kit_ver_badge.configure(text=f"工具脚本: {kit_ver}")
             self.env_labels["admin"].configure(
                 text="通过（已获得管理员权限）" if admin else "未通过：请关闭程序并右键「以管理员身份运行」",
@@ -1198,6 +2336,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 text="已就绪 (~/.android/adbkey.pub)" if adb_pub else "尚未生成（点击一键体检将自动生成）",
                 fg=PALETTE["ok_fg"] if adb_pub else PALETTE["warn_fg"],
             )
+            self._update_radar_driver_btn()
 
         # ------------------------------------------------------------------
         # Subprocess Worker Runner (stdin pipe secrets + bounded timeout watchdog)
@@ -1211,8 +2350,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             timeout_sec: float | None = 300.0,
         ) -> tuple[int, str]:
             out_lines: list[str] = []
+            out_lock = threading.Lock()
             use_stdin = stdin_secrets is not None
-            redact_paths = [self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]]
+            redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
@@ -1222,30 +2362,41 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 encoding="utf-8",
                 errors="replace",
                 env=self._worker_env_from_cfg(cfg),
-                **_no_window_kwargs(),
+                **_popen_process_group_kwargs(),
             )
             self.active_proc = proc
+            cancel_ev = threading.Event()
             timed_out = threading.Event()
+            self._active_cancel_event = cancel_ev
             timer: threading.Timer | None = None
+            reader_thread: threading.Thread | None = None
 
             if timeout_sec is not None:
                 def _watchdog() -> None:
                     timed_out.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=5.0)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                    _kill_process_tree(proc)
 
                 timer = threading.Timer(timeout_sec, _watchdog)
                 timer.daemon = True
                 timer.start()
+
+            def _drain_stdout() -> None:
+                if proc.stdout is None:
+                    return
+                try:
+                    for raw in proc.stdout:
+                        line = raw.rstrip("\r\n")
+                        with out_lock:
+                            out_lines.append(line)
+                        self.log_from_worker(line, secrets=cfg["secrets"], extra_redact_paths=redact_paths)
+                except (ValueError, OSError):
+                    pass
+
+            if proc.stdout is not None:
+                reader_thread = threading.Thread(target=_drain_stdout, daemon=True)
+                reader_thread.start()
+
+            rc = -1
             try:
                 if use_stdin and proc.stdin is not None:
                     try:
@@ -1257,20 +2408,62 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                             proc.stdin.close()
                         except Exception:
                             pass
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    line = raw.rstrip("\r\n")
-                    out_lines.append(line)
-                    self.log_from_worker(line, secrets=cfg["secrets"], extra_redact_paths=redact_paths)
-                rc = proc.wait()
+
+                deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
+                while True:
+                    if cancel_ev.is_set() or timed_out.is_set():
+                        _kill_process_tree(proc)
+                        try:
+                            rc = proc.wait(timeout=1.0)
+                        except Exception:
+                            rc = -15
+                        break
+                    step_to = 0.25
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            timed_out.set()
+                            _kill_process_tree(proc)
+                            try:
+                                rc = proc.wait(timeout=1.0)
+                            except Exception:
+                                rc = -15
+                            break
+                        step_to = min(0.25, rem)
+                    try:
+                        rc = proc.wait(timeout=step_to)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+
+                if reader_thread is not None:
+                    reader_thread.join(timeout=1.0)
+                    if reader_thread.is_alive():
+                        _kill_process_tree(proc)
+                        reader_thread.join(timeout=0.5)
             finally:
                 if timer is not None:
                     timer.cancel()
+                if proc.stdout is not None and (reader_thread is None or not reader_thread.is_alive()):
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
                 self.active_proc = None
+                self._active_cancel_event = None
+
+            with out_lock:
+                combined = "\n".join(out_lines)
             if timed_out.is_set():
-                out_lines.append(f"[ERR] Non-flash worker subprocess timed out after {int(timeout_sec or 0)}s and was terminated.")
-                return 124, "\n".join(out_lines)
-            return rc, "\n".join(out_lines)
+                msg = f"[ERR] Non-flash worker subprocess timed out after {int(timeout_sec or 0)}s and was terminated."
+                combined = f"{combined}\n{msg}" if combined else msg
+                return 124, combined
+            if cancel_ev.is_set():
+                return (rc if isinstance(rc, int) and rc != 0 else -15), combined
+            return rc, combined
+
+        def _set_active_proc(self, proc: subprocess.Popen[str] | None) -> None:
+            self.active_proc = proc
 
         def _launch_bg_task(
             self,
@@ -1290,11 +2483,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 return
             self._hide_diag_banner()
             self._set_busy(True, title, is_flash=is_flash)
+            self.log_ui(f"[INFO] ▶ {title}", "INFO")
 
             def wrapper() -> None:
                 succeeded = False
                 result: Any = None
-                redact_paths = [self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]]
+                redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
                 try:
                     result = fn(cfg)
                     succeeded = True
@@ -1322,10 +2516,14 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             if self.active_is_flash:
                 messagebox.showerror("禁止中断", "当前处于写入/校验阶段，禁止强行停止！")
                 return
-            if not self.active_proc:
+            cancel_ev = getattr(self, "_active_cancel_event", None)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            proc = self.active_proc
+            if not proc:
                 return
             try:
-                self.active_proc.terminate()
+                threading.Thread(target=_kill_process_tree, args=(proc,), daemon=True).start()
                 self.log_ui("[WARN] 用户已终止当前非写入任务。", "WARN")
             except Exception as exc:
                 self.log_ui(f"[ERR] 停止进程失败：{exc}", "ERR")
@@ -1335,6 +2533,8 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         # ------------------------------------------------------------------
         def _action_full_prepare(self) -> None:
             def task(cfg: dict[str, Any]) -> None:
+                if not self._trusted_runtime_available or cfg["tools_dir"] is None:
+                    raise RuntimeError(f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝执行外部工具或写入补丁存储区。")
                 for p in (cfg["tools_dir"], cfg["session_dir"]):
                     compat = check_native_tool_path_compat(p)
                     if not compat["ok"]:
@@ -1347,30 +2547,51 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 if not disk["ok"]:
                     raise RuntimeError(f"磁盘剩余空间不足：仅剩 {disk['free_gb']} GB，至少需要 15 GB。")
 
+                pm = _verifier_pm()
                 kit_root = cfg["kit_root"]
                 kit_ver = cfg["kit_version"]
 
-                # 1. Auto-update source kit ONLY via official direct GitHub trust anchor + protocol/policy gate
-                if cfg["offline"]:
-                    self.log_from_worker(f"[INFO] 离线模式：使用内置不可变基线脚本（{kit_ver}）。", "INFO")
+                # 1. Check for signed Ed25519 hot-patch updates; keyless mode stays strictly on the bundled baseline.
+                if cfg["offline"] or self._offline_event.is_set():
+                    self.log_from_worker(f"[INFO] 离线模式：使用当前已校验脚本（{kit_ver}）。", "INFO")
+                elif self.kit_store_dir is None or os.environ.get("F50PRO_KIT_STORE_DISABLED") == "1":
+                    self.log_from_worker(f"[WARN] 安全存储区受限，跳过在线补丁检查，继续使用当前脚本（{kit_ver}）。", "WARN")
+                elif pm.resolve_patch_signing_pubkey() is None:
+                    self.log_from_worker(
+                        f"[INFO] 当前为无公钥基线构建，仅运行内置已校验脚本（{kit_ver}；如需获取新版本请前往 GitHub 下载官方安装包）。",
+                        "INFO",
+                    )
                 else:
-                    self.log_from_worker("直连官方 GitHub 检查最新兼容版本（摘要不经过第三方镜像，且拒绝降级与非 25.12.5 策略）...", "INFO")
+                    eff_min = pm.effective_min_tag(self.kit_store_dir, cfg["bundled_kit_version"], cfg["kit_version"])
+                    self.log_from_worker("直连官方/镜像检查最新 Ed25519 签名热补丁...", "INFO")
                     try:
-                        rel = fetch_latest_release_info()
-                        self.log_from_worker(f"[OK] 官方 GitHub 最新版本：{rel['tag']} ({rel['name']})", "OK")
-                        dl = download_and_verify_kit_release(
-                            rel,
-                            kit_store_dir=self.kit_store_dir,
-                            mirror_prefix=cfg["mirror_prefix"],
-                            min_tag=cfg["bundled_kit_version"],
-                            log_cb=lambda m: self.log_from_worker(m, secrets=cfg["secrets"]),
+                        chk = pm.check_for_patch_update(
+                            cfg["kit_version"],
+                            mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
                         )
-                        kit_root = Path(dl["kit_root"])
-                        kit_ver = str(dl["tag"])
-                        self._post_ui("call", lambda kr=kit_root, kv=kit_ver: self._set_active_kit(kr, kv))
+                        if chk.get("update_available") and chk.get("update_kind") == "hot_patch":
+                            dl = pm.apply_online_patch_update(
+                                chk,
+                                kit_store_dir=self.kit_store_dir,
+                                mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
+                                min_tag=eff_min,
+                                log_cb=lambda m: self.log_from_worker(m, secrets=cfg["secrets"]),
+                            )
+                            new_tag = str(dl["tag"])
+                            # Keep the running process pinned to its active generation until restart.
+                            self._post_ui(
+                                "call",
+                                lambda nt=new_tag: self._mark_pending_restart_badge(nt),
+                            )
+                            self.log_from_worker(
+                                f"[OK] 新签名补丁 {new_tag} 已验签落盘，将在重启助手后激活生效；本次体检继续使用当前一代（{kit_ver}）。",
+                                "OK",
+                            )
+                        else:
+                            self.log_from_worker(f"[OK] 当前脚本已满足最新签名状态（{kit_ver}）。", "OK")
                     except Exception as exc:
                         self.log_from_worker(
-                            f"[WARN] 未切换在线更新脚本，将继续使用内置已校验脚本（{kit_ver}）：{exc}",
+                            f"[WARN] 未切换签名热补丁，将继续使用当前已校验脚本（{kit_ver}）：{exc}",
                             "WARN",
                         )
 
@@ -1411,13 +2632,18 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         manifest_path=kit_root / "assets" / "release-manifest.json",
                         cache_dir=cfg["cache_dir"],
                         log_cb=lambda m: self.log_from_worker(m),
+                        on_proc=self._set_active_proc,
                     )
                     if not res.get("ok"):
                         raise RuntimeError(res.get("error") or f"展锐 WinUSB 驱动安装未通过核验：{res.get('output', '')}")
                     self.log_from_worker("[OK] 展锐 WinUSB 驱动（1782:4D00 & 4D03）已认证预装并复核通过！", "OK")
 
-                # 4. Auto-generate ADB RSA keypair
-                adb_res = ensure_adb_pubkey(cfg["tools_dir"])
+                # 4. Auto-generate ADB RSA keypair (only after strict manifest-zip verification of adb.exe)
+                adb_res = ensure_adb_pubkey(
+                    cfg["tools_dir"],
+                    manifest_path=kit_root / "assets" / "release-manifest.json",
+                    cache_dir=cfg["cache_dir"],
+                )
                 if not adb_res.get("ok"):
                     raise RuntimeError(str(adb_res.get("error")))
                 self.log_from_worker("[OK] 本机 ADB RSA 公钥 (~/.android/adbkey.pub) 已就绪。", "OK")
@@ -1451,39 +2677,352 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self.active_kit_root = kit_root
             self.active_kit_version = kit_ver
             self.kit_ver_badge.configure(text=f"工具脚本: {kit_ver}")
+            if hasattr(self, "btn_revert_patch"):
+                is_patched_now = Path(kit_root).resolve() != bundled_kit_root().resolve()
+                self.btn_revert_patch.configure(state="normal" if is_patched_now else "disabled")
+            self._invalidate_approved_plan()
             if changed:
-                self._invalidate_approved_plan()
+                self._update_check_seq += 1
+                self._pending_update_info = None
+                self._hide_update_banner()
+
+        def _mark_pending_restart_badge(self, target_label: str) -> None:
+            self._update_check_seq += 1
+            self._pending_update_info = None
+            self._hide_update_banner()
+            self._invalidate_approved_plan()
+            self.kit_ver_badge.configure(text=f"工具脚本: {self.active_kit_version} (待重启→{target_label})")
+
+        def _confirm_startup_patch_healthy(self) -> None:
+            try:
+                if self.kit_store_dir is not None and self.active_kit_root.resolve() != bundled_kit_root().resolve():
+                    _verifier_pm().confirm_boot_healthy(
+                        self.kit_store_dir,
+                        self.active_kit_version,
+                        src_sha256=self.active_kit_sha256,
+                    )
+            except Exception:
+                pass
+
+        def _maybe_auto_check_updates(self) -> None:
+            if self._closing or self.busy or not self.auto_check_updates_var.get():
+                return
+            if self._is_offline_mode():
+                return
+            self._action_check_updates(manual=False)
+
+        def _show_update_banner(self, info: dict[str, Any]) -> None:
+            self._pending_update_info = info
+            cur_v = str(info.get("current_version") or self.active_kit_version)
+            new_v = str(info.get("latest_version") or "")
+            kind = info.get("update_kind")
+            ch_lbl = "Ed25519 签名补丁" if info.get("trust_channel") == "ed25519_signed_patch" else "GitHub 官方源直连"
+            if kind == "full_installer":
+                self.update_title_lbl.configure(text=f"🔔 发现新版完整程序 {new_v}（当前：{cur_v}，运行壳已升级）")
+                self.update_apply_btn.configure(text="前往 GitHub 下载新版")
+            else:
+                self.update_title_lbl.configure(text=f"🔔 发现新版本补丁 {new_v}（当前：{cur_v} · {ch_lbl}）")
+                self.update_apply_btn.configure(text="一键下载并热更新（重启生效）")
+            raw_log = str(info.get("changelog") or "").strip().splitlines()
+            preview = " / ".join(ln.strip() for ln in raw_log[:2] if ln.strip()) or "包含问题修复与兼容增强，点击查看详情或立即应用。"
+            sz_kb = round(int(info.get("archive_size") or 0) / 1024, 1)
+            sz_note = f"（约 {sz_kb} KB）" if sz_kb > 0 else ""
+            self.update_body_lbl.configure(text=f"{preview}{sz_note}")
+            self.update_banner_frame.pack_forget()
+            self.update_banner_frame.pack(side="top", fill="x", padx=12, pady=(2, 2), before=self.nb)
+
+        def _hide_update_banner(self) -> None:
+            self.update_banner_frame.pack_forget()
+
+        def _action_show_update_details(self) -> None:
+            info = self._pending_update_info
+            if not info:
+                return
+            msg = (
+                f"当前版本：{info.get('current_version')}\n"
+                f"最新版本：{info.get('latest_version')}\n"
+                f"可信通道：{info.get('trust_channel')}\n"
+                f"更新类型：{info.get('update_kind')}\n\n"
+                f"更新说明：\n{info.get('changelog') or '(无)'}\n\n"
+                f"发布页面：{info.get('release_url') or ''}"
+            )
+            messagebox.showinfo("补丁更新详情", msg)
+
+        def _action_check_updates(self, *, manual: bool = True) -> None:
+            if self._update_check_running:
+                return
+            if self.active_is_flash:
+                return
+            try:
+                cfg = self._snapshot_config()
+            except Exception as exc:
+                if manual:
+                    messagebox.showerror("配置无效", str(exc))
+                return
+            if cfg["offline"]:
+                if manual:
+                    messagebox.showinfo("离线模式", "当前选择了「仅离线本地模式」，如需在线检查请切换为直连或国内 HTTPS 镜像，或使用「导入离线补丁 (.f50patch)」。")
+                return
+
+            self._update_check_running = True
+            check_seq = self._update_check_seq
+            if manual:
+                self.log_ui("[INFO] ▶ 正在检查 GitHub 补丁更新...", "INFO")
+
+            def worker() -> None:
+                try:
+                    pm = _verifier_pm()
+                    res = pm.check_for_patch_update(
+                        cfg["kit_version"],
+                        mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
+                    )
+
+                    def _apply_ui_result() -> None:
+                        if self._closing or self._update_check_seq != check_seq or self._is_offline_mode():
+                            return
+                        if res.get("update_available"):
+                            self._show_update_banner(res)
+                        else:
+                            self._hide_update_banner()
+                            if manual:
+                                messagebox.showinfo(
+                                    "已是最新版本",
+                                    f"当前使用版本：{res['current_version']}\n远端最新版本：{res['latest_version']}\n暂无需下载补丁。",
+                                )
+
+                    if res.get("update_available"):
+                        self.log_from_worker(
+                            f"[INFO] 发现新版本补丁 {res['latest_version']}（当前 {res['current_version']} · {res['trust_channel']}）",
+                            "INFO",
+                        )
+                    elif manual:
+                        self.log_from_worker(
+                            f"[OK] 当前已是最新版本（{res['current_version']}，远端最新：{res['latest_version']}）。",
+                            "OK",
+                        )
+                    self._post_ui("call", _apply_ui_result)
+                except Exception as exc:
+                    if manual:
+                        err_txt = str(exc)
+                        self.log_from_worker(f"[WARN] 检查补丁更新失败：{err_txt}", "WARN", secrets=cfg["secrets"])
+
+                        def _show_err() -> None:
+                            if self._closing or self._update_check_seq != check_seq or self._is_offline_mode():
+                                return
+                            messagebox.showwarning("检查更新失败", err_txt)
+
+                        self._post_ui("call", _show_err)
+                finally:
+                    self._update_check_running = False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _action_apply_pending_update(self) -> None:
+            if self.active_is_flash or self.busy:
+                messagebox.showwarning("任务进行中", "当前正在执行任务，无法同时应用补丁。")
+                return
+            if not self._trusted_runtime_available or self.kit_store_dir is None:
+                messagebox.showerror("受保护存储区不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}），拒绝写入热补丁。")
+                return
+            try:
+                cfg_now = self._snapshot_config()
+            except Exception as exc:
+                messagebox.showerror("配置无效", str(exc))
+                return
+            if cfg_now["offline"] or self._offline_event.is_set():
+                self._hide_update_banner()
+                messagebox.showinfo("离线模式", "当前处于「仅离线本地模式」，已阻止联网下载或打开外部链接；如需热更新请切换在线通道或导入离线 .f50patch。")
+                return
+            info = self._pending_update_info
+            if not info or not info.get("update_available"):
+                messagebox.showinfo("无可用更新", "请先点击「检查更新」。")
+                return
+            if info.get("update_kind") == "full_installer":
+                url = str(info.get("release_url") or "")
+                if url:
+                    webbrowser.open(url)
+                messagebox.showinfo("需要完整版安装包", f"版本 {info.get('latest_version')} 请从官方发布页下载完整签名安装包：\n{url}")
+                return
+
+            store_dir = self.kit_store_dir
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                if cfg["offline"] or self._offline_event.is_set():
+                    raise RuntimeError("离线模式下已禁止在线下载补丁。")
+                pm = _verifier_pm()
+                mirror = "" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"]
+                eff_min = pm.effective_min_tag(store_dir, cfg["bundled_kit_version"], cfg["kit_version"])
+                return pm.apply_online_patch_update(
+                    info,
+                    kit_store_dir=store_dir,
+                    mirror_prefix=mirror,
+                    min_tag=eff_min,
+                    log_cb=lambda m: self.log_from_worker(m, secrets=cfg["secrets"]),
+                )
+
+            def on_ok(res: dict[str, Any]) -> None:
+                self._mark_pending_restart_badge(str(res["tag"]))
+                if messagebox.askyesno(
+                    "补丁更新已就绪",
+                    f"已通过 Ed25519 验签并安装补丁 {res['tag']}。\n\n为保证界面与工作进程版本严格一致，请立即重启刷机助手使其生效。",
+                ):
+                    self._restart_self()
+
+            self._launch_bg_task(f"正在下载并校验补丁 {info.get('latest_version')}...", task, on_success=on_ok)
+
+        def _action_import_offline_patch(self) -> None:
+            if self.active_is_flash or self.busy:
+                messagebox.showwarning("任务进行中", "当前正在执行任务，无法同时导入补丁。")
+                return
+            if not self._trusted_runtime_available or self.kit_store_dir is None:
+                messagebox.showerror("受保护存储区不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}），拒绝导入离线补丁。")
+                return
+            pm = _verifier_pm()
+            if pm.resolve_patch_signing_pubkey() is None:
+                messagebox.showwarning(
+                    "未配置签名公钥",
+                    "当前运行环境未内置发布者 Ed25519 公钥，出于安全红线禁止导入未验签的离线 .f50patch 文件。",
+                )
+                return
+            picked = filedialog.askopenfilename(
+                initialdir=str(self.workspace_dir),
+                title="选择离线签名补丁包 (.f50patch)",
+                filetypes=[("F50Pro 签名补丁包", "*.f50patch"), ("All files", "*.*")],
+            )
+            if not picked:
+                return
+            patch_path = Path(picked)
+            store_dir = self.kit_store_dir
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                eff_min = pm.effective_min_tag(store_dir, cfg["bundled_kit_version"], cfg["kit_version"])
+                return pm.install_signed_patch_archive(
+                    patch_path,
+                    kit_store_dir=store_dir,
+                    min_tag=eff_min,
+                    log_cb=lambda m: self.log_from_worker(m, secrets=cfg["secrets"]),
+                )
+
+            def on_ok(res: dict[str, Any]) -> None:
+                self._mark_pending_restart_badge(str(res["tag"]))
+                if messagebox.askyesno(
+                    "离线补丁安装成功",
+                    f"已验签并安装离线补丁 {res['tag']}。\n\n是否立即重启程序使新版生效？",
+                ):
+                    self._restart_self()
+
+            self._launch_bg_task(f"正在验签并导入离线补丁 {patch_path.name}...", task, on_success=on_ok)
+
+        def _action_revert_patch(self) -> None:
+            if self.active_is_flash or self.busy:
+                messagebox.showwarning("任务进行中", "当前正在执行任务，请等待完成后再回退。")
+                return
+            if not self._trusted_runtime_available or self.kit_store_dir is None:
+                messagebox.showerror("受保护存储区不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}）。")
+                return
+            pm = _verifier_pm()
+            active_now = pm.read_active_patch(self.kit_store_dir)
+            if active_now is None:
+                messagebox.showinfo("未激活热补丁", f"当前未检测到激活的热补丁，客户端将继续使用内置基线版本 ({self.bundled_kit_version})。")
+                return
+            shown_tag = str(active_now.get("tag") or "")
+            shown_sha = str(active_now.get("src_sha256") or "").strip().lower()
+            sha_note = f" [{shown_sha[:8]}]" if shown_sha else ""
+            if not messagebox.askyesno(
+                "回退内置基线",
+                f"确定清除当前激活的补丁 ({shown_tag}{sha_note}) 并恢复使用软件内置基线版本 ({self.bundled_kit_version}) 吗？",
+            ):
+                return
+            if not pm.clear_active_patch(
+                self.kit_store_dir,
+                expected_tag=shown_tag,
+                expected_src_sha256=shown_sha,
+            ):
+                messagebox.showwarning(
+                    "激活状态已变更",
+                    "检测到当前激活的补丁已变更为其他版本/代次，本次未清除最新激活记录，请重新确认。",
+                )
+                return
+            self._mark_pending_restart_badge(f"基线 {self.bundled_kit_version}")
+            self.log_ui(f"[OK] 已取消激活热补丁，重启后将使用内置基线版本 {self.bundled_kit_version}。", "OK")
+            if messagebox.askyesno("已切换回内置基线", "是否立即重启软件使内置基线完整生效？"):
+                self._restart_self()
+
+        def _restart_self(self) -> None:
+            try:
+                if getattr(sys, "frozen", False):
+                    cmd = [sys.executable]
+                else:
+                    boot = bundled_kit_root() / "gui_bootstrap.py"
+                    is_patched_proc = bool(
+                        _CODE_ROOT != bundled_kit_root()
+                        or getattr(sys, "_f50_verified_runtime_root", None) is not None
+                    )
+                    if boot.is_file() and not _path_is_link_or_reparse(boot):
+                        cmd = [sys.executable, str(boot)]
+                    elif is_patched_proc:
+                        raise RuntimeError(f"Immutable bundled bootstrap missing or untrusted: {boot}")
+                    else:
+                        cmd = [sys.executable, str(_THIS_FILE)]
+                subprocess.Popen(cmd, close_fds=(sys.platform != "win32"))
+            except Exception as exc:
+                messagebox.showerror("重启失败", f"请手动关闭后重新打开软件：\n{exc}")
+                return
+            self._closing = True
+            self.root.destroy()
 
         def _action_install_drivers(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行提权驱动安装器。")
+                return
             def task(cfg: dict[str, Any]) -> None:
-                # Security rule (New P0-1): ALWAYS re-authenticate host_tools_win64 pack via fetch-assets & manifest zip
-                # BEFORE launching elevated qmk_driver_installer.exe (never trust an existing file by presence alone!).
-                self.log_from_worker("[INFO] 校验并认证 host_tools_win64 驱动安装包哈希...", "INFO")
-                args = [
-                    "fetch-assets",
-                    "--host-platform",
-                    "win64",
-                    "--profile",
-                    "none",
-                    "--packs",
-                    "host_tools_win64",
-                    "--cache-dir",
-                    str(cfg["cache_dir"]),
-                    "--tools-dir",
-                    str(cfg["tools_dir"]),
-                ]
-                if cfg["offline"]:
-                    args.append("--offline-only")
-                rc, out = self._run_subprocess_streaming(
-                    build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=300.0
+                if not self._trusted_runtime_available or cfg["tools_dir"] is None:
+                    raise RuntimeError(f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝从外部目录执行提权驱动安装器。")
+                if not is_windows_admin():
+                    raise RuntimeError("需要管理员权限才能安装 Windows 驱动，请关闭程序并右键「以管理员身份运行」。")
+                manifest_p = cfg["kit_root"] / "assets" / "release-manifest.json"
+                # Fast-path: if extracted qmk_driver_installer.exe & unisoc_drivers.txt already pass
+                # manifest-zip SHA-256 verification locally, skip blocking network fetch-assets!
+                pre_integrity = verify_win64_driver_installer_integrity(
+                    cfg["tools_dir"],
+                    manifest_path=manifest_p,
+                    cache_dir=cfg["cache_dir"],
                 )
-                if rc != 0:
-                    raise RuntimeError(f"认证驱动工具包失败：\n{out[-1000:]}")
+                if pre_integrity.get("ok"):
+                    self.log_from_worker("[OK] 本地 host_tools_win64 驱动安装包已通过官方 SHA-256 校验，直接执行安装。", "OK")
+                else:
+                    # Security rule (New P0-1): ALWAYS re-authenticate host_tools_win64 pack via fetch-assets & manifest zip
+                    # BEFORE launching elevated qmk_driver_installer.exe (never trust an unverified local file!).
+                    self.log_from_worker(
+                        "[INFO] 本地未命中已校验的 host_tools_win64，正在拉取并认证驱动安装包（若直连 GitHub 较慢，可点右侧「停止当前任务」并在 ① 切换国内加速镜像）...",
+                        "INFO",
+                    )
+                    args = [
+                        "fetch-assets",
+                        "--host-platform",
+                        "win64",
+                        "--profile",
+                        "none",
+                        "--packs",
+                        "host_tools_win64",
+                        "--cache-dir",
+                        str(cfg["cache_dir"]),
+                        "--tools-dir",
+                        str(cfg["tools_dir"]),
+                    ]
+                    if cfg["offline"]:
+                        args.append("--offline-only")
+                    rc, out = self._run_subprocess_streaming(
+                        build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=300.0
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"认证驱动工具包失败：\n{out[-1000:]}")
                 res = install_unisoc_winusb_drivers(
                     cfg["tools_dir"],
-                    manifest_path=cfg["kit_root"] / "assets" / "release-manifest.json",
+                    manifest_path=manifest_p,
                     cache_dir=cfg["cache_dir"],
                     log_cb=lambda m: self.log_from_worker(m),
+                    on_proc=self._set_active_proc,
                 )
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error") or f"驱动安装未通过核验：\n{res.get('output', '')}")
@@ -1494,7 +3033,38 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
         def _action_generate_adb_key(self) -> None:
             def task(cfg: dict[str, Any]) -> None:
-                res = ensure_adb_pubkey(cfg["tools_dir"])
+                if not self._trusted_runtime_available or cfg["tools_dir"] is None:
+                    raise RuntimeError(f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝操作工具目录。")
+                manifest_p = cfg["kit_root"] / "assets" / "release-manifest.json"
+                pub = Path.home() / ".android" / "adbkey.pub"
+                if not pub.is_file() and not verify_win64_adb_integrity(
+                    cfg["tools_dir"], manifest_path=manifest_p, cache_dir=cfg["cache_dir"]
+                ).get("ok"):
+                    args = [
+                        "fetch-assets",
+                        "--host-platform",
+                        "win64",
+                        "--profile",
+                        "none",
+                        "--packs",
+                        "host_tools_win64",
+                        "--cache-dir",
+                        str(cfg["cache_dir"]),
+                        "--tools-dir",
+                        str(cfg["tools_dir"]),
+                    ]
+                    if cfg["offline"]:
+                        args.append("--offline-only")
+                    rc, out = self._run_subprocess_streaming(
+                        build_worker_command("--run-kit", cfg["kit_root"], args), cfg=cfg, timeout_sec=300.0
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"认证并准备 adb 工具包失败：\n{out[-1000:]}")
+                res = ensure_adb_pubkey(
+                    cfg["tools_dir"],
+                    manifest_path=manifest_p,
+                    cache_dir=cfg["cache_dir"],
+                )
                 if not res.get("ok"):
                     raise RuntimeError(str(res.get("error")))
                 self.log_from_worker("[OK] 本机 ADB RSA 公钥 (~/.android/adbkey.pub) 已就绪。", "OK")
@@ -1579,6 +3149,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         def _validate_common_form(self, *, require_wifi: bool = False) -> bool:
             if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
                 messagebox.showerror("危险拦截", "检测到非 F50 Pro (MU3356) 机型，已禁止操作！")
+                return False
+            if not self._trusted_runtime_available or self.tools_dir is None:
+                messagebox.showerror("受保护运行目录不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}），已禁用刷机与外部工具执行。")
                 return False
             for p in (self.tools_dir, Path(self.session_dir_var.get())):
                 compat = check_native_tool_path_compat(p)
@@ -1733,7 +3306,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     slot_note = f"原厂安卓 _{android_slot} 槽保持原样不改 -> OpenWrt 写入对面 _{openwrt_slot} 槽"
                 if prof != "1-android-ufi" and openwrt_slot == "a":
                     slot_note += "\n• ⚠️ 检测到本机 OTA 后安卓位于 _b 槽：已自动启用对称 B→A 映射并重打包 initramfs（注入 slot_b 回退与 slot_a 试启块）；该对称布局已完成离线校验但尚缺实机 B28 复测，请务必保管好原厂备份！"
-                board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验 B28=6 / B15=1）")
+                board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
                 tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}
                 approved = {
@@ -1829,7 +3402,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             confirm_msg = (
                 f"即将按已批准的干跑计划正式刷入，请核对最终绑定信息：\n\n"
                 f"• 刷机方案：{cur_prof}\n"
-                f"• 槽位布局：{ap.get('slot_note', '原厂安卓 _a -> OpenWrt _b')}\n"
+                f"• 槽位布局：{ap.get('slot_note', '自动按本机备份槽位映射')}\n"
                 f"• 主板变体：{ap.get('board_note', 'MU3356')}\n"
                 f"• 离线 OpenClash：{'是' if (cur_oc and cur_prof != '1-android-ufi') else '否'}\n"
                 f"• 本机指纹摘要：{ap['unit_identity_sha256'][:16]}...\n"
@@ -1879,6 +3452,12 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         secrets_payload["root_password"] = cfg["custom_root_pw"]
                     if cfg["openclash"]:
                         args.append("--openclash")
+                    if _verifier_pm().resolve_patch_signing_pubkey(None) is None:
+                        args.append("--skip-openwrt-updater")
+                        self.log_from_worker(
+                            "[WARN] 当前构建未内置发布者 Ed25519 公钥，已自动附加 --skip-openwrt-updater，避免无签名公钥导致配网阻断。",
+                            "WARN",
+                        )
 
                 # Archive any stale failure report from a prior attempt and persist write intent BEFORE launching worker
                 run_dir = cfg["session_dir"] / "build" / "flash-run"
@@ -1966,7 +3545,13 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             messagebox.showinfo("本机保存的设备登录凭据", "\n\n".join(msgs))
 
         def _action_probe(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝运行探针工作进程。")
+                return
+
             def task(cfg: dict[str, Any]) -> None:
+                if not self._trusted_runtime_available or cfg["tools_dir"] is None:
+                    raise RuntimeError(f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），拒绝运行探针工作进程。")
                 cred_file = cfg["session_dir"] / "build" / "openwrt-credentials.json"
                 plan_file = cfg["session_dir"] / "build" / "flash_plan.json"
                 args = ["probe", "--profile", cfg["profile"], "--tools-dir", str(cfg["tools_dir"])]
@@ -1993,6 +3578,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self._launch_bg_task("正在执行刷后只读体检 (probe)...", task)
 
         def _action_repair_usb_net(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行修改宿主机网络的工作进程。")
+                return
+
             def task(cfg: dict[str, Any]) -> None:
                 self.log_from_worker("正在按当前设备模式执行隔离网卡修复与路由/连通性核验...", "INFO")
                 snap = cfg["session_dir"] / "build" / "host_network_snapshot.json"
@@ -2012,6 +3601,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self._launch_bg_task("正在扫描并修复 USB 网卡...", task)
 
         def _action_restore_host_net(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行恢复网卡配置的工作进程。")
+                return
             session_dir = Path(self.session_dir_var.get())
             snap = session_dir / "build" / "host_network_snapshot.json"
             if not snap.is_file():
@@ -2042,6 +3634,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self._launch_bg_task("正在恢复隔离前原网卡快照...", task)
 
         def _action_rollback_a(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行受控回退操作。")
+                return
             if not self._validate_common_form():
                 return
             session_dir = Path(self.session_dir_var.get())
@@ -2214,7 +3809,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     return
                 if self.active_proc:
                     try:
-                        self.active_proc.terminate()
+                        _kill_process_tree(self.active_proc)
                     except Exception:
                         pass
             self._closing = True
@@ -2228,8 +3823,32 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         for tab in (app.tab_env, app.tab_cfg, app.tab_run, app.tab_tools):
             app.nb.select(tab)
             root.update_idletasks()
+        assert app.radar_drv_btn.winfo_manager() == "", "top-bar driver button must stay hidden when no driver error"
+        app._show_update_banner(
+            {
+                "current_version": app.active_kit_version,
+                "latest_version": "v9.9.9",
+                "update_available": True,
+                "update_kind": "hot_patch",
+                "trust_channel": "ed25519_signed_patch",
+                "changelog": "Smoke test update banner",
+                "archive_size": 102400,
+            }
+        )
         app._show_diag_banner(diagnose_failure("No matching device found"))
         root.update_idletasks()
+        slaves = root.pack_slaves()
+        assert slaves.index(app.bottom_frame) < slaves.index(app.nb), "bottom_frame must pack before nb"
+        assert slaves.index(app.diag_frame) < slaves.index(app.nb), "diag_frame must pack before nb"
+        assert slaves.index(app.update_banner_frame) < slaves.index(app.nb), "update_banner_frame must pack before nb"
+        non_nb_h = (
+            app.bottom_frame.winfo_reqheight()
+            + app.diag_frame.winfo_reqheight()
+            + app.update_banner_frame.winfo_reqheight()
+            + app.radar_wrap.winfo_reqheight()
+        )
+        assert non_nb_h < 680, f"banner + bottom height overflowed window: {non_nb_h}"
+        app._hide_update_banner()
         app._hide_diag_banner()
         root.update()
         app._closing = True

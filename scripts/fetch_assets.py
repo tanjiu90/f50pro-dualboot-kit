@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -23,6 +25,7 @@ from common import (
     ensure_executable,
     is_link_or_reparse,
     read_json,
+    read_verified_json,
     sha256_file,
 )
 
@@ -185,7 +188,7 @@ def _download_file(url: str, dst: Path, *, expected_sha256: str | None = None) -
         req = urllib.request.Request(candidate, headers={"User-Agent": "f50pro-dualboot-kit/1.1"})
         print(f"Downloading {candidate} ...", file=sys.stderr, flush=True)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            with urllib.request.urlopen(req, timeout=45) as resp, tmp.open("wb") as out:
                 while chunk := resp.read(1 << 20):
                     out.write(chunk)
             if expected_sha256 is not None:
@@ -248,10 +251,96 @@ def _locate_or_fetch_archive(
     return dst, used_url
 
 
-def _safe_extract_zip(archive: Path, target_dir: Path) -> list[str]:
+def _spool_verified_archive(
+    path: Path,
+    expected_sha256: str,
+    *,
+    spool_dir: Path | None = None,
+) -> tempfile.SpooledTemporaryFile[bytes]:
+    """Stream archive once into an unlinked spooled handle while verifying its exact SHA-256 (zero TOCTOU reopen)."""
+    if is_link_or_reparse(path):
+        raise ValueError(f"Refusing symlink/reparse archive path: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Archive not found: {path}")
+    if spool_dir is not None:
+        spool_dir.mkdir(parents=True, exist_ok=True)
+    spool = tempfile.SpooledTemporaryFile(
+        max_size=64 * 1024 * 1024,
+        dir=str(spool_dir) if spool_dir is not None else None,
+    )
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            while chunk := fh.read(1 << 20):
+                h.update(chunk)
+                spool.write(chunk)
+        got = h.hexdigest().lower()
+        exp = expected_sha256.lower()
+        if got != exp:
+            raise ValueError(f"SHA-256 mismatch on archive {path}: {got} != {exp}")
+        spool.seek(0)
+        return spool
+    except Exception:
+        spool.close()
+        raise
+
+
+def _locate_or_fetch_verified_archive_handle(
+    meta: dict[str, Any],
+    base_url: str,
+    cache_dir: Path,
+    local_release_dir: Path | None,
+    *,
+    tools_dir: Path,
+    offline_only: bool = False,
+) -> tuple[Path, str | None, tempfile.SpooledTemporaryFile[bytes]]:
+    fname = meta["filename"]
+    expected = str(meta["sha256"]).lower()
+    candidates = [cache_dir / fname]
+    if local_release_dir is not None:
+        candidates.insert(0, local_release_dir / fname)
+    local_mismatches: list[str] = []
+    for cand in candidates:
+        if is_link_or_reparse(cand):
+            local_mismatches.append(f"Refusing symlink/reparse archive {cand}")
+            continue
+        if cand.is_file():
+            try:
+                spool = _spool_verified_archive(cand, expected, spool_dir=tools_dir)
+                return cand, None, spool
+            except Exception as exc:
+                local_mismatches.append(str(exc))
+
+    if offline_only:
+        if local_mismatches:
+            raise ValueError("; ".join(local_mismatches))
+        raise FileNotFoundError(
+            f"Offline mode forbids network download and archive {fname} is missing from cache/local dir"
+        )
+
+    dst = cache_dir / fname
+    url = f"{base_url.rstrip('/')}/{fname}"
+    try:
+        used_url = _download_file(url, dst, expected_sha256=expected)
+    except Exception as dl_exc:
+        if local_mismatches:
+            raise ValueError(f"{'; '.join(local_mismatches)}; online fallback failed: {dl_exc}") from dl_exc
+        raise
+    try:
+        spool = _spool_verified_archive(dst, expected, spool_dir=tools_dir)
+    except Exception:
+        if not is_link_or_reparse(dst):
+            dst.unlink(missing_ok=True)
+        raise
+    return dst, used_url, spool
+
+
+def _safe_extract_zip(archive: Path | Any, target_dir: Path) -> list[str]:
     target_dir.mkdir(parents=True, exist_ok=True)
     root = target_dir.resolve()
     names = []
+    if not isinstance(archive, (str, os.PathLike)):
+        archive.seek(0)
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
             dest = (root / info.filename).resolve()
@@ -265,11 +354,16 @@ def _safe_extract_zip(archive: Path, target_dir: Path) -> list[str]:
     return names
 
 
-def _safe_extract_tar(archive: Path, target_dir: Path) -> list[str]:
+def _safe_extract_tar(archive: Path | Any, target_dir: Path) -> list[str]:
     target_dir.mkdir(parents=True, exist_ok=True)
     root = target_dir.resolve()
     names = []
-    with tarfile.open(archive, "r:*") as tf:
+    if isinstance(archive, (str, os.PathLike)):
+        tf_ctx = tarfile.open(archive, "r:*")
+    else:
+        archive.seek(0)
+        tf_ctx = tarfile.open(fileobj=archive, mode="r:*")
+    with tf_ctx as tf:
         for member in tf.getmembers():
             if member.isdev() or member.isfifo() or not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
                 raise ValueError(f"Refusing to extract special device/FIFO/unsupported tar entry: {member.name}")
@@ -307,12 +401,19 @@ def _build_extracted_manifest(sub_out: Path, archive_sha256: str) -> dict[str, A
     return {"archive_sha256": archive_sha256, "files": files_meta}
 
 
-def _archive_member_hashes(archive: Path) -> dict[str, tuple[int, str]]:
+def _archive_member_hashes(archive: Path | Any, *, is_zip: bool | None = None) -> dict[str, tuple[int, str]]:
     """Compute exact (size, sha256) for every regular file inside an authenticated zip or tar archive."""
-    import hashlib
-
     out: dict[str, tuple[int, str]] = {}
-    if archive.suffix == ".zip":
+    if isinstance(archive, (str, os.PathLike)):
+        p = Path(archive)
+        zip_mode = (p.suffix == ".zip") if is_zip is None else bool(is_zip)
+    else:
+        archive.seek(0)
+        if is_zip is None:
+            raise ValueError("is_zip flag is required when hashing a spooled stream archive")
+        zip_mode = bool(is_zip)
+
+    if zip_mode:
         with zipfile.ZipFile(archive) as zf:
             for info in zf.infolist():
                 if info.is_dir():
@@ -321,7 +422,8 @@ def _archive_member_hashes(archive: Path) -> dict[str, tuple[int, str]]:
                 data = zf.read(info)
                 out[rel] = (len(data), hashlib.sha256(data).hexdigest())
     else:
-        with tarfile.open(archive, "r:*") as tf:
+        tf_ctx = tarfile.open(archive, "r:*") if isinstance(archive, (str, os.PathLike)) else tarfile.open(fileobj=archive, mode="r:*")
+        with tf_ctx as tf:
             for member in tf.getmembers():
                 if not member.isfile():
                     continue
@@ -340,17 +442,16 @@ def _archive_member_hashes(archive: Path) -> dict[str, tuple[int, str]]:
 
 def _verify_extracted_against_archive(
     sub_out: Path,
-    archive: Path,
+    archive: Path | Any,
     *,
+    archive_is_zip: bool | None = None,
     allow_normalized_win64_bat: bool = False,
 ) -> bool:
     """Bind extracted files on disk directly to the authenticated pack archive (zero trust in writable adjacent manifests)."""
-    import hashlib
-
     try:
         if is_link_or_reparse(sub_out) or not sub_out.is_dir():
             return False
-        expected = _archive_member_hashes(archive)
+        expected = _archive_member_hashes(archive, is_zip=archive_is_zip)
         if not expected:
             return False
         fixed_bat_sha = hashlib.sha256(_FIXED_UNISOC_DRIVER_BAT).hexdigest()
@@ -390,6 +491,8 @@ def _is_extracted_cache_valid(
     expected_archive_sha: str,
     *,
     archive_path: Path | None = None,
+    archive_fileobj: Any = None,
+    archive_is_zip: bool | None = None,
     bind_to_archive: bool = False,
     allow_normalized_win64_bat: bool = False,
 ) -> bool:
@@ -403,10 +506,24 @@ def _is_extracted_cache_valid(
             return False
         if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != expected_archive_sha:
             return False
-        if bind_to_archive and archive_path is not None and archive_path.is_file():
-            if not _verify_extracted_against_archive(
-                sub_out, archive_path, allow_normalized_win64_bat=allow_normalized_win64_bat
-            ):
+        if bind_to_archive:
+            if archive_fileobj is not None:
+                if not _verify_extracted_against_archive(
+                    sub_out,
+                    archive_fileobj,
+                    archive_is_zip=archive_is_zip,
+                    allow_normalized_win64_bat=allow_normalized_win64_bat,
+                ):
+                    return False
+            elif archive_path is not None and archive_path.is_file() and not is_link_or_reparse(archive_path):
+                if not _verify_extracted_against_archive(
+                    sub_out,
+                    archive_path,
+                    archive_is_zip=archive_is_zip,
+                    allow_normalized_win64_bat=allow_normalized_win64_bat,
+                ):
+                    return False
+            else:
                 return False
         if not manifest_f.is_file():
             return False
@@ -510,7 +627,7 @@ def fetch_and_extract(
     offline_only: bool = False,
 ) -> dict[str, Any]:
     """Download/locate, SHA-256 verify, and extract selected Release packs."""
-    manifest = read_json(MANIFEST_PATH)
+    manifest = read_verified_json(MANIFEST_PATH)
     base_url = manifest["base_url"]
     packs = manifest["packs"]
     if local_release_dir is None:
@@ -528,54 +645,68 @@ def fetch_and_extract(
     network_downloads: list[str] = []
     for key in selected:
         meta = packs[key]
-        arc, downloaded_url = _locate_or_fetch_archive(
+        arc, downloaded_url, spool = _locate_or_fetch_verified_archive_handle(
             meta,
             base_url,
             cache_dir,
             local_release_dir,
+            tools_dir=tools_dir,
             offline_only=offline_only,
         )
-        if downloaded_url:
-            network_downloads.append(downloaded_url)
-        sub_out = tools_dir / key.replace("_", "-")
-        marker = sub_out / ".verified.sha256"
-        manifest_f = sub_out / ".verified.manifest.json"
-        if _is_extracted_cache_valid(
-            sub_out,
-            meta["sha256"],
-            archive_path=arc,
-            bind_to_archive=True,
-            allow_normalized_win64_bat=(key == "host_tools_win64"),
-        ):
-            if key == "host_tools_win64" and _normalize_win64_driver_scripts(sub_out):
-                ext_manifest = _build_extracted_manifest(sub_out, meta["sha256"])
-                manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            extracted[key] = {"archive": str(arc), "dir": str(sub_out), "status": "cached"}
-            continue
-        _clean_dir_contents(sub_out)
-        files = (
-            _safe_extract_zip(arc, sub_out)
-            if arc.suffix == ".zip"
-            else _safe_extract_tar(arc, sub_out)
-        )
-        if key == "host_tools_win64":
-            _normalize_win64_driver_scripts(sub_out)
-        # Verify nested Magisk / UFI APK digests if present
-        if key == "android_pkgs":
-            for apk_name, apk_sha in meta.get("contains", {}).items():
-                if apk_sha:
-                    got = sha256_file(sub_out / apk_name)
-                    if got != apk_sha:
-                        raise ValueError(f"{apk_name} SHA-256 mismatch: {got} != {apk_sha}")
-        ext_manifest = _build_extracted_manifest(sub_out, meta["sha256"])
-        manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        marker.write_text(meta["sha256"] + "\n", encoding="utf-8")
-        extracted[key] = {
-            "archive": str(arc),
-            "dir": str(sub_out),
-            "files": len(files),
-            "status": "extracted",
-        }
+        try:
+            is_zip = arc.suffix == ".zip"
+            if downloaded_url:
+                network_downloads.append(downloaded_url)
+            sub_out = tools_dir / key.replace("_", "-")
+            marker = sub_out / ".verified.sha256"
+            manifest_f = sub_out / ".verified.manifest.json"
+            if _is_extracted_cache_valid(
+                sub_out,
+                meta["sha256"],
+                archive_path=arc,
+                archive_fileobj=spool,
+                archive_is_zip=is_zip,
+                bind_to_archive=True,
+                allow_normalized_win64_bat=(key == "host_tools_win64"),
+            ):
+                if key == "host_tools_win64" and _normalize_win64_driver_scripts(sub_out):
+                    ext_manifest = _build_extracted_manifest(sub_out, meta["sha256"])
+                    manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                extracted[key] = {"archive": str(arc), "dir": str(sub_out), "status": "cached"}
+                continue
+            _clean_dir_contents(sub_out)
+            files = (
+                _safe_extract_zip(spool, sub_out)
+                if is_zip
+                else _safe_extract_tar(spool, sub_out)
+            )
+            if key == "host_tools_win64":
+                _normalize_win64_driver_scripts(sub_out)
+            # Verify nested Magisk / UFI APK digests if present
+            if key == "android_pkgs":
+                for apk_name, apk_sha in meta.get("contains", {}).items():
+                    if apk_sha:
+                        got = sha256_file(sub_out / apk_name)
+                        if got != apk_sha:
+                            raise ValueError(f"{apk_name} SHA-256 mismatch: {got} != {apk_sha}")
+            if not _verify_extracted_against_archive(
+                sub_out,
+                spool,
+                archive_is_zip=is_zip,
+                allow_normalized_win64_bat=(key == "host_tools_win64"),
+            ):
+                raise RuntimeError(f"Extracted tree failed post-extract integrity binding against verified archive for {key}")
+            ext_manifest = _build_extracted_manifest(sub_out, meta["sha256"])
+            manifest_f.write_text(json.dumps(ext_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            marker.write_text(meta["sha256"] + "\n", encoding="utf-8")
+            extracted[key] = {
+                "archive": str(arc),
+                "dir": str(sub_out),
+                "files": len(files),
+                "status": "extracted",
+            }
+        finally:
+            spool.close()
     return {
         "manifest_tag": manifest["release_tag"],
         "detected_platform": detect_host_platform(),
@@ -616,7 +747,7 @@ def main() -> int:
     parser.add_argument("--offline-only", action="store_true", help="Fail instead of downloading missing packs")
     args = parser.parse_args()
 
-    manifest = read_json(MANIFEST_PATH)
+    manifest = read_verified_json(MANIFEST_PATH)
     if args.list_packs:
         print(
             json.dumps(

@@ -9,11 +9,14 @@ import hashlib
 import io
 import json
 import posixpath
+import py_compile
 import re
 import secrets
 import string
 import subprocess
+import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -30,10 +33,13 @@ from common import (
     is_link_or_reparse,
     parse_boot_control,
     read_json,
+    read_verified_asset_bytes,
+    read_verified_json,
     resolve_auth_context,
     sha256_bytes,
     sha256_file,
     win_no_window_kwargs,
+    windows_system_exe,
     write_json,
 )
 from host_network import (
@@ -122,10 +128,40 @@ def ssh_run(
     timeout: float = 60.0,
 ) -> tuple[int, str, str]:
     """Execute a shell command over SSH and capture (exit_code, stdout, stderr)."""
+    if type(ssh).__module__.startswith("paramiko") and hasattr(ssh, "get_transport"):
+        transport = ssh.get_transport()
+        if transport is not None:
+            ch = transport.open_session(timeout=timeout)
+            try:
+                ch.settimeout(timeout)
+                ch.exec_command(cmd)
+                with ch.makefile("rb", -1) as f_out, ch.makefile_stderr("rb", -1) as f_err:
+                    out = f_out.read().decode("utf-8", "replace")
+                    err = f_err.read().decode("utf-8", "replace")
+                rc = ch.recv_exit_status()
+            finally:
+                ch.close()
+            if rc < 0:
+                raise OSError(f"SSH command ended without remote exit status (rc={rc}): {cmd}\nstdout={out}\nstderr={err}")
+            if check and rc != 0:
+                raise RuntimeError(f"SSH command failed rc={rc}: {cmd}\nstdout={out}\nstderr={err}")
+            return rc, out, err
+
     _, stdout, stderr = ssh.exec_command(cmd, timeout=timeout)
-    out = stdout.read().decode("utf-8", "replace")
-    err = stderr.read().decode("utf-8", "replace")
-    rc = stdout.channel.recv_exit_status()
+    try:
+        out = stdout.read().decode("utf-8", "replace")
+        err = stderr.read().decode("utf-8", "replace")
+        rc = stdout.channel.recv_exit_status()
+    except BaseException:
+        ch = getattr(stdout, "channel", None)
+        if ch is not None and hasattr(ch, "close"):
+            try:
+                ch.close()
+            except BaseException:
+                pass
+        raise
+    if rc < 0:
+        raise OSError(f"SSH command ended without remote exit status (rc={rc}): {cmd}\nstdout={out}\nstderr={err}")
     if check and rc != 0:
         raise RuntimeError(f"SSH command failed rc={rc}: {cmd}\nstdout={out}\nstderr={err}")
     return rc, out, err
@@ -381,8 +417,9 @@ def _find_win_broken_ncm_serial_port(*, usb_topology: dict[str, Any] | None = No
         "Select-Object InstanceId,Status,Class,FriendlyName) | ConvertTo-Json -Compress"
     )
     try:
+        ps_exe = windows_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            [ps_exe, "-NoProfile", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -635,8 +672,8 @@ def wait_for_openwrt_ssh(
 
 def _ensure_rootfs_grown(ssh, sftp) -> dict[str, Any]:
     ow_dir = ASSETS_DIR / "openwrt-patch"
-    grow_py = (ow_dir / "f50pro-rootfs-grow.py").read_bytes().replace(b"\r\n", b"\n")
-    grow_init = (ow_dir / "f50pro-rootfs-grow-init").read_bytes().replace(b"\r\n", b"\n")
+    grow_py = read_verified_asset_bytes(ow_dir / "f50pro-rootfs-grow.py").replace(b"\r\n", b"\n")
+    grow_init = read_verified_asset_bytes(ow_dir / "f50pro-rootfs-grow-init").replace(b"\r\n", b"\n")
     sftp_put_bytes(sftp, grow_py, "/usr/sbin/f50pro-rootfs-grow.py", mode=0o755)
     sftp_put_bytes(sftp, grow_init, "/etc/init.d/f50pro-rootfs-grow", mode=0o755)
     ssh_run(ssh, "/etc/init.d/f50pro-rootfs-grow enable >/dev/null 2>&1 || true", check=False)
@@ -652,7 +689,7 @@ def _ensure_board6_card_patch(ssh, sftp) -> str:
         return cur_sha
     if cur_sha != BOARD6_BEFORE_SHA256:
         raise ValueError(f"Unexpected {remote_card} SHA-256: {cur_sha}")
-    patch_bytes = (ASSETS_DIR / "openwrt-patch" / "f50pro-board6.patch").read_bytes().replace(b"\r\n", b"\n")
+    patch_bytes = read_verified_asset_bytes(ASSETS_DIR / "openwrt-patch" / "f50pro-board6.patch").replace(b"\r\n", b"\n")
     sftp_put_bytes(sftp, patch_bytes, "/tmp/f50pro-board6.patch", mode=0o644)
     ssh_run(ssh, "cd / && patch -p1 -N -i /tmp/f50pro-board6.patch && rm -f /tmp/f50pro-board6.patch")
     new_sha = sha256_bytes(sftp_get_bytes(sftp, remote_card))
@@ -663,10 +700,10 @@ def _ensure_board6_card_patch(ssh, sftp) -> str:
 
 def _ensure_capacity_ui(sftp) -> dict[str, str]:
     ow_dir = ASSETS_DIR / "openwrt-patch"
-    hashes = read_json(ow_dir / "ui-hashes.json")
+    hashes = read_verified_json(ow_dir / "ui-hashes.json")
     sftp_put_bytes(
         sftp,
-        (ow_dir / "f50pro-capacity.uc").read_bytes().replace(b"\r\n", b"\n"),
+        read_verified_asset_bytes(ow_dir / "f50pro-capacity.uc").replace(b"\r\n", b"\n"),
         "/usr/share/ucode/mu300/f50pro-capacity.uc",
         mode=0o644,
     )
@@ -680,7 +717,7 @@ def _ensure_capacity_ui(sftp) -> dict[str, str]:
         if cur_sha != pair["before"]:
             raise ValueError(f"Unexpected revision of {rpath}: {cur_sha}")
         local_name = "dash.uc" if rel.endswith("dash.uc") else "home.js"
-        payload = (ow_dir / local_name).read_bytes().replace(b"\r\n", b"\n")
+        payload = read_verified_asset_bytes(ow_dir / local_name).replace(b"\r\n", b"\n")
         if sha256_bytes(payload) != pair["after"]:
             raise ValueError(f"Bundled UI asset digest mismatch for {local_name}")
         sftp_put_bytes(sftp, payload, rpath, mode=0o644)
@@ -727,7 +764,7 @@ def _ensure_5s_buttons(ssh, sftp, *, tools_dir: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Missing {keys_bin}; run fetch_assets.py first.")
 
     # Validate mu300-sysd revision BEFORE mutating any remote files (especially /etc/rc.local).
-    meta = read_json(btn_dir / "mu300-sysd-5s-meta.json")
+    meta = read_verified_json(btn_dir / "mu300-sysd-5s-meta.json")
     sysd_path = "/opt/mu300/bin/mu300-sysd"
     sysd_raw = sftp_get_bytes(sftp, sysd_path)
     sysd_txt = sysd_raw.decode("utf-8")
@@ -743,9 +780,9 @@ def _ensure_5s_buttons(ssh, sftp, *, tools_dir: Path) -> dict[str, Any]:
         sysd_state = "patched"
 
     sftp_put_bytes(sftp, keys_bin.read_bytes(), "/usr/sbin/mu300-keys", mode=0o755)
-    sftp_put_bytes(sftp, (btn_dir / "f50pro-key-action").read_bytes().replace(b"\r\n", b"\n"), "/opt/mu300/bin/f50pro-key-action", mode=0o755)
-    sftp_put_bytes(sftp, (btn_dir / "buttons").read_bytes().replace(b"\r\n", b"\n"), "/usr/libexec/unisoc-modem/buttons", mode=0o755)
-    sftp_put_bytes(sftp, (btn_dir / "buttons.js").read_bytes().replace(b"\r\n", b"\n"), "/www/luci-static/resources/mu300/buttons.js", mode=0o644)
+    sftp_put_bytes(sftp, read_verified_asset_bytes(btn_dir / "f50pro-key-action").replace(b"\r\n", b"\n"), "/opt/mu300/bin/f50pro-key-action", mode=0o755)
+    sftp_put_bytes(sftp, read_verified_asset_bytes(btn_dir / "buttons").replace(b"\r\n", b"\n"), "/usr/libexec/unisoc-modem/buttons", mode=0o755)
+    sftp_put_bytes(sftp, read_verified_asset_bytes(btn_dir / "buttons.js").replace(b"\r\n", b"\n"), "/www/luci-static/resources/mu300/buttons.js", mode=0o644)
 
     try:
         existing_rc = sftp_get_bytes(sftp, "/etc/rc.local").decode("utf-8", errors="replace")
@@ -756,7 +793,7 @@ def _ensure_5s_buttons(ssh, sftp, *, tools_dir: Path) -> dict[str, Any]:
             existing_rc = ""
         else:
             raise
-    hook_txt = (btn_dir / "rc.local").read_text(encoding="utf-8")
+    hook_txt = read_verified_asset_bytes(btn_dir / "rc.local").decode("utf-8")
     merged_rc = _merge_rc_local_hook(existing_rc, hook_txt)
     if merged_rc != existing_rc.encode("utf-8"):
         sftp_put_bytes(sftp, merged_rc, "/etc/rc.local", mode=0o755)
@@ -788,9 +825,10 @@ def _ensure_wifi_repeater(ssh, sftp) -> dict[str, Any]:
     uploaded: list[str] = []
     for local_name, remote_path, mode in WIFI_REPEATER_FILES:
         src = rep_dir / local_name
-        if not src.is_file():
-            raise FileNotFoundError(f"Missing Wi-Fi repeater asset {src}")
-        data = src.read_bytes().replace(b"\r\n", b"\n")
+        try:
+            data = read_verified_asset_bytes(src).replace(b"\r\n", b"\n")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Missing Wi-Fi repeater asset {src}") from exc
         sftp_put_bytes(sftp, data, remote_path, mode=mode)
         uploaded.append(remote_path)
 
@@ -809,6 +847,468 @@ def _ensure_wifi_repeater(ssh, sftp) -> dict[str, Any]:
         "files": uploaded,
         "luci_path": "admin/network/wifi-repeater",
     }
+
+
+OPENWRT_UPDATER_FILES: tuple[tuple[str, str, int], ...] = (
+    ("f50pro-patch-updater.py", "/usr/libexec/f50pro-patch-updater.py", 0o755),
+    ("f50pro-updater.init", "/etc/init.d/f50pro-updater", 0o755),
+    ("f50pro-updater.rpcd", "/usr/libexec/rpcd/f50pro-updater", 0o755),
+    ("luci-app-f50pro-updater.menu.json", "/usr/share/luci/menu.d/luci-app-f50pro-updater.json", 0o644),
+    ("luci-app-f50pro-updater.acl.json", "/usr/share/rpcd/acl.d/luci-app-f50pro-updater.json", 0o644),
+    ("f50pro-updater.js", "/www/luci-static/resources/view/system/f50pro-updater.js", 0o644),
+)
+
+
+def _check_remote_newer_core_version(ssh, base_version: str = "v1.1.5") -> str | None:
+    """Return remote `core_version` if device already runs a strictly newer OpenWrt patch core than `base_version`."""
+    if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+    upd_mod = sys.modules.get("_f50_shell_upd")
+    if upd_mod is None:
+        from gui import github_updater as upd_mod  # type: ignore[no-redef]
+
+    res = ssh_run(ssh, "cat /etc/f50pro-updater/version.json 2>/dev/null || true", check=False, timeout=10)
+    raw = res[1] if isinstance(res, tuple) and len(res) >= 2 else (res if isinstance(res, str) else "")
+    if not raw or not raw.strip():
+        return None
+    try:
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return None
+        cur_core = str(doc.get("core_version") or "").strip()
+        cur_sv = upd_mod.parse_semver(cur_core)
+        base_sv = upd_mod.parse_semver(base_version)
+        if cur_sv is not None and base_sv is not None and cur_sv > base_sv:
+            return cur_core
+    except Exception:
+        return None
+    return None
+
+
+def _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex: str | None = None) -> bytes:
+    """Ensure publisher Ed25519 signing pubkey is available BEFORE mutating target flash or OpenWrt state."""
+    if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+    pm_mod = sys.modules.get("_f50_shell_pm")
+    if pm_mod is None:
+        from gui import patch_manager as pm_mod  # type: ignore[no-redef]
+    pub_bytes = pm_mod.resolve_patch_signing_pubkey(patch_pubkey_hex)
+    if pub_bytes is None:
+        raise RuntimeError(
+            "未配置发布者 Ed25519 公钥（F50PRO_PATCH_PUBKEY_HEX / 内置构建公钥），拒绝安装缺少验签锚点的 OpenWrt 补丁更新器。"
+        )
+    return pm_mod.ed25519_pubkey_to_usign(pub_bytes.hex())
+
+
+def _detect_modular_openwrt(ssh) -> dict[str, Any]:
+    """Detect hardened modular OpenWrt BSP (f50pro-openwrt-modular) on target without mutating state."""
+    probe = (
+        "MOD=0; RID=''; IMGVER=''; BIN=''; "
+        "[ -f /etc/f50pro-rootfs-id ] && RID=$(cat /etc/f50pro-rootfs-id 2>/dev/null | tr -d '\\r\\n'); "
+        "[ -f /etc/mu300/image-version ] && IMGVER=$(cat /etc/mu300/image-version 2>/dev/null | tr -d '\\r\\n'); "
+        "[ -x /mnt/mu300-disk/addons/bin/f50pro-addon ] && BIN=/mnt/mu300-disk/addons/bin/f50pro-addon; "
+        "if [ -n \"$RID\" ] && [ -n \"$BIN\" ]; then MOD=1; fi; "
+        "printf 'F50PRO_MODULAR=%s\\nROOTFS_ID=%s\\nIMAGE_VER=%s\\nADDON_BIN=%s\\n' \"$MOD\" \"$RID\" \"$IMGVER\" \"$BIN\""
+    )
+    info = {"is_modular": False, "rootfs_id": "", "image_version": "", "addon_bin": ""}
+    try:
+        res = ssh_run(ssh, probe, check=False, timeout=10)
+        raw = res[1] if isinstance(res, tuple) and len(res) >= 2 else (res if isinstance(res, str) else "")
+    except Exception:
+        return info
+    kv: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    if kv.get("F50PRO_MODULAR") == "1" and kv.get("ROOTFS_ID") and kv.get("ADDON_BIN"):
+        info["is_modular"] = True
+        info["rootfs_id"] = kv["ROOTFS_ID"]
+        info["image_version"] = kv.get("IMAGE_VER", "")
+        info["addon_bin"] = kv["ADDON_BIN"]
+    return info
+
+
+def _verify_remote_modular_store_ubus(ssh) -> None:
+    """Verify `f50pro-addons store_status` responds cleanly with installed pubkey when unified store is present."""
+    ssh_run(
+        ssh,
+        'if ubus -S list f50pro-addons >/dev/null 2>&1; then '
+        "if ubus -v list f50pro-addons | grep -q 'store_status'; then "
+        "ubus call f50pro-addons store_status | /usr/bin/python3 -c "
+        "'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"ok\") in (1, True) and d.get(\"pubkey_installed\") is True'; "
+        "fi; fi",
+        timeout=20,
+    )
+
+
+def _ensure_modular_store_pubkey(
+    ssh,
+    sftp,
+    *,
+    patch_pubkey_hex: str | None = None,
+    _rollback_ctx: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """On modular OpenWrt, ONLY provision/verify /etc/f50pro-updater/pubkey.usign (never overwrite hardened L4 addons)."""
+    if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+    pm_mod = sys.modules.get("_f50_shell_pm")
+    if pm_mod is None:
+        from gui import patch_manager as pm_mod  # type: ignore[no-redef]
+
+    usign_pub_bytes: bytes = _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex)
+    priv_test, pub_test = pm_mod.generate_ed25519_keypair()
+    selftest_pub_bytes = pm_mod.ed25519_pubkey_to_usign(pub_test, comment="f50pro selftest")
+    selftest_msg_bytes = b"f50pro-usign-selftest\n"
+    selftest_sig_bytes = pm_mod.sign_usign_ed25519(priv_test, pub_test, selftest_msg_bytes, comment="f50pro selftest")
+
+    mk_res = ssh_run(ssh, "umask 077 && mktemp -d /tmp/.f50pro-modpub-XXXXXX", timeout=10)
+    raw_stage = mk_res[1] if isinstance(mk_res, tuple) and len(mk_res) >= 2 else (mk_res if isinstance(mk_res, str) else "")
+    stage_remote = raw_stage.strip().splitlines()[-1].strip() if raw_stage and raw_stage.strip() else ""
+    if not re.fullmatch(r"/tmp/\.f50pro-modpub-[A-Za-z0-9._-]+", stage_remote):
+        raise RuntimeError(f"Unexpected remote staging directory from mktemp: {raw_stage!r}")
+    stage_q = _shq(stage_remote)
+    preserve_stage = False
+    try:
+        ssh_run(
+            ssh,
+            f"chmod 700 {stage_q} && "
+            "mkdir -p /etc/f50pro-updater/backups /etc/f50pro-updater/inbox /tmp/run/f50pro-updater/uploads && "
+            "chmod 700 /etc/f50pro-updater/inbox /tmp/run/f50pro-updater /tmp/run/f50pro-updater/uploads",
+            timeout=10,
+        )
+        sftp_put_bytes(sftp, usign_pub_bytes, f"{stage_remote}/pubkey.usign", mode=0o644)
+        sftp_put_bytes(sftp, selftest_pub_bytes, f"{stage_remote}/selftest.pub", mode=0o644)
+        sftp_put_bytes(sftp, selftest_msg_bytes, f"{stage_remote}/selftest.msg", mode=0o644)
+        sftp_put_bytes(sftp, selftest_sig_bytes, f"{stage_remote}/selftest.sig", mode=0o644)
+
+        restore_cmd = (
+            f"if [ -f {stage_q}/prev/.snap_complete ]; then rc=0; "
+            f"if [ -f {stage_q}/prev/pubkey.usign ]; then "
+            f"(cp -p {stage_q}/prev/pubkey.usign /etc/f50pro-updater/.pubkey.usign.f50rb && "
+            "chmod 644 /etc/f50pro-updater/.pubkey.usign.f50rb && "
+            "mv -f /etc/f50pro-updater/.pubkey.usign.f50rb /etc/f50pro-updater/pubkey.usign) || "
+            "{ rm -f /etc/f50pro-updater/.pubkey.usign.f50rb >/dev/null 2>&1 || true; rc=1; }; "
+            f"elif [ -f {stage_q}/prev/pubkey.usign.absent ]; then "
+            "rm -f /etc/f50pro-updater/pubkey.usign || rc=1; fi; "
+            f"exit $rc; elif [ -d {stage_q}/prev.tmp ] || [ -d {stage_q}/prev ]; then exit 2; fi"
+        )
+        mut_done = False
+        try:
+            ssh_run(
+                ssh,
+                f"usign -F -p {stage_q}/pubkey.usign >/dev/null && "
+                f"usign -V -q -p {stage_q}/selftest.pub -x {stage_q}/selftest.sig -m {stage_q}/selftest.msg && "
+                f"mkdir -p {stage_q}/prev.tmp && "
+                "if [ -e /etc/f50pro-updater/pubkey.usign ]; then "
+                f"cp -p /etc/f50pro-updater/pubkey.usign {stage_q}/prev.tmp/pubkey.usign; "
+                f"else : > {stage_q}/prev.tmp/pubkey.usign.absent; fi && "
+                f"mv {stage_q}/prev.tmp {stage_q}/prev && "
+                f": > {stage_q}/prev/.snap_complete && "
+                f"mv -f {stage_q}/pubkey.usign /etc/f50pro-updater/pubkey.usign && "
+                "chmod 644 /etc/f50pro-updater/pubkey.usign",
+                timeout=15,
+            )
+            mut_done = True
+            _verify_remote_modular_store_ubus(ssh)
+        except BaseException as exc:
+            if not mut_done and not isinstance(exc, RuntimeError):
+                preserve_stage = True
+                raise
+            try:
+                ssh_run(ssh, restore_cmd, timeout=15)
+            except BaseException as rec_exc:
+                preserve_stage = True
+                if isinstance(exc, Exception):
+                    raise RuntimeError(f"{exc}; failed restoring /etc/f50pro-updater/pubkey.usign: {rec_exc}") from exc
+                raise exc from None
+            raise
+        if _rollback_ctx is not None:
+            _rollback_ctx["stage_remote"] = stage_remote
+            _rollback_ctx["stage_q"] = stage_q
+            _rollback_ctx["restore_cmd"] = restore_cmd
+            preserve_stage = True
+        return {
+            "installed": False,
+            "modular_store_pubkey_synced": True,
+            "pubkey_installed": True,
+            "usign_selftest": True,
+            "luci_path": "admin/system/f50pro-addons",
+        }
+    finally:
+        if not preserve_stage:
+            ssh_run(ssh, f"rm -rf {stage_q}", check=False, timeout=10)
+
+
+def _verify_remote_openwrt_updater_ubus(ssh) -> None:
+    """Wait for rpcd registration and verify live `ubus call f50pro-updater status` reports healthy + pubkey_installed."""
+    ssh_run(
+        ssh,
+        'i=0; while [ "$i" -lt 10 ]; do ubus list f50pro-updater >/dev/null 2>&1 && break; i=$((i+1)); sleep 1; done; '
+        "ubus list f50pro-updater >/dev/null && "
+        "ubus call f50pro-updater status | /usr/bin/python3 -c "
+        "'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get(\"ok\") is True and d.get(\"pubkey_installed\") is True'",
+        timeout=30,
+    )
+
+
+def _ensure_openwrt_updater(
+    ssh,
+    sftp,
+    *,
+    base_version: str = "v1.1.5",
+    patch_pubkey_hex: str | None = None,
+    force: bool = False,
+    known_newer_core: str | None = None,
+    _rollback_ctx: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Install F50 Pro OpenWrt in-device GitHub patch updater with staged usign key, native usign self-test, and live ubus check."""
+    if not any(getattr(f, "_f50_verified_mem_finder", False) for f in sys.meta_path):
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+    pm_mod = sys.modules.get("_f50_shell_pm")
+    if pm_mod is None:
+        from gui import patch_manager as pm_mod  # type: ignore[no-redef]
+
+    upd_dir = ASSETS_DIR / "openwrt-patch" / "updater"
+    staged_blobs: list[tuple[str, str, int, bytes]] = []
+    for local_name, remote_path, mode in OPENWRT_UPDATER_FILES:
+        src = upd_dir / local_name
+        try:
+            data = read_verified_asset_bytes(src).replace(b"\r\n", b"\n")
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Missing OpenWrt updater asset {src}") from exc
+        if local_name.endswith(".py"):
+            with tempfile.TemporaryDirectory(prefix="f50prov_pyc_") as td:
+                py_p = Path(td) / local_name
+                py_p.write_bytes(data)
+                py_compile.compile(str(py_p), cfile=str(Path(td) / "chk.pyc"), doraise=True)
+        elif local_name.endswith(".json"):
+            json.loads(data.decode("utf-8"))
+        staged_blobs.append((local_name, remote_path, mode, data))
+
+    usign_pub_bytes: bytes = _assert_openwrt_updater_pubkey_ready(patch_pubkey_hex)
+
+    # Throwaway in-memory keypair strictly to prove device native `usign -V` works before committing pubkey/files.
+    priv_test, pub_test = pm_mod.generate_ed25519_keypair()
+    selftest_pub_bytes = pm_mod.ed25519_pubkey_to_usign(pub_test, comment="f50pro selftest")
+    selftest_msg_bytes = b"f50pro-usign-selftest\n"
+    selftest_sig_bytes = pm_mod.sign_usign_ed25519(priv_test, pub_test, selftest_msg_bytes, comment="f50pro selftest")
+
+    mk_res = ssh_run(ssh, "umask 077 && mktemp -d /tmp/.f50pro-upd-XXXXXX", timeout=10)
+    raw_stage = mk_res[1] if isinstance(mk_res, tuple) and len(mk_res) >= 2 else (mk_res if isinstance(mk_res, str) else "")
+    stage_remote = raw_stage.strip().splitlines()[-1].strip() if raw_stage and raw_stage.strip() else ""
+    if not re.fullmatch(r"/tmp/\.f50pro-upd-[A-Za-z0-9._-]+", stage_remote):
+        raise RuntimeError(f"Unexpected remote staging directory from mktemp: {raw_stage!r}")
+    stage_q = _shq(stage_remote)
+
+    newer_core = None if force else (known_newer_core or _check_remote_newer_core_version(ssh, base_version=base_version))
+    preserve_stage = False
+    try:
+        ssh_run(
+            ssh,
+            f"chmod 700 {stage_q} && "
+            "mkdir -p /etc/f50pro-updater/backups /etc/f50pro-updater/inbox /tmp/run/f50pro-updater/uploads && "
+            "chmod 700 /etc/f50pro-updater/inbox /tmp/run/f50pro-updater /tmp/run/f50pro-updater/uploads",
+            timeout=10,
+        )
+        sftp_put_bytes(sftp, usign_pub_bytes, f"{stage_remote}/pubkey.usign", mode=0o644)
+        sftp_put_bytes(sftp, selftest_pub_bytes, f"{stage_remote}/selftest.pub", mode=0o644)
+        sftp_put_bytes(sftp, selftest_msg_bytes, f"{stage_remote}/selftest.msg", mode=0o644)
+        sftp_put_bytes(sftp, selftest_sig_bytes, f"{stage_remote}/selftest.sig", mode=0o644)
+
+        if newer_core:
+            restore_newer_cmd = (
+                f"if [ -f {stage_q}/prev/.snap_complete ]; then rc=0; "
+                f"if [ -f {stage_q}/prev/pubkey.usign ]; then "
+                f"(cp -p {stage_q}/prev/pubkey.usign /etc/f50pro-updater/.pubkey.usign.f50rb && "
+                "chmod 644 /etc/f50pro-updater/.pubkey.usign.f50rb && "
+                "mv -f /etc/f50pro-updater/.pubkey.usign.f50rb /etc/f50pro-updater/pubkey.usign) || "
+                "{ rm -f /etc/f50pro-updater/.pubkey.usign.f50rb >/dev/null 2>&1 || true; rc=1; }; "
+                f"elif [ -f {stage_q}/prev/pubkey.usign.absent ]; then "
+                "rm -f /etc/f50pro-updater/pubkey.usign || rc=1; fi; "
+                f"exit $rc; elif [ -d {stage_q}/prev.tmp ] || [ -d {stage_q}/prev ]; then exit 2; fi"
+            )
+            mutating_cmd_done = False
+            try:
+                ssh_run(
+                    ssh,
+                    f"usign -F -p {stage_q}/pubkey.usign >/dev/null && "
+                    f"usign -V -q -p {stage_q}/selftest.pub -x {stage_q}/selftest.sig -m {stage_q}/selftest.msg && "
+                    f"mkdir -p {stage_q}/prev.tmp && "
+                    "if [ -e /etc/f50pro-updater/pubkey.usign ]; then "
+                    f"cp -p /etc/f50pro-updater/pubkey.usign {stage_q}/prev.tmp/pubkey.usign; "
+                    f"else : > {stage_q}/prev.tmp/pubkey.usign.absent; fi && "
+                    f"mv {stage_q}/prev.tmp {stage_q}/prev && "
+                    f": > {stage_q}/prev/.snap_complete && "
+                    f"mv -f {stage_q}/pubkey.usign /etc/f50pro-updater/pubkey.usign && "
+                    "chmod 644 /etc/f50pro-updater/pubkey.usign",
+                    timeout=15,
+                )
+                mutating_cmd_done = True
+                _verify_remote_openwrt_updater_ubus(ssh)
+            except BaseException as exc:
+                if not mutating_cmd_done and not isinstance(exc, RuntimeError):
+                    preserve_stage = True
+                    raise
+                try:
+                    ssh_run(ssh, restore_newer_cmd, timeout=15)
+                except BaseException as rec_exc:
+                    preserve_stage = True
+                    if isinstance(exc, Exception):
+                        raise RuntimeError(
+                            f"{exc}; failed restoring /etc/f50pro-updater/pubkey.usign (preserved backup at {stage_remote}/prev): {rec_exc}"
+                        ) from exc
+                    raise exc from None
+                raise
+            if _rollback_ctx is not None:
+                _rollback_ctx["stage_remote"] = stage_remote
+                _rollback_ctx["stage_q"] = stage_q
+                _rollback_ctx["restore_cmd"] = restore_newer_cmd
+                preserve_stage = True
+            return {
+                "installed": False,
+                "skipped_newer_version": newer_core,
+                "pubkey_installed": True,
+                "usign_selftest": True,
+                "luci_path": "admin/system/f50pro-updater",
+            }
+
+        move_cmds: list[str] = []
+        uploaded: list[str] = []
+        snap_targets: list[tuple[str, str]] = []
+        init_prev_key = ""
+        for idx, (local_name, remote_path, mode, data) in enumerate(staged_blobs):
+            st_path = f"{stage_remote}/{local_name}"
+            sftp_put_bytes(sftp, data, st_path, mode=mode)
+            r_dir = posixpath.dirname(remote_path)
+            move_cmds.append(f"mkdir -p {_shq(r_dir)} && mv -f {_shq(st_path)} {_shq(remote_path)}")
+            key = f"t{idx}"
+            if remote_path == "/etc/init.d/f50pro-updater":
+                init_prev_key = key
+            snap_targets.append((key, remote_path))
+            uploaded.append(remote_path)
+        snap_targets.extend(
+            [
+                ("pubkey.usign", "/etc/f50pro-updater/pubkey.usign"),
+                ("version.json", "/etc/f50pro-updater/version.json"),
+            ]
+        )
+        snap_cmds = (
+            [f"mkdir -p {stage_q}/prev.tmp"]
+            + [
+                f"if [ -x /etc/init.d/f50pro-updater ] && /etc/init.d/f50pro-updater enabled >/dev/null 2>&1; then "
+                f": > {stage_q}/prev.tmp/updater.enabled; else : > {stage_q}/prev.tmp/updater.disabled; fi"
+            ]
+            + [
+                f"if [ -e {_shq(rp)} ]; then cp -p {_shq(rp)} {stage_q}/prev.tmp/{key}; else : > {stage_q}/prev.tmp/{key}.absent; fi"
+                for key, rp in snap_targets
+            ]
+            + [f"mv {stage_q}/prev.tmp {stage_q}/prev", f": > {stage_q}/prev/.snap_complete"]
+        )
+        stop_absent_init = (
+            f"if [ -x /etc/init.d/f50pro-updater ] && [ -f {stage_q}/prev/{init_prev_key}.absent ]; then "
+            "/etc/init.d/f50pro-updater stop >/dev/null 2>&1 || rc=1; fi; "
+            if init_prev_key
+            else ""
+        )
+        restore_fresh_cmds: list[str] = []
+        for key, rp in snap_targets:
+            rdir = posixpath.dirname(rp)
+            rb_tmp = f"{rdir}/.{posixpath.basename(rp)}.f50rb"
+            restore_fresh_cmds.append(
+                f"if [ -f {stage_q}/prev/{key} ]; then "
+                f"(mkdir -p {_shq(rdir)} && cp -p {stage_q}/prev/{key} {_shq(rb_tmp)} && mv -f {_shq(rb_tmp)} {_shq(rp)}) || "
+                f"{{ rm -f {_shq(rb_tmp)} >/dev/null 2>&1 || true; rc=1; }}; "
+                f"elif [ -f {stage_q}/prev/{key}.absent ]; then rm -f {_shq(rp)} || rc=1; fi"
+            )
+        restore_fresh_script = (
+            f"if [ -f {stage_q}/prev/.snap_complete ]; then rc=0; "
+            + stop_absent_init
+            + "; ".join(restore_fresh_cmds)
+            + "; rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache >/dev/null 2>&1 || true"
+            + f"; if [ -x /etc/init.d/f50pro-updater ]; then "
+            + f"if [ -f {stage_q}/prev/updater.enabled ]; then "
+            + "/etc/init.d/f50pro-updater enable >/dev/null 2>&1 || rc=1; "
+            + "/etc/init.d/f50pro-updater restart >/dev/null 2>&1 || rc=1; "
+            + "else "
+            + "/etc/init.d/f50pro-updater disable >/dev/null 2>&1 || rc=1; "
+            + "/etc/init.d/f50pro-updater stop >/dev/null 2>&1 || rc=1; "
+            + "fi; "
+            + "else rm -f /etc/rc.d/*f50pro-updater >/dev/null 2>&1 || rc=1; fi"
+            + f"; /etc/init.d/rpcd reload >/dev/null 2>&1 || rc=1; exit $rc; elif [ -d {stage_q}/prev.tmp ] || [ -d {stage_q}/prev ]; then exit 2; fi"
+        )
+
+        ver_json = json.dumps(
+            {
+                "core_version": base_version,
+                "core_floor": base_version,
+                "optional_packs": {},
+                "optional_floors": {},
+                "optional_pack_files": {},
+                "updated_at": "",
+            },
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n"
+        mutating_cmd_done = False
+        try:
+            ssh_run(
+                ssh,
+                f"usign -F -p {stage_q}/pubkey.usign >/dev/null && "
+                f"usign -V -q -p {stage_q}/selftest.pub -x {stage_q}/selftest.sig -m {stage_q}/selftest.msg && "
+                f"PYTHONPYCACHEPREFIX={stage_q}/.f50pyc /usr/bin/python3 -m py_compile {stage_q}/f50pro-patch-updater.py && "
+                f"sh -n {stage_q}/f50pro-updater.init && "
+                f"/usr/bin/python3 -m json.tool {stage_q}/luci-app-f50pro-updater.menu.json >/dev/null && "
+                f"/usr/bin/python3 -m json.tool {stage_q}/luci-app-f50pro-updater.acl.json >/dev/null && "
+                f"command -v ucode >/dev/null 2>&1 && ucode -c -o /dev/null {stage_q}/f50pro-updater.rpcd && "
+                + " && ".join(snap_cmds)
+                + " && "
+                + " && ".join(move_cmds)
+                + f" && mv -f {stage_q}/pubkey.usign /etc/f50pro-updater/pubkey.usign"
+                + " && chmod 644 /etc/f50pro-updater/pubkey.usign"
+                + " && if [ ! -s /etc/f50pro-updater/version.json ]; then "
+                + f"printf '%s' {_shq(ver_json)} > /etc/f50pro-updater/version.json; fi"
+                + " && rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache"
+                + " && /etc/init.d/f50pro-updater enable"
+                + " && /etc/init.d/f50pro-updater restart"
+                + " && /etc/init.d/rpcd reload",
+                timeout=45,
+            )
+            mutating_cmd_done = True
+            _verify_remote_openwrt_updater_ubus(ssh)
+        except BaseException as exc:
+            if not mutating_cmd_done and not isinstance(exc, RuntimeError):
+                preserve_stage = True
+                raise
+            try:
+                ssh_run(ssh, restore_fresh_script, timeout=25)
+            except BaseException as rec_exc:
+                preserve_stage = True
+                if isinstance(exc, Exception):
+                    raise RuntimeError(
+                        f"{exc}; failed restoring previous remote updater files (preserved backup at {stage_remote}/prev): {rec_exc}"
+                    ) from exc
+                raise exc from None
+            raise
+        if _rollback_ctx is not None:
+            _rollback_ctx["stage_remote"] = stage_remote
+            _rollback_ctx["stage_q"] = stage_q
+            _rollback_ctx["restore_cmd"] = restore_fresh_script
+            preserve_stage = True
+        return {
+            "installed": True,
+            "files": uploaded,
+            "pubkey_installed": True,
+            "usign_selftest": True,
+            "luci_path": "admin/system/f50pro-updater",
+        }
+    finally:
+        if not preserve_stage:
+            ssh_run(ssh, f"rm -rf {stage_q}", check=False, timeout=10)
 
 
 def _build_builtin_kmods_apk_v2(kver: str, provides: list[str]) -> bytes:
@@ -996,11 +1496,11 @@ def _install_openclash_offline(
     tpl_dir = ASSETS_DIR / "openwrt-patch" / "openclash-clean"
     sftp_put_bytes(
         sftp,
-        (tpl_dir / "template.yaml").read_bytes().replace(b"\r\n", b"\n"),
+        read_verified_asset_bytes(tpl_dir / "template.yaml").replace(b"\r\n", b"\n"),
         "/tmp/openclash-template.yaml",
         mode=0o644,
     )
-    apply_sh = (tpl_dir / "openclash-uci-apply.sh").read_bytes().replace(b"\r\n", b"\n")
+    apply_sh = read_verified_asset_bytes(tpl_dir / "openclash-uci-apply.sh").replace(b"\r\n", b"\n")
     sftp_put_bytes(sftp, apply_sh, "/tmp/openclash-uci-apply.sh", mode=0o755)
     ssh_run(ssh, "/bin/sh /tmp/openclash-uci-apply.sh && rm -rf /tmp/oc-pkgs /tmp/openclash-uci-apply.sh", timeout=120)
     return {
@@ -1375,6 +1875,7 @@ def provision_openwrt(
     plan_path: Path | None = None,
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
+    skip_openwrt_updater: bool = False,
 ) -> dict[str, Any]:
     """Configure OpenWrt _b after flashing without forcing permanent RNDIS across all host OSes."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
@@ -1383,6 +1884,8 @@ def provision_openwrt(
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
         )
+    if not skip_openwrt_updater:
+        _assert_openwrt_updater_pubkey_ready()
 
     host_plat = detect_host_platform()
     cred_file = credentials_file or ((out_dir / "openwrt-credentials.json") if out_dir is not None else None)
@@ -1503,10 +2006,39 @@ def provision_openwrt(
 
         sftp = open_remote_fs(ssh)
         grow_res = _ensure_rootfs_grown(ssh, sftp)
-        board6_sha = _ensure_board6_card_patch(ssh, sftp)
-        ui_res = _ensure_capacity_ui(sftp)
-        btn_res = _ensure_5s_buttons(ssh, sftp, tools_dir=tools_dir)
-        repeater_res = _ensure_wifi_repeater(ssh, sftp)
+        modular_info = _detect_modular_openwrt(ssh)
+        updater_rb_ctx: dict[str, str] = {}
+        if modular_info["is_modular"]:
+            board6_sha = f"skipped_modular:{modular_info['rootfs_id']}"
+            ui_res = {"skipped_modular": True, "rootfs_id": modular_info["rootfs_id"]}
+            btn_res = {"skipped_modular": True, "rootfs_id": modular_info["rootfs_id"]}
+            repeater_res = {"skipped_modular": True, "rootfs_id": modular_info["rootfs_id"]}
+            updater_res = (
+                {"installed": False, "skipped_by_flag": True, "modular": True}
+                if skip_openwrt_updater
+                else _ensure_modular_store_pubkey(ssh, sftp, _rollback_ctx=updater_rb_ctx)
+            )
+        else:
+            board6_sha = _ensure_board6_card_patch(ssh, sftp)
+            newer_core = _check_remote_newer_core_version(ssh, base_version="v1.1.5")
+            if newer_core:
+                ui_res = {"skipped_newer_version": newer_core}
+                btn_res = {"skipped_newer_version": newer_core}
+                repeater_res = {"skipped_newer_version": newer_core}
+                updater_res = (
+                    {"installed": False, "skipped_by_flag": True, "skipped_newer_version": newer_core}
+                    if skip_openwrt_updater
+                    else _ensure_openwrt_updater(ssh, sftp, known_newer_core=newer_core, _rollback_ctx=updater_rb_ctx)
+                )
+            else:
+                ui_res = _ensure_capacity_ui(sftp)
+                btn_res = _ensure_5s_buttons(ssh, sftp, tools_dir=tools_dir)
+                repeater_res = _ensure_wifi_repeater(ssh, sftp)
+                updater_res = (
+                    {"installed": False, "skipped_by_flag": True}
+                    if skip_openwrt_updater
+                    else _ensure_openwrt_updater(ssh, sftp, _rollback_ctx=updater_rb_ctx)
+                )
 
         cmds = [
             "uci set system.@system[0].hostname='F50Pro'",
@@ -1517,7 +2049,11 @@ def provision_openwrt(
             "uci set unisoc_modem.main.platform_defaults='u30pro'",
             "uci set unisoc_modem.main.wifi_device='phy0-ap0'",
             "uci set luci.main.lang='zh_cn'",
-            "uci set luci.main.mediaurlbase='/luci-static/aurora'",
+            (
+                "if ! uci -q get luci.main.mediaurlbase >/dev/null 2>&1; then uci set luci.main.mediaurlbase='/luci-static/aurora'; fi"
+                if modular_info["is_modular"]
+                else "uci set luci.main.mediaurlbase='/luci-static/aurora'"
+            ),
             "(uci -q delete network.wan.device || true)",
             "{ WIFI_SEC=default_radio0; uci -q get wireless.default_radio0 >/dev/null || WIFI_SEC=@wifi-iface[0]; }",
             f"uci set wireless.$WIFI_SEC.ssid={_shq(wifi_ssid)}",
@@ -1538,20 +2074,50 @@ def provision_openwrt(
             "(/etc/init.d/f50pro-leds enable >/dev/null 2>&1 || true)",
             "(/etc/init.d/f50pro-leds restart >/dev/null 2>&1 || true)",
             "(/etc/init.d/mu300-sysd restart >/dev/null 2>&1 || true)",
-            "(/etc/init.d/rpcd restart >/dev/null 2>&1 || true)",
+            "/etc/init.d/rpcd restart" if not skip_openwrt_updater else "(/etc/init.d/rpcd restart >/dev/null 2>&1 || true)",
             "(/etc/init.d/uhttpd restart >/dev/null 2>&1 || true)",
             "(wifi reload >/dev/null 2>&1 || true)",
         ])
-        wifi_err: str | None = None
+        rb_preserve = False
+        outer_cmd_done = False
+        outer_remote_exited = False
         try:
-            ssh_run(ssh, " && ".join(cmds), timeout=90)
-        except Exception as exc:
-            if effective_wifi_pw:
-                wifi_err = _redact_text(str(exc), (effective_wifi_pw,))
-            else:
+            wifi_err: str | None = None
+            try:
+                ssh_run(ssh, " && ".join(cmds), timeout=90)
+                outer_cmd_done = True
+            except Exception as exc:
+                outer_remote_exited = isinstance(exc, RuntimeError)
+                if effective_wifi_pw:
+                    wifi_err = _redact_text(str(exc), (effective_wifi_pw,))
+                else:
+                    raise
+            if wifi_err is not None:
+                raise RuntimeError(wifi_err)
+            if not skip_openwrt_updater:
+                if modular_info["is_modular"]:
+                    _verify_remote_modular_store_ubus(ssh)
+                else:
+                    _verify_remote_openwrt_updater_ubus(ssh)
+        except BaseException as outer_exc:
+            if not outer_cmd_done and not outer_remote_exited:
+                rb_preserve = True
                 raise
-        if wifi_err is not None:
-            raise RuntimeError(wifi_err)
+            if updater_rb_ctx.get("restore_cmd"):
+                try:
+                    ssh_run(ssh, updater_rb_ctx["restore_cmd"], timeout=25)
+                except BaseException as rec_exc:
+                    rb_preserve = True
+                    if isinstance(outer_exc, Exception):
+                        raise RuntimeError(
+                            f"{outer_exc}; failed rolling back updater after outer acceptance failure "
+                            f"(preserved at {updater_rb_ctx.get('stage_remote')}/prev): {rec_exc}"
+                        ) from outer_exc
+                    raise outer_exc from None
+            raise
+        finally:
+            if not rb_preserve and updater_rb_ctx.get("stage_q"):
+                ssh_run(ssh, f"rm -rf {updater_rb_ctx['stage_q']}", check=False, timeout=10)
 
         if usb_plan["switch_required"]:
             ssh, transition_meta = _apply_usb_net_mode_transition(
@@ -1692,6 +2258,8 @@ def provision_openwrt(
         "ui_patches": ui_res,
         "buttons": btn_res,
         "wifi_repeater": repeater_res,
+        "openwrt_updater": updater_res,
+        "modular_openwrt": modular_info,
         "wifi_ssid": wifi_ssid,
         "wifi_device": "phy0-ap0",
         "zonename": zonename,
@@ -1732,6 +2300,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--plan", type=Path, required=True, help="Verified flash_plan.json to bind backup manifest and target unit identity")
     parser.add_argument("--credentials-file", type=Path, help="Optional openwrt-credentials.json for retries after password rotation")
+    parser.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     args = parser.parse_args()
 
     out = None
@@ -1763,6 +2332,7 @@ def main() -> int:
         reboot_after=not args.no_reboot,
         credentials_file=cred_p,
         plan_path=plan_p,
+        skip_openwrt_updater=bool(args.skip_openwrt_updater),
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
