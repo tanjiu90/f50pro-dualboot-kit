@@ -24,6 +24,17 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 
+def _usable_wsl_bin() -> str | None:
+    wsl_bin = shutil.which("wsl")
+    if not wsl_bin:
+        return None
+    try:
+        probe = subprocess.run([wsl_bin, "-e", "true"], capture_output=True, timeout=10)
+        return wsl_bin if probe.returncode == 0 else None
+    except Exception:
+        return None
+
+
 def _load_openwrt_updater_module():
     p = REPO_ROOT / "assets" / "openwrt-patch" / "updater" / "f50pro-patch-updater.py"
     spec = importlib.util.spec_from_file_location("test_ow_patch_updater", p)
@@ -1840,7 +1851,7 @@ def test_pass6_remediations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         assert open_flags_seen and (open_flags_seen[0] & 0x800) == 0x800
 
     # Finding 5: non-masking shell exit code in restore_fresh_script & outer provision_openwrt rollback
-    wsl_bin = shutil.which("wsl")
+    wsl_bin = _usable_wsl_bin()
     if wsl_bin:
         failing_restore = (
             "if [ -d /tmp ]; then rc=0; "
@@ -2154,7 +2165,7 @@ console.log('JS_RUNTIME_OK');
     uci_cmd = next(c for c in outer_ok_cmds if "uci commit system" in c)
     assert "&& /etc/init.d/rpcd restart &&" in uci_cmd
 
-    wsl_bin = shutil.which("wsl")
+    wsl_bin = _usable_wsl_bin()
     if wsl_bin:
         r_mk = subprocess.run([wsl_bin, "-e", "sh", "-c", "mktemp -d /tmp/f50p7.XXXXXX"], capture_output=True, text=True, timeout=15)
         assert r_mk.returncode == 0, r_mk.stderr
@@ -2987,7 +2998,7 @@ console.log('JS_NO_OPTPACK_OK');
     s_end = fresh_main.index("/prev/.snap_complete") + len("/prev/.snap_complete")
     snap_script_raw = fresh_main[s_start:s_end]
     fresh_restore_p8 = next(c for c in cap_fresh_p8 if c.startswith("if [ -f ") and "/prev/.snap_complete" in c and "rpcd reload" in c)
-    wsl_bin = shutil.which("wsl")
+    wsl_bin = _usable_wsl_bin()
     if wsl_bin:
         r_mk2 = subprocess.run([wsl_bin, "-e", "sh", "-c", "mktemp -d /tmp/f50p8.XXXXXX"], capture_output=True, text=True, timeout=15)
         assert r_mk2.returncode == 0
