@@ -52,9 +52,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.2.6`)
+## Supported Host OSes & Selectable Downloads (`v1.2.7`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.6`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.7`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -65,7 +65,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.2.6`)
+### Selectable Release Packs (`v1.2.7`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -87,8 +87,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.2.6 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.6
-git clone --branch v1.2.6 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.2.7 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.7
+git clone --branch v1.2.7 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers

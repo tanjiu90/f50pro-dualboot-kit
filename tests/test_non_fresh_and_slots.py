@@ -1870,3 +1870,80 @@ def test_v126_ext4_mount_count_drift_and_firstboot_misc(tmp_path):
         plan_obj=plan_obj,
     )
     assert res_bcab == post_b
+
+
+def test_v127_adb_transient_transport_retry_and_postreboot_identity_recovery(tmp_path):
+    """Verify v1.2.7 transient ADB transport retry and post-reboot EOF identity/su recovery without retrying reboots or real mismatches."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import pytest
+    import provision_android as pa
+
+    adb_bin = tmp_path / "adb.exe"
+    adb_bin.write_bytes(b"")
+
+    # 1. _adb retries transient USB transport failure (not found) and succeeds on attempt 2
+    sub_calls = []
+
+    def fake_run_retry(cmd, **_kw):
+        sub_calls.append(cmd)
+        if len(sub_calls) == 1:
+            return SimpleNamespace(returncode=1, stdout="", stderr="error: device '324462933606' not found")
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    with patch("provision_android.subprocess.run", side_effect=fake_run_retry), patch("provision_android.time.sleep") as m_sleep:
+        assert pa._adb(adb_bin, ["shell", "echo ok"], serial="324462933606") == "ok"
+    assert len(sub_calls) == 2
+    assert m_sleep.call_count == 1
+
+    # 2. _adb NEVER retries reboot, switch-to-openwrt.sh, or non-transport failures
+    for no_retry_args, rc_err in (
+        (["reboot"], (1, "error: closed")),
+        (["shell", "/system/bin/sh /data/adb/switch-to-openwrt.sh"], (1, "device offline")),
+        (["install", "-r", "app.apk"], (1, "Failure [INSTALL_FAILED_INVALID_APK]")),
+    ):
+        nr_calls = []
+
+        def fake_no_retry(cmd, err_pair=rc_err, calls=nr_calls, **_kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=err_pair[0], stdout="", stderr=err_pair[1])
+
+        with patch("provision_android.subprocess.run", side_effect=fake_no_retry), patch("provision_android.time.sleep") as m_sleep_nr:
+            with pytest.raises(RuntimeError, match="failed rc=1"):
+                pa._adb(adb_bin, no_retry_args)
+        assert len(nr_calls) == 1
+        assert m_sleep_nr.call_count == 0
+
+    # 3. resolve_android_su_bin retries empty transient output and recovers /debug_ramdisk/su
+    probe_replies = iter(["", "/debug_ramdisk/su"])
+    with (
+        patch("provision_android._adb", side_effect=lambda *_a, **_k: next(probe_replies)),
+        patch("provision_android.time.sleep") as m_sleep_su,
+    ):
+        assert pa.resolve_android_su_bin(adb_bin, serial="S1") == "/debug_ramdisk/su"
+    assert m_sleep_su.call_count == 1
+
+    # 4. _run_su_with_adb_recovery recovers empty EOF via wait_for_adb_slot_a, but never retries real wrong digests
+    eof_replies = iter(["", "fe3d" * 16 + "\n"])
+    with (
+        patch("provision_android._su", side_effect=lambda *_a, **_k: next(eof_replies)),
+        patch("provision_android.wait_for_adb_slot_a", return_value="_a") as m_wait,
+        patch("provision_android.time.sleep"),
+    ):
+        assert pa._run_su_with_adb_recovery(adb_bin, "head -c 1 /dev/zero", serial="S1").strip() == "fe3d" * 16
+    m_wait.assert_called_once()
+
+    wrong_calls = []
+
+    def fake_wrong(*_a, **_k):
+        wrong_calls.append(1)
+        return "0" * 64 + "\n"
+
+    with (
+        patch("provision_android._su", side_effect=fake_wrong),
+        patch("provision_android.wait_for_adb_slot_a") as m_wait_wrong,
+        patch("provision_android.time.sleep"),
+    ):
+        assert pa._run_su_with_adb_recovery(adb_bin, "head -c 1 /dev/zero", serial="S1").strip() == "0" * 64
+    assert len(wrong_calls) == 1
+    m_wait_wrong.assert_not_called()

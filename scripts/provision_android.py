@@ -111,23 +111,56 @@ def _persist_openwrt_host_key_pin(
         write_json(hk_path, {"host": host, "ssh_host_key_sha256": pin})
 
 
+_ADB_TRANSIENT_ERR_MARKERS = (
+    "not found",
+    "device offline",
+    "error: closed",
+    "protocol fault",
+    "broken pipe",
+    "cannot connect",
+    "still authorizing",
+    "no devices/emulators found",
+    "usb_read failed",
+    "transport error",
+)
+
+
 def _adb(adb_exe: Path, args: list[str], *, serial: str | None = None, check: bool = True, timeout: float = 60.0) -> str:
     cmd = [str(adb_exe)]
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(args)
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        **win_no_window_kwargs(),
+    cmd_str = " ".join(args)
+    allow_transport_retry = (
+        bool(args)
+        and args[0] not in ("reboot", "get-state", "connect")
+        and "switch-to-openwrt.sh" not in cmd_str
+        and not re.search(r"(?:^|[;&|\s])reboot(?:\s|$)", cmd_str)
     )
-    if check and res.returncode != 0:
-        raise RuntimeError(f"adb {' '.join(args)} failed rc={res.returncode}: {res.stdout}{res.stderr}")
-    return res.stdout.strip()
+    attempts = 8 if allow_transport_retry else 1
+    last_res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **win_no_window_kwargs(),
+        )
+        last_res = res
+        if res.returncode == 0:
+            return res.stdout.strip()
+        combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+        transient = any(tok in combined for tok in _ADB_TRANSIENT_ERR_MARKERS)
+        if not (allow_transport_retry and transient and attempt + 1 < attempts):
+            break
+        time.sleep(2.0)
+    assert last_res is not None
+    if check and last_res.returncode != 0:
+        raise RuntimeError(f"adb {' '.join(args)} failed rc={last_res.returncode}: {last_res.stdout}{last_res.stderr}")
+    return last_res.stdout.strip()
 
 
 def resolve_android_su_bin(adb_exe: Path, *, serial: str | None = None) -> str:
@@ -137,14 +170,60 @@ def resolve_android_su_bin(adb_exe: Path, *, serial: str | None = None) -> str:
         "elif [ -x /sbin/su ]; then echo /sbin/su; "
         "else command -v su 2>/dev/null || echo su; fi"
     )
-    out = _adb(adb_exe, ["shell", probe], serial=serial, check=False, timeout=10.0)
-    cand = out.strip().splitlines()[-1].strip() if out.strip() else ""
-    return cand if cand else "su"
+    for attempt in range(3):
+        out = _adb(adb_exe, ["shell", probe], serial=serial, check=False, timeout=10.0)
+        cand = out.strip().splitlines()[-1].strip() if out.strip() else ""
+        if cand:
+            return cand
+        if attempt + 1 < 3:
+            time.sleep(2.0)
+    return "su"
 
 
 def _su(adb_exe: Path, script: str, *, serial: str | None = None, check: bool = True, timeout: float = 60.0) -> str:
     su_bin = resolve_android_su_bin(adb_exe, serial=serial)
     return _adb(adb_exe, ["shell", f"{su_bin} -c {shlex.quote(script)}"], serial=serial, check=check, timeout=timeout)
+
+
+def _run_su_with_adb_recovery(
+    adb_exe: Path,
+    cmd: str,
+    *,
+    serial: str | None = None,
+    expected_slot: str = "_a",
+    max_retries: int = 6,
+) -> str:
+    """Retry empty EOF output caused by boot-time Android USB re-enumeration while never retrying real non-empty mismatches."""
+    out = _su(adb_exe, cmd, serial=serial, check=False)
+    if out.strip():
+        return out
+    for _ in range(max_retries):
+        time.sleep(2.0)
+        wait_for_adb_slot_a(adb_exe, timeout=30, serial=serial, expected_slot=expected_slot)
+        out = _su(adb_exe, cmd, serial=serial, check=False)
+        if out.strip():
+            return out
+    return out
+
+
+def _read_boot_id_with_adb_recovery(
+    adb_exe: Path,
+    *,
+    serial: str | None = None,
+    expected_slot: str = "_a",
+    max_retries: int = 6,
+) -> str:
+    """Retry empty boot_id reads across boot-time Android USB bounce without re-reading non-empty responses."""
+    boot_id = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False).strip()
+    if boot_id:
+        return boot_id
+    for _ in range(max_retries):
+        time.sleep(2.0)
+        wait_for_adb_slot_a(adb_exe, timeout=30, serial=serial, expected_slot=expected_slot)
+        boot_id = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False).strip()
+        if boot_id:
+            return boot_id
+    return boot_id
 
 
 def wait_for_adb_slot_a(
@@ -519,7 +598,7 @@ def provision_android(
             serial = detected_ser
     # Verify per-unit hardware identity over ADB root BEFORE pushing APKs, scripts, or known-good-b-bcab.bin!
     verify_target_identity_with_runner(
-        lambda cmd: _su(adb_exe, cmd, serial=serial, check=False),
+        lambda cmd: _run_su_with_adb_recovery(adb_exe, cmd, serial=serial, expected_slot=android_suffix),
         plan,
         confirm_weak_identity=confirm_weak_identity,
         context_label="Android ADB",
@@ -680,17 +759,17 @@ def provision_android(
             r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
             re.I,
         )
-        pre_boot_id = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False).strip()
+        pre_boot_id = _read_boot_id_with_adb_recovery(adb_exe, serial=serial, expected_slot=android_suffix)
         _adb(adb_exe, ["reboot"], serial=serial, check=True)
         time.sleep(10)
         wait_for_adb_slot_a(adb_exe, timeout=180, serial=serial, expected_slot=android_suffix)
         verify_target_identity_with_runner(
-            lambda cmd: _su(adb_exe, cmd, serial=serial, check=False),
+            lambda cmd: _run_su_with_adb_recovery(adb_exe, cmd, serial=serial, expected_slot=android_suffix),
             plan,
             confirm_weak_identity=confirm_weak_identity,
             context_label="Android ADB post-reboot",
         )
-        post_boot_id = _adb(adb_exe, ["shell", "cat", "/proc/sys/kernel/random/boot_id"], serial=serial, check=False).strip()
+        post_boot_id = _read_boot_id_with_adb_recovery(adb_exe, serial=serial, expected_slot=android_suffix)
         if (
             not uuid_re.match(pre_boot_id)
             or not uuid_re.match(post_boot_id)
