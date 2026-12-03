@@ -7202,7 +7202,7 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
     lat = json.loads(Path(ow_out["openwrt_latest_json"]).read_text(encoding="utf-8"))
     assert lat["schema_version"] == 2
     assert lat["optional_packs"] == []
-    assert lat["addons"]["theme-f50v3"]["default_in_base"] is False
+    assert lat["addons"]["theme-f50v3"]["default_in_base"] is True
     assert lat["addons"]["addon-ui"]["default_in_base"] is True
     with tarfile.open(Path(tmp_path / "dist" / lat["addons"]["theme-f50v3"]["archive"]), "r:gz") as tf:
         tman = json.loads(tf.extractfile("pack-manifest.json").read().decode("utf-8"))
