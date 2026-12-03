@@ -35,6 +35,17 @@ def _usable_wsl_bin() -> str | None:
         return None
 
 
+def _misc_probe_ok(openwrt_slot: str = "b") -> str:
+    from common import build_slot_bcab_block, build_trial_bcab
+
+    and_slot = "a" if openwrt_slot == "b" else "b"
+    bc = build_trial_bcab(build_slot_bcab_block(and_slot, trial=False), openwrt_slot, tries=6)
+    return (
+        f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+        f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bc.hex()}\nMISC_TAIL={'f' * 64}\n"
+    )
+
+
 def _load_openwrt_updater_module():
     p = REPO_ROOT / "assets" / "openwrt-patch" / "updater" / "f50pro-patch-updater.py"
     spec = importlib.util.spec_from_file_location("test_ow_patch_updater", p)
@@ -244,6 +255,8 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
 
     def _prov_newer_ssh(_s, c, **k):
         prov_cmds.append(c)
+        if "MISC_BCAB=" in c:
+            return (0, _misc_probe_ok("b"), "")
         if "cat /etc/f50pro-updater/version.json" in c:
             return (0, '{"core_version":"v1.2.0"}', "")
         return (0, "", "")
@@ -252,7 +265,7 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1", "linux_slot": "b"}),
         patch.object(po, "open_remote_fs", return_value=MagicMock()),
         patch.object(po, "_ensure_rootfs_grown", return_value={"status": "ok"}),
         patch.object(po, "_ensure_board6_card_patch", return_value="sha"),
@@ -262,10 +275,9 @@ def test_openwrt_updater_assets_engine_allowlist_syntax_and_rollback(tmp_path: P
         patch.object(po, "_ensure_openwrt_updater", return_value={"installed": False, "skipped_newer_version": "v1.2.0", "pubkey_installed": True}) as mock_upd_inst,
         patch.object(po, "sftp_put_bytes"),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 16 + b"\x00" * 16),
-        patch.object(po, "parse_boot_control", return_value={"suffix": "_b"}),
         patch.object(po, "ssh_run", side_effect=_prov_newer_ssh),
     ):
-        po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "prov_newer")
+        po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "prov_newer", allow_planless_dev=True)
     mock_upd_inst.assert_called_once()
     rpcd_idx = next(i for i, c in enumerate(prov_cmds) if "/etc/init.d/rpcd restart" in c)
     post_ubus_idx = next(i for i, c in enumerate(prov_cmds) if "ubus call f50pro-updater status" in c)
@@ -1132,22 +1144,21 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
                 kit_main(["auto", "--profile", "2-dual-stock-openwrt", "--work-dir", str(tmp_path / "gate_w2"), "--skip-openwrt-updater", "--execute"])
         with patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=AssertionError("Must fail before SSH")):
             with pytest.raises(RuntimeError, match="未配置发布者 Ed25519 公钥"):
-                provision_openwrt(profile_id="2-dual-stock-openwrt")
+                provision_openwrt(profile_id="2-dual-stock-openwrt", allow_planless_dev=True)
         ssh_skip = MagicMock()
         ssh_skip.open_sftp.return_value = MagicMock()
         with (
             patch("provision_openwrt.wait_for_openwrt_ssh", return_value=ssh_skip),
-            patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"}),
+            patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1", "linux_slot": "b"}),
             patch("provision_openwrt._ensure_rootfs_grown", return_value={"status": "ok"}),
             patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
             patch("provision_openwrt._ensure_capacity_ui", return_value={"ok": True}),
             patch("provision_openwrt._ensure_5s_buttons", return_value={"ok": True}),
             patch("provision_openwrt._ensure_wifi_repeater", return_value={"ok": True}),
-            patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
+            patch("provision_openwrt.ssh_run", side_effect=lambda _s, c, **_k: (0, _misc_probe_ok("b"), "") if "MISC_BCAB=" in c else (0, "", "")),
             patch("provision_openwrt.sftp_get_bytes", return_value=b"\x00" * 16 + b"\x00" * 16),
-            patch("provision_openwrt.parse_boot_control", return_value={"suffix": "_b"}),
         ):
-            res_no_upd = provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, skip_openwrt_updater=True)
+            res_no_upd = provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, skip_openwrt_updater=True, allow_planless_dev=True)
             assert res_no_upd["openwrt_updater"]["skipped_by_flag"] is True
 
     # 6. OpenWrt updater Pass 3: full_pack multi-step rollback, floor handling, legacy delta guard, mandatory ucode on live, locked status race, JS no-wipe
@@ -1874,6 +1885,8 @@ def test_pass6_remediations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
 
     def _outer_ssh(_s, c, **k):
         outer_cmds.append(c)
+        if "MISC_BCAB=" in c:
+            return (0, _misc_probe_ok("b"), "")
         if "mktemp -d /tmp/.f50pro-upd-XXXXXX" in c:
             return (0, "/tmp/.f50pro-upd-outer01\n", "")
         if "ubus call f50pro-updater status" in c:
@@ -1886,7 +1899,7 @@ def test_pass6_remediations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1", "linux_slot": "b"}),
         patch.object(po, "open_remote_fs", return_value=MagicMock()),
         patch.object(po, "_ensure_rootfs_grown", return_value={"status": "ok"}),
         patch.object(po, "_ensure_board6_card_patch", return_value="sha"),
@@ -1897,7 +1910,7 @@ def test_pass6_remediations(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         patch.object(po, "ssh_run", side_effect=_outer_ssh),
     ):
         with pytest.raises(RuntimeError, match="outer post-rpcd ubus failed"):
-            po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_fail")
+            po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_fail", allow_planless_dev=True)
     rb_idx = next(i for i, c in enumerate(outer_cmds) if "cp -p '/tmp/.f50pro-upd-outer01'/prev/" in c)
     rm_idx = next(i for i, c in enumerate(outer_cmds) if c == "rm -rf '/tmp/.f50pro-upd-outer01'")
     rpcd_outer_idx = next(i for i, c in enumerate(outer_cmds) if "/etc/init.d/rpcd restart" in c)
@@ -2141,6 +2154,8 @@ console.log('JS_RUNTIME_OK');
 
     def _outer_ok_ssh(_s, c, **_k):
         outer_ok_cmds.append(c)
+        if "MISC_BCAB=" in c:
+            return (0, _misc_probe_ok("b"), "")
         if "mktemp -d /tmp/.f50pro-upd-XXXXXX" in c:
             return (0, "/tmp/.f50pro-upd-outerok\n", "")
         return (0, "", "")
@@ -2149,7 +2164,7 @@ console.log('JS_RUNTIME_OK');
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1", "linux_slot": "b"}),
         patch.object(po, "open_remote_fs", return_value=MagicMock()),
         patch.object(po, "_ensure_rootfs_grown", return_value={"status": "ok"}),
         patch.object(po, "_ensure_board6_card_patch", return_value="sha"),
@@ -2158,10 +2173,9 @@ console.log('JS_RUNTIME_OK');
         patch.object(po, "_ensure_wifi_repeater", return_value={"ok": True}),
         patch.object(po, "sftp_put_bytes"),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 32),
-        patch.object(po, "parse_boot_control", return_value={"suffix": "_b"}),
         patch.object(po, "ssh_run", side_effect=_outer_ok_ssh),
     ):
-        po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_ok")
+        po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_ok", allow_planless_dev=True)
     uci_cmd = next(c for c in outer_ok_cmds if "uci commit system" in c)
     assert "&& /etc/init.d/rpcd restart &&" in uci_cmd
 
@@ -4233,6 +4247,7 @@ def test_pass11_remediations(tmp_path: Path, capsys) -> None:
         sys._f50_verified_runtime_blobs = pa_blobs  # type: ignore[attr-defined]
         with (
             patch("provision_android.ASSETS_DIR", pa_root / "assets"),
+            patch("flash_images.validate_plan_safety"),
             patch("build_images.verify_magisk_runtime", return_value=(tmp_path / "m.json", {})),
             patch("provision_android.resolve_tool", return_value=tmp_path / "adb.exe"),
             patch("provision_android.apply_slot_a_from_openwrt", return_value={"ok": True}),
@@ -6650,6 +6665,8 @@ def test_pass16_remediations(tmp_path: Path) -> None:
 
     def _outer_ki_ssh(_s, c, **_k):
         outer_ki_cmds16.append(c)
+        if "MISC_BCAB=" in c:
+            return (0, _misc_probe_ok("b"), "")
         if "uci commit system" in c:
             raise KeyboardInterrupt("ctrl-c outer acceptance")
         return (0, "", "")
@@ -6658,7 +6675,7 @@ def test_pass16_remediations(tmp_path: Path) -> None:
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": pub_hex}),
         patch.object(po, "detect_host_platform", return_value="linux-x64"),
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1", "linux_slot": "b"}),
         patch.object(po, "open_remote_fs", return_value=MagicMock()),
         patch.object(po, "_ensure_rootfs_grown", return_value={"status": "ok"}),
         patch.object(po, "_ensure_board6_card_patch", return_value="sha"),
@@ -6668,11 +6685,10 @@ def test_pass16_remediations(tmp_path: Path) -> None:
         patch.object(po, "_ensure_openwrt_updater", side_effect=_fake_upd_ctx16),
         patch.object(po, "sftp_put_bytes"),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 32),
-        patch.object(po, "parse_boot_control", return_value={"suffix": "_b"}),
         patch.object(po, "ssh_run", side_effect=_outer_ki_ssh),
     ):
         with pytest.raises(KeyboardInterrupt, match="ctrl-c outer acceptance"):
-            po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_ki16")
+            po.provision_openwrt(profile_id="2-dual-stock-openwrt", isolate_host=False, reboot_after=False, out_dir=tmp_path / "outer_ki16", allow_planless_dev=True)
     assert not any(c.startswith("if [ -f ") for c in outer_ki_cmds16)
     assert not any(c.startswith("rm -rf '/tmp/.f50pro-upd-outerki16'") for c in outer_ki_cmds16)
 
@@ -7202,6 +7218,8 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
 
     # Verify provision_openwrt detects modular BSP and skips ALL legacy clobbering functions
     def fake_ssh_run(_ssh, cmd, **_kw):
+        if "MISC_BCAB=" in cmd:
+            return (0, _misc_probe_ok("b"), "")
         if "F50PRO_MODULAR=" in cmd:
             return (
                 0,
@@ -7218,11 +7236,10 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
         patch.object(po, "wait_for_openwrt_ssh", return_value=MagicMock()),
         patch.object(po, "open_remote_fs", return_value=MagicMock()),
         patch.object(po, "ssh_run", side_effect=fake_ssh_run),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "rndis", "host_hash": "h1"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "rndis", "host_hash": "h1", "linux_slot": "b"}),
         patch.object(po, "resolve_host_usb_net_plan", return_value={"install_usb_net_mode": "rndis", "final_usb_net_mode": "rndis", "switch_required": False}),
         patch.object(po, "_ensure_rootfs_grown", return_value={"grown": False}),
         patch.object(po, "sftp_get_bytes", return_value=b"\x00" * 32),
-        patch.object(po, "parse_boot_control", return_value={"suffix": "_b", "active_slot": "b"}),
         patch.object(po, "_ensure_board6_card_patch", side_effect=AssertionError("must skip legacy board6 patch")) as m_b6,
         patch.object(po, "_ensure_capacity_ui", side_effect=AssertionError("must skip legacy capacity")) as m_cap,
         patch.object(po, "_ensure_5s_buttons", side_effect=AssertionError("must skip legacy buttons")) as m_btn,
@@ -7236,9 +7253,58 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
             isolate_host=False,
             reboot_after=False,
             out_dir=tmp_path / "mod_prov",
+            allow_planless_dev=True,
         )
         assert res["modular_openwrt"]["is_modular"] is True
         assert m_b6.call_count == 0 and m_cap.call_count == 0 and m_btn.call_count == 0
         assert m_rep.call_count == 0 and m_upd.call_count == 0
         assert m_mod_pub.call_count == 1
         assert m_mod_chk.call_count == 1
+
+
+def test_v124_shell_abi_v2_blocks_abi1_hot_patch_advertisement(tmp_path: Path) -> None:
+    """SHELL_ABI_VERSION == 2 ensures ABI-1 shells advertise full_installer and reject installing ABI-2 patches."""
+    import gui.github_updater as upd
+    import gui.patch_manager as pm
+
+    assert pm.SHELL_ABI_VERSION == 2
+
+    priv_hex, pub_hex = pm.generate_ed25519_keypair()
+    arc_p = tmp_path / "abi2.f50patch"
+    payload_buf = io.BytesIO()
+    with tarfile.open(fileobj=payload_buf, mode="w:gz") as tf:
+        dummy = b"print('ok')\n"
+        ti = tarfile.TarInfo("f50pro-dualboot-kit-v9.9.9/scripts/dummy.py")
+        ti.size = len(dummy)
+        tf.addfile(ti, io.BytesIO(dummy))
+    pay_bytes = payload_buf.getvalue()
+    man = {
+        "schema_version": 1,
+        "tag": "v9.9.9",
+        "min_shell_abi": pm.SHELL_ABI_VERSION,
+        "max_shell_abi": pm.SHELL_ABI_VERSION,
+        "payload_sha256": hashlib.sha256(pay_bytes).hexdigest(),
+        "changelog": "ABI v2 test",
+    }
+    man_b = json.dumps(man, indent=2).encode("utf-8")
+    sig_hex = pm.sign_ed25519(priv_hex, pm.canonical_manifest_bytes(man))
+    with tarfile.open(arc_p, "w:gz") as tf:
+        for nm, bb in (
+            ("patch-manifest.json", man_b),
+            ("patch-manifest.sig", (sig_hex + "\n").encode("utf-8")),
+            ("payload.tar.gz", pay_bytes),
+        ):
+            ti = tarfile.TarInfo(nm)
+            ti.size = len(bb)
+            tf.addfile(ti, io.BytesIO(bb))
+
+    latest_json = json.dumps({"manifest": man, "signature": sig_hex}).encode("utf-8")
+    with (
+        patch.object(pm, "SHELL_ABI_VERSION", 1),
+        patch.object(upd, "_http_get_bytes", return_value=latest_json),
+    ):
+        chk = pm.check_for_patch_update("v1.2.0", pubkey_hex=pub_hex)
+        assert chk["update_available"] is True
+        assert chk["update_kind"] == "full_installer"
+        with pytest.raises(RuntimeError, match="运行壳 ABI"):
+            pm.install_signed_patch_archive(arc_p, kit_store_dir=tmp_path / "kits", pubkey_hex=pub_hex)

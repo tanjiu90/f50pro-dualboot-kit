@@ -39,7 +39,7 @@ def _rehash_backup(bdir: Path) -> None:
 def _make_ext4_stub(total_size: int = 268435456 // 64, tag: bytes = b"V1") -> bytes:
     buf = bytearray(total_size)
     buf[0x438:0x43A] = b"\x53\xef"
-    buf[0x400:0x400 + len(tag)] = tag
+    buf[0x488 : 0x488 + len(tag)] = tag
     return bytes(buf)
 
 
@@ -613,3 +613,1035 @@ def test_populated_l_agdsp_auto_zeroed_on_reverse_and_ota_slots(
     assert plan_fresh["l_agdsp_zeroed_for_openwrt"] is False
     assert "l_agdsp_b" not in [o["partition"] for o in plan_fresh["operations"]]
     validate_plan_safety(plan_fresh)
+
+
+def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Exercise omitted-DSP live check, readback failure gate, ext4 UUID+snapshot capture, bounded boot/BCAB drift, zero-tries rollback sync, interrupted BCAB reconciliation, and serial redaction."""
+    import copy
+    import json
+    from common import sha256_bytes
+    from flash_images import _is_expected_openwrt_bcab_drift, _is_expected_openwrt_ext4_drift
+
+    mib = 1 << 20
+
+    def _add_xml_parts(bdir: Path, extras: list[tuple[str, int]]) -> None:
+        xml_lines = (bdir / "partition_list.xml").read_text(encoding="utf-8").splitlines()
+        new_elems = [f'  <Partition id="{n}" size="{s}"/>' for n, s in extras]
+        (bdir / "partition_list.xml").write_text("\n".join(xml_lines[:-1] + new_elems + [xml_lines[-1]]), encoding="utf-8")
+
+    # 1. Omitted l_agdsp_b (all-zero in backup) MUST abort before any write if live hardware has non-zero DSP
+    bdir_om = tmp_path / "v124_omitted_dsp"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_om)
+    (bdir_om / "l_agdsp_b").write_bytes(b"\x00" * mib)
+    _add_xml_parts(bdir_om, [("l_agdsp_b", 1)])
+    _rehash_backup(bdir_om)
+    out_om = tmp_path / "v124_omitted_out"
+    build_profile(backup_dir=bdir_om, profile_id="2-dual-stock-openwrt", out_dir=out_om, tools_dir=synthetic_env["tools_dir"])
+    sess_om = MagicMock()
+    sess_om.table.return_value = list(parse_partition_xml(bdir_om / "partition_list.xml").items())
+    sess_om.read_part.side_effect = lambda p, sz, _fn: (b"\x5a" * sz) if p == "l_agdsp_b" else (bdir_om / p).read_bytes()[:sz]
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_om):
+        with pytest.raises(RuntimeError, match="unexpectedly non-zero on device despite being omitted"):
+            execute_flash(out_om / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+    sess_om.cmd.assert_not_called()
+
+    # 2. Failed DSP readback aborts BEFORE misc+2048 wof, AND allow_dirty_target cannot skip DSP baseline mismatch
+    bdir_dp = tmp_path / "v124_dsp_pop"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_dp)
+    (bdir_dp / "l_agdsp_b").write_bytes(b"\x5a" * mib)
+    _add_xml_parts(bdir_dp, [("l_agdsp_b", 1)])
+    _rehash_backup(bdir_dp)
+    out_dp = tmp_path / "v124_dsp_pop_out"
+    plan_dp = build_profile(backup_dir=bdir_dp, profile_id="2-dual-stock-openwrt", out_dir=out_dp, tools_dir=synthetic_env["tools_dir"])
+
+    sess_rb = MagicMock()
+    sess_rb.table.return_value = list(parse_partition_xml(bdir_dp / "partition_list.xml").items())
+    staged_rb: dict[str, bytes] = {}
+
+    def _rb_fail_read(part: str, sz: int, fname: str) -> bytes:
+        if "_rb.bin" in fname:
+            return (b"\xff" * sz) if part == "l_agdsp_b" else staged_rb[part][:sz]
+        return (bdir_dp / part).read_bytes()[:sz]
+
+    def _rb_cmd(args: list[object], _ok: str, **_kw: object) -> str:
+        if args[0] in ("w", "w_force"):
+            staged_rb[str(args[1])] = Path(str(args[2])).read_bytes()
+        return "ok"
+
+    sess_rb.read_part.side_effect = _rb_fail_read
+    sess_rb.cmd.side_effect = _rb_cmd
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_rb):
+        with pytest.raises(RuntimeError, match="Readback SHA mismatch on l_agdsp_b"):
+            execute_flash(out_dp / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+    rb_state = json.loads((out_dp / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
+    assert rb_state["slot_switched"] is False and rb_state["failed_stage"] == "readback:l_agdsp_b"
+    assert not any(c.args[0][0] == "wof" for c in sess_rb.cmd.call_args_list)
+
+    sess_dirty = MagicMock()
+    sess_dirty.table.return_value = list(parse_partition_xml(bdir_dp / "partition_list.xml").items())
+    staged_dirty: dict[str, bytes] = {}
+    sess_dirty.read_part.side_effect = (
+        lambda p, sz, fn: staged_dirty[p][:sz]
+        if "_rb.bin" in fn
+        else ((b"\x99" * sz) if (p == "l_agdsp_b" and "_pre.bin" in fn) else (bdir_dp / p).read_bytes()[:sz])
+    )
+    sess_dirty.cmd.side_effect = (
+        lambda args, _ok, **_kw: staged_dirty.__setitem__(str(args[1]), Path(str(args[2])).read_bytes())
+        if args[0] in ("w", "w_force")
+        else "ok"
+    )
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_dirty):
+        with pytest.raises(RuntimeError, match="differs from verified backup baseline"):
+            execute_flash(out_dp / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True, allow_dirty_target=True)
+    assert staged_dirty == {}
+    sess_dirty.cmd.assert_not_called()
+
+    # 3. Ext4 UUID/geometry guard + pre_overwrite_snapshots/fulldumpdb capture
+    bdir_ext = tmp_path / "v124_ext4_bak"
+    tools_ext = tmp_path / "v124_ext4_tools"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_ext)
+    shutil.copytree(synthetic_env["tools_dir"], tools_ext)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    _install_openwrt_slot_and_retarget_tools(bdir_ext, tools_ext, android_slot="a", openwrt_slot="b")
+
+    def _ext4_with_meta(uuid16: bytes, wtime: int, mnt: int) -> bytes:
+        b = bytearray(mib)
+        b[0x438:0x43A] = b"\x53\xef"
+        b[0x418:0x41C] = struct.pack("<I", 2)  # 4 KiB blocks
+        b[0x430:0x434] = struct.pack("<I", wtime)
+        b[0x434:0x436] = struct.pack("<H", mnt)
+        b[0x468:0x478] = uuid16
+        return bytes(b)
+
+    bak_ext = _ext4_with_meta(b"\xaa" * 16, wtime=1000, mnt=5)
+    (bdir_ext / "fulldumpdb").write_bytes(bak_ext)
+    _rehash_backup(bdir_ext)
+    live_ext_same = _ext4_with_meta(b"\xaa" * 16, wtime=1015, mnt=6)
+    live_ext_foreign = _ext4_with_meta(b"\xbb" * 16, wtime=1015, mnt=6)
+    assert _is_expected_openwrt_ext4_drift(live_ext_same[:4096], bak_ext[:4096]) is True
+    assert _is_expected_openwrt_ext4_drift(live_ext_foreign[:4096], bak_ext[:4096]) is False
+
+    out_ext = tmp_path / "v124_ext4_out"
+    build_profile(backup_dir=bdir_ext, profile_id="2-dual-stock-openwrt", out_dir=out_ext, tools_dir=tools_ext)
+    xml_ext = list(parse_partition_xml(bdir_ext / "partition_list.xml").items())
+    staged_ext: dict[str, bytes] = {}
+    live_misc_ext = bytearray((bdir_ext / "misc").read_bytes())
+    sess_ext = MagicMock()
+    sess_ext.table.return_value = xml_ext
+    sess_ext.read_part.side_effect = (
+        lambda p, sz, fn: staged_ext[p][:sz]
+        if ("_rb.bin" in fn or "_after.bin" in fn)
+        else (bytes(live_misc_ext[:sz]) if p == "misc" else (live_ext_same[:sz] if p == "fulldumpdb" else (bdir_ext / p).read_bytes()[:sz]))
+    )
+    def _ext_cmd(args: list[object], _ok: str, **_kw: object) -> str:
+        if args[0] in ("w", "w_force"):
+            staged_ext[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            live_misc_ext[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            staged_ext["misc"] = bytes(live_misc_ext)
+        return "ok"
+
+    sess_ext.cmd.side_effect = _ext_cmd
+    sess_ext._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_ext):
+        res_ext = execute_flash(out_ext / "flash_plan.json", tools_dir=tools_ext, execute=True)
+    snap_info = res_ext["pre_overwrite_snapshots"]["fulldumpdb"]
+    snap_path = Path(snap_info["file"])
+    assert snap_path.is_file() and sha256_bytes(snap_path.read_bytes()) == sha256_bytes(live_ext_same) == snap_info["sha256"]
+    assert Path(snap_info["sha256_file"]).is_file()
+
+    # 4. Bounded boot-log drift rejects >256 KiB writes & BCAB drift rejects tries increase / successful flip
+    full_sz = 49 << 20
+    bak_bt = make_synthetic_boot_v4(encode_lz4_legacy_stored(encode_newc_cpio([])), kernel=b"KERN" * 256, total_size=full_sz)
+    bad_over_window = bytearray(bak_bt)
+    bad_over_window[0x3000000 : 0x3000013] = b"MU300-PERSIST-BEGIN"
+    bad_over_window[0x3000000 + (256 * 1024) + 16] = 0x77
+    assert _is_expected_openwrt_boot_log_drift(bytes(bad_over_window), bak_bt) is False
+
+    base_ow_bcab = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
+    inc_tries = bytearray(base_ow_bcab)
+    inc_tries[14] = (inc_tries[14] & 0x8F) | (4 << 4)
+    struct.pack_into("<I", inc_tries, 28, zlib.crc32(bytes(inc_tries[:28])) & 0xFFFFFFFF)
+    assert _is_expected_openwrt_bcab_drift(bytes(inc_tries), base_ow_bcab, android_slot="a", openwrt_slot="b") is False
+
+    flip_succ = bytearray(base_ow_bcab)
+    flip_succ[14] |= 0x80
+    struct.pack_into("<I", flip_succ, 28, zlib.crc32(bytes(flip_succ[:28])) & 0xFFFFFFFF)
+    assert _is_expected_openwrt_bcab_drift(bytes(flip_succ), base_ow_bcab, android_slot="a", openwrt_slot="b") is False
+
+    # 5. Rollback agrees with builder when backup misc Android slot has tries=0, successful=False
+    bdir_dead = tmp_path / "v124_dead_try"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_dead)
+    dead_bcab = bytearray(build_slot_bcab_block("a", trial=False))
+    dead_bcab[12] = 0x0F  # prio=15, tries=0, succ=0
+    struct.pack_into("<I", dead_bcab, 28, zlib.crc32(bytes(dead_bcab[:28])) & 0xFFFFFFFF)
+    misc_dead = bytearray((bdir_dead / "misc").read_bytes())
+    misc_dead[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = bytes(dead_bcab)
+    (bdir_dead / "misc").write_bytes(bytes(misc_dead))
+    _rehash_backup(bdir_dead)
+    out_dead = tmp_path / "v124_dead_out"
+    build_profile(backup_dir=bdir_dead, profile_id="2-dual-stock-openwrt", out_dir=out_dead, tools_dir=synthetic_env["tools_dir"])
+    dry_dead = execute_rollback_a(out_dead / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=False)
+    assert dry_dead["rollback_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
+
+    # 6. Interrupted BCAB commit reconciliation succeeds ONLY when all w_ops match target digests
+    out_rec = tmp_path / "v124_reconcile_out"
+    plan_rec = build_profile(
+        backup_dir=synthetic_env["backup_dir"], profile_id="2-dual-stock-openwrt", out_dir=out_rec, tools_dir=synthetic_env["tools_dir"]
+    )
+    target_by_part = {o["partition"]: Path(o["file"]).read_bytes() for o in plan_rec["operations"] if o["op"] in ("w", "w_force")}
+    committed_trial = Path([o["file"] for o in plan_rec["operations"] if o["partition"] == "misc"][0]).read_bytes()
+    committed_misc = bytearray((synthetic_env["backup_dir"] / "misc").read_bytes())
+    committed_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = committed_trial
+
+    sess_rec_ok = MagicMock()
+    sess_rec_ok.table.return_value = list(parse_partition_xml(synthetic_env["backup_dir"] / "partition_list.xml").items())
+    sess_rec_ok.read_part.side_effect = (
+        lambda p, sz, _fn: bytes(committed_misc[:sz])
+        if p == "misc"
+        else target_by_part.get(p, (synthetic_env["backup_dir"] / p).read_bytes())[:sz]
+    )
+    sess_rec_ok._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_rec_ok):
+        res_rec = execute_flash(out_rec / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+    assert res_rec["reconciled_committed_bcab"] is True and res_rec["status"] == "FLASH_AND_READBACK_VERIFIED"
+    sess_rec_ok.cmd.assert_not_called()
+
+    sess_rec_bad = MagicMock()
+    sess_rec_bad.table.return_value = list(parse_partition_xml(synthetic_env["backup_dir"] / "partition_list.xml").items())
+    sess_rec_bad.read_part.side_effect = (
+        lambda p, sz, _fn: bytes(committed_misc[:sz])
+        if p == "misc"
+        else ((b"\x11" * sz) if p == "boot_b" else target_by_part.get(p, (synthetic_env["backup_dir"] / p).read_bytes())[:sz])
+    )
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_rec_bad):
+        with pytest.raises(RuntimeError, match="already holds committed OpenWrt trial BCAB"):
+            execute_flash(out_rec / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+    sess_rec_bad.cmd.assert_not_called()
+
+    # 7. USB topology mismatch redacts raw serials in exceptions & failure reports
+    raw_secret_plan_ser = "RAW-PLAN-SER-12345"
+    raw_secret_live_ser = "RAW-LIVE-SER-67890"
+    out_ser = tmp_path / "v124_ser_out"
+    build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out_ser,
+        tools_dir=synthetic_env["tools_dir"],
+        usb_topology={"bus": 1, "port_path": "1-2", "serial": raw_secret_plan_ser},
+    )
+    sess_ser = MagicMock()
+    sess_ser.table.return_value = list(parse_partition_xml(synthetic_env["backup_dir"] / "partition_list.xml").items())
+    sess_ser.read_part.side_effect = lambda p, sz, _fn: (synthetic_env["backup_dir"] / p).read_bytes()[:sz]
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_ser):
+        with pytest.raises(RuntimeError) as ser_exc:
+            execute_flash(
+                out_ser / "flash_plan.json",
+                tools_dir=synthetic_env["tools_dir"],
+                execute=True,
+                usb_topology={"bus": 1, "port_path": "1-2", "serial": raw_secret_live_ser},
+            )
+    err_msg = str(ser_exc.value)
+    assert "sha256:" in err_msg and raw_secret_plan_ser not in err_msg and raw_secret_live_ser not in err_msg
+    rep_ser_txt = (out_ser / "flash-run" / "flash_failure_report.json").read_text(encoding="utf-8")
+    assert raw_secret_plan_ser not in rep_ser_txt and raw_secret_live_ser not in rep_ser_txt
+
+
+def test_v124_round2_dsp_prewrite_ext4_snapshot_bcab_and_postboot_reconcile(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Round-2 flash safety: omitted zero-cap DSP, zero-preceding-writes on DSP mismatch, unique O_EXCL snapshots, BCAB padding/reverse slot, and post-boot drift reconciliation."""
+    from flash_images import _is_expected_openwrt_bcab_drift, _is_expected_openwrt_ext4_drift
+
+    mib = 1 << 20
+
+    def _rehash(bdir: Path) -> None:
+        lines = []
+        for p in sorted(bdir.iterdir()):
+            if p.is_file() and p.name not in ("SHA256SUMS.txt", "verification_report.json"):
+                lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}")
+        (bdir / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 1. Omitted DSP partition with unknown/0 GPT capacity fails closed before any write
+    bdir_0cap = tmp_path / "r2_0cap_dsp"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_0cap)
+    (bdir_0cap / "l_agdsp_b").write_bytes(b"\x00" * 4096)
+    xml_lines = (bdir_0cap / "partition_list.xml").read_text(encoding="utf-8").splitlines()
+    (bdir_0cap / "partition_list.xml").write_text(
+        "\n".join(xml_lines[:-1] + ['  <Partition id="l_agdsp_b" size="0"/>', xml_lines[-1]]),
+        encoding="utf-8",
+    )
+    _rehash(bdir_0cap)
+    out_0cap = tmp_path / "r2_0cap_out"
+    build_profile(backup_dir=bdir_0cap, profile_id="2-dual-stock-openwrt", out_dir=out_0cap, tools_dir=synthetic_env["tools_dir"])
+    sess_0cap = MagicMock()
+    sess_0cap.table.return_value = list(parse_partition_xml(bdir_0cap / "partition_list.xml").items())
+    sess_0cap.read_part.side_effect = lambda p, sz, _fn: (bdir_0cap / p).read_bytes()[:sz]
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_0cap):
+        with pytest.raises(RuntimeError, match="GPT capacity is missing or zero"):
+            execute_flash(out_0cap / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+    sess_0cap.cmd.assert_not_called()
+
+    # 2. Additional ext4 superblock geometry fields & BCAB suffix padding + reverse slot (_b Android / _a OpenWrt)
+    def _ext4_hdr(uuid16: bytes, wtime: int, mnt: int, blocks_per_grp: int = 8192, inode_sz: int = 256) -> bytes:
+        b = bytearray(4096)
+        b[0x438:0x43A] = b"\x53\xef"
+        b[0x418:0x41C] = struct.pack("<I", 2)
+        b[0x420:0x424] = struct.pack("<I", blocks_per_grp)
+        b[0x430:0x434] = struct.pack("<I", wtime)
+        b[0x434:0x436] = struct.pack("<H", mnt)
+        b[0x458:0x45A] = struct.pack("<H", inode_sz)
+        b[0x468:0x478] = uuid16
+        return bytes(b)
+
+    e_base = _ext4_hdr(b"\x11" * 16, 1000, 1)
+    assert _is_expected_openwrt_ext4_drift(_ext4_hdr(b"\x11" * 16, 1020, 2, 8192, 256), e_base) is True
+    assert _is_expected_openwrt_ext4_drift(_ext4_hdr(b"\x11" * 16, 1020, 2, 4096, 256), e_base) is False
+    assert _is_expected_openwrt_ext4_drift(_ext4_hdr(b"\x11" * 16, 1020, 2, 8192, 128), e_base) is False
+
+    bc_b_stock = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=3)
+    bc_b_dec = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
+    assert _is_expected_openwrt_bcab_drift(bc_b_dec, bc_b_stock, android_slot="a", openwrt_slot="b") is True
+    bad_pad = bytearray(bc_b_dec)
+    bad_pad[2] = ord("X")
+    struct.pack_into("<I", bad_pad, 28, zlib.crc32(bytes(bad_pad[:28])) & 0xFFFFFFFF)
+    assert _is_expected_openwrt_bcab_drift(bytes(bad_pad), bc_b_stock, android_slot="a", openwrt_slot="b") is False
+
+    bc_rev_stock = build_trial_bcab(build_slot_bcab_block("b", trial=False), "a", tries=3)
+    bc_rev_dec = build_trial_bcab(build_slot_bcab_block("b", trial=False), "a", tries=1)
+    assert _is_expected_openwrt_bcab_drift(bc_rev_dec, bc_rev_stock, android_slot="b", openwrt_slot="a") is True
+
+    # 3. allow_dirty_target=True still captures unique O_EXCL fulldumpdb snapshots without overwriting prior runs, and rejects symlinked snapshot dirs
+    bdir_sn = tmp_path / "r2_snap_bak"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_sn)
+    (bdir_sn / "fulldumpdb").write_bytes(_ext4_hdr(b"\x22" * 16, 500, 1).ljust(mib, b"\x00"))
+    _rehash(bdir_sn)
+    out_sn = tmp_path / "r2_snap_out"
+    build_profile(backup_dir=bdir_sn, profile_id="2-dual-stock-openwrt", out_dir=out_sn, tools_dir=synthetic_env["tools_dir"])
+    live_dirty_fdb = _ext4_hdr(b"\x33" * 16, 900, 9).ljust(mib, b"\x11")
+
+    snap_files: list[Path] = []
+    for run_idx in range(2):
+        staged_sn: dict[str, bytes] = {}
+        live_misc_sn = bytearray((bdir_sn / "misc").read_bytes())
+        sess_sn = MagicMock()
+        sess_sn.table.return_value = list(parse_partition_xml(bdir_sn / "partition_list.xml").items())
+        sess_sn.read_part.side_effect = (
+            lambda p, sz, fn, s_map=staged_sn, m_arr=live_misc_sn: s_map[p][:sz]
+            if ("_rb.bin" in fn or "_after.bin" in fn)
+            else (bytes(m_arr[:sz]) if p == "misc" else (live_dirty_fdb[:sz] if p == "fulldumpdb" else (bdir_sn / p).read_bytes()[:sz]))
+        )
+
+        def _sn_cmd(args: list[object], _ok: str, s_map=staged_sn, m_arr=live_misc_sn, **_kw: object) -> str:
+            if args[0] in ("w", "w_force"):
+                s_map[str(args[1])] = Path(str(args[2])).read_bytes()
+            elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+                m_arr[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+                s_map["misc"] = bytes(m_arr)
+            return "ok"
+
+        sess_sn.cmd.side_effect = _sn_cmd
+        sess_sn._reset_written = True
+        with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_sn):
+            res_sn = execute_flash(out_sn / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True, allow_dirty_target=True)
+        snap_p = Path(res_sn["pre_overwrite_snapshots"]["fulldumpdb"]["file"])
+        assert snap_p.is_file()
+        snap_files.append(snap_p)
+    assert snap_files[0] != snap_files[1] and snap_files[0].is_file() and snap_files[1].is_file()
+
+    # Symlink/reparse pre_overwrite_snapshots directory refused
+    staged_sym: dict[str, bytes] = {}
+    sess_sym = MagicMock()
+    sess_sym.table.return_value = list(parse_partition_xml(bdir_sn / "partition_list.xml").items())
+    sess_sym.read_part.side_effect = (
+        lambda p, sz, fn: staged_sym[p][:sz]
+        if ("_rb.bin" in fn or "_after.bin" in fn)
+        else (live_dirty_fdb[:sz] if p == "fulldumpdb" else (bdir_sn / p).read_bytes()[:sz])
+    )
+    sess_sym.cmd.side_effect = (
+        lambda args, _ok, **_kw: staged_sym.__setitem__(str(args[1]), Path(str(args[2])).read_bytes())
+        if args[0] in ("w", "w_force")
+        else "ok"
+    )
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess_sym),
+        patch("flash_images.is_link_or_reparse", side_effect=lambda p: p.name == "pre_overwrite_snapshots"),
+    ):
+        with pytest.raises(ValueError, match="Refusing symlink/reparse pre_overwrite_snapshots"):
+            execute_flash(out_sn / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True, allow_dirty_target=True)
+
+    # 4. Same-slot interrupted BCAB commit (active _b tries=1 -> trial tries=3 -> booted to tries=2) + post-boot boot_b log & fulldumpdb ext4 drift + flash_result.json before close(reboot=True)
+    bdir_same = tmp_path / "r2_same_slot"
+    tools_same = tmp_path / "r2_same_tools"
+    import re
+
+    shutil.copytree(synthetic_env["backup_dir"], bdir_same)
+    shutil.copytree(synthetic_env["tools_dir"], tools_same)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    xml_same_txt = (bdir_same / "partition_list.xml").read_text(encoding="utf-8")
+    xml_same_txt = re.sub(r'(<Partition[^>]*id="boot_[ab]"[^>]*size=")[^"]+(")', r"\g<1>49\2", xml_same_txt)
+    (bdir_same / "partition_list.xml").write_text(xml_same_txt, encoding="utf-8")
+    big_stock_boot = make_synthetic_boot_v4(b"STOCK_RAMDISK", kernel=b"STOCK_KERNEL", total_size=49 << 20)
+    (bdir_same / "boot_a").write_bytes(big_stock_boot)
+    (bdir_same / "boot_b").write_bytes(big_stock_boot)
+    _install_openwrt_slot_and_retarget_tools(bdir_same, tools_same, android_slot="a", openwrt_slot="b")
+    ow_boot_49 = make_synthetic_boot_v4(
+        encode_lz4_legacy_stored(encode_newc_cpio([])),
+        kernel=b"Linux version 6.12.94-u30pro-p1 (openwrt@builder) #1 SMP\x00".ljust(1024, b"\x00"),
+        total_size=49 << 20,
+    )
+    (bdir_same / "boot_b").write_bytes(ow_boot_49)
+    # Set backup misc to active _b with tries=1 (less than planned trial tries=3)
+    misc_tries1 = bytearray((bdir_same / "misc").read_bytes())
+    misc_tries1[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=1)
+    (bdir_same / "misc").write_bytes(bytes(misc_tries1))
+    _rehash(bdir_same)
+
+    out_same = tmp_path / "r2_same_out"
+    plan_same = build_profile(backup_dir=bdir_same, profile_id="2-dual-stock-openwrt", out_dir=out_same, tools_dir=tools_same)
+    target_map = {o["partition"]: Path(o["file"]).read_bytes() for o in plan_same["operations"] if o["op"] in ("w", "w_force")}
+    # Simulate OpenWrt ALREADY booted once from the committed tries=3 trial (tries=2 now in misc+2048, plus monotonic fulldumpdb write & early boot log)
+    planned_trial_3 = Path([o["file"] for o in plan_same["operations"] if o["partition"] == "misc"][0]).read_bytes()
+    booted_trial_2 = build_trial_bcab(planned_trial_3, "b", tries=2)
+    live_misc_booted = bytearray(misc_tries1)
+    live_misc_booted[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = booted_trial_2
+
+    orig_boot_target = target_map["boot_b"]
+    live_boot_booted = bytearray(orig_boot_target)
+    live_boot_booted[0x3000000 : 0x300001A] = b"MU300-PERSIST-BEGINbootlog"
+
+    target_fdb_raw = target_map["fulldumpdb"]
+    target_fdb_hdr = bytearray(max(len(target_fdb_raw), 4096))
+    target_fdb_hdr[: len(target_fdb_raw)] = target_fdb_raw
+    target_fdb_hdr[0x438:0x43A] = b"\x53\xef"
+    target_fdb_hdr[0x418:0x41C] = struct.pack("<I", 2)
+    target_fdb_hdr[0x430:0x434] = struct.pack("<I", 100)
+    target_fdb_hdr[0x434:0x436] = struct.pack("<H", 0)
+    target_fdb_hdr[0x468:0x478] = b"\x77" * 16
+    iso_fdb = out_same / "stage3" / "rootfs_iso.ext4"
+    iso_fdb.write_bytes(bytes(target_fdb_hdr))
+    for o in plan_same["operations"]:
+        if o["partition"] == "fulldumpdb":
+            o["file"] = str(iso_fdb)
+            o["size_bytes"] = len(target_fdb_hdr)
+            o["sha256"] = hashlib.sha256(bytes(target_fdb_hdr)).hexdigest()
+    (out_same / "flash_plan.json").write_text(
+        __import__("json").dumps(plan_same, indent=2),
+        encoding="utf-8",
+    )
+    target_map["fulldumpdb"] = bytes(target_fdb_hdr)
+    live_fdb_booted = bytearray(target_fdb_hdr)
+    live_fdb_booted[0x430:0x434] = struct.pack("<I", 125)
+    live_fdb_booted[0x434:0x436] = struct.pack("<H", 1)
+
+    sess_same = MagicMock()
+    sess_same.table.return_value = list(parse_partition_xml(bdir_same / "partition_list.xml").items())
+    sess_same.read_part.side_effect = (
+        lambda p, sz, _fn: bytes(live_misc_booted[:sz])
+        if p == "misc"
+        else (
+            bytes(live_fdb_booted[:sz])
+            if p == "fulldumpdb"
+            else (
+                bytes(live_boot_booted[:sz])
+                if p == "boot_b"
+                else target_map.get(p, (bdir_same / p).read_bytes())[:sz]
+            )
+        )
+    )
+    # Assert flash_result.json is already written on disk AT THE MOMENT close(reboot=True) is invoked!
+    res_json_seen_at_close: list[bool] = []
+
+    def _close_after_persist(*_a, **_kw) -> None:
+        res_json_seen_at_close.append((out_same / "flash-run" / "flash_result.json").is_file())
+        raise RuntimeError("USB disappeared cleanly on reboot")
+
+    sess_same.close.side_effect = _close_after_persist
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_same):
+        res_same = execute_flash(out_same / "flash_plan.json", tools_dir=tools_same, execute=True)
+    assert res_json_seen_at_close == [True]
+    assert res_same["reconciled_committed_bcab"] is True
+    assert res_same["status"] == "FLASH_AND_READBACK_VERIFIED"
+    assert res_same["results"]["boot_b"]["method"] == "already_verified_post_boot_drift"
+    assert res_same["results"]["boot_b"]["observed_sha256"] == hashlib.sha256(bytes(live_boot_booted)).hexdigest()
+    assert res_same["results"]["boot_b"]["expected_sha256"] == hashlib.sha256(orig_boot_target).hexdigest()
+    assert res_same["results"]["boot_b"]["verified_scope"] == "boot_log_bounded_window"
+    assert res_same["results"]["fulldumpdb"]["method"] == "already_verified_post_boot_drift"
+    assert res_same["results"]["fulldumpdb"]["observed_sha256"] == hashlib.sha256(bytes(live_fdb_booted)).hexdigest()
+    assert res_same["results"]["fulldumpdb"]["expected_sha256"] == hashlib.sha256(bytes(target_fdb_hdr)).hexdigest()
+    assert res_same["results"]["fulldumpdb"]["verified_scope"] == "ext4_superblock_header"
+    assert (out_same / "flash-run" / "flash_result.json").is_file()
+    sess_same.cmd.assert_not_called()
+
+
+def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Round-3 flash hardening: 2->3->2 / 2->3->1 vs untouched 2->1, ext4 0x404/0x45C, allow_dirty misc/w_op snapshots, atomic write_json, on_reset_written, resume pending_reset, and staging preflight."""
+    import json
+
+    import brom_backup as bb
+    import common
+    import flash_images as fi
+    import kit
+
+    # 1. Same-slot tries=2->3->2 and 2->3->1 reconcile ONLY when targets match, never for untouched stock 2->1
+    bdir_t = tmp_path / "r3_tries_bdir"
+    tools_t = tmp_path / "r3_tries_tools"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_t)
+    shutil.copytree(synthetic_env["tools_dir"], tools_t)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    _install_openwrt_slot_and_retarget_tools(bdir_t, tools_t, android_slot="a", openwrt_slot="b")
+    misc_2 = bytearray((bdir_t / "misc").read_bytes())
+    misc_2[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
+    (bdir_t / "misc").write_bytes(bytes(misc_2))
+    _rehash_backup(bdir_t)
+
+    out_t = tmp_path / "r3_tries_out"
+    plan_t = build_profile(backup_dir=bdir_t, profile_id="2-dual-stock-openwrt", out_dir=out_t, tools_dir=tools_t)
+    tmap = {o["partition"]: Path(o["file"]).read_bytes() for o in plan_t["operations"] if o["op"] in ("w", "w_force")}
+    trial3_bytes = Path([o["file"] for o in plan_t["operations"] if o["partition"] == "misc"][0]).read_bytes()
+    misc_1 = bytearray(misc_2)
+    misc_1[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(trial3_bytes, "b", tries=1)
+
+    for label, live_misc_buf in (("tries_2_3_2", misc_2), ("tries_2_3_1", misc_1)):
+        sess_ok = MagicMock()
+        sess_ok.table.return_value = list(parse_partition_xml(bdir_t / "partition_list.xml").items())
+        sess_ok.read_part.side_effect = (
+            lambda p, sz, _fn, lm=live_misc_buf: bytes(lm[:sz])
+            if p == "misc"
+            else tmap.get(p, (bdir_t / p).read_bytes())[:sz]
+        )
+        sess_ok._reset_written = True
+        with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_ok):
+            res_rec = execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
+        assert res_rec["reconciled_committed_bcab"] is True, label
+        sess_ok.cmd.assert_not_called()
+
+    # Untouched 2->1 (targets still hold backup bytes != plan target bytes) MUST NOT reconcile and MUST execute writes
+    written_untouched: dict[str, bytes] = {}
+    live_misc_unt = bytearray(misc_1)
+
+    def _untouched_read(p: str, sz: int, fn: str) -> bytes:
+        if "_rb.bin" in fn or "_after.bin" in fn:
+            return written_untouched[p][:sz]
+        if p == "misc":
+            return bytes(live_misc_unt[:sz])
+        return (bdir_t / p).read_bytes()[:sz]
+
+    def _untouched_cmd(args: list, _ok: str, **_kw) -> str:
+        if args[0] in ("w", "w_force"):
+            written_untouched[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            live_misc_unt[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            written_untouched["misc"] = bytes(live_misc_unt)
+        return "ok"
+
+    sess_unt = MagicMock()
+    sess_unt.table.return_value = list(parse_partition_xml(bdir_t / "partition_list.xml").items())
+    sess_unt.read_part.side_effect = _untouched_read
+    sess_unt.cmd.side_effect = _untouched_cmd
+    sess_unt._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_unt):
+        res_unt = execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
+    assert res_unt["reconciled_committed_bcab"] is False
+    assert sess_unt.cmd.call_count >= 1
+
+    # 2. _is_expected_openwrt_ext4_drift rejects 0x404 and 0x45C mutations
+    base_ext4 = bytearray(4096)
+    base_ext4[0x438:0x43A] = b"\x53\xef"
+    base_ext4[0x468:0x478] = b"\x22" * 16
+    assert fi._is_expected_openwrt_ext4_drift(bytes(base_ext4), bytes(base_ext4)) is True
+    bad_0x404 = bytearray(base_ext4)
+    bad_0x404[0x404] = 9
+    assert fi._is_expected_openwrt_ext4_drift(bytes(bad_0x404), bytes(base_ext4)) is False
+    bad_0x45c = bytearray(base_ext4)
+    bad_0x45c[0x45C] = 7
+    assert fi._is_expected_openwrt_ext4_drift(bytes(bad_0x45c), bytes(base_ext4)) is False
+
+    # 3. allow_dirty_target=True rejects unsafe misc without Android fallback AND snapshots dirty misc + dirty non-fulldumpdb w_op
+    bad_fb = bytearray(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=3))
+    bad_fb[12] = 0
+    struct.pack_into("<I", bad_fb, 28, zlib.crc32(bytes(bad_fb[:28])) & 0xFFFFFFFF)
+    bad_misc_buf = bytearray((bdir_t / "misc").read_bytes())
+    bad_misc_buf[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = bytes(bad_fb)
+    bad_written: dict[str, bytes] = {}
+    sess_bad_dirty = MagicMock()
+    sess_bad_dirty.table.return_value = list(parse_partition_xml(bdir_t / "partition_list.xml").items())
+    sess_bad_dirty.read_part.side_effect = (
+        lambda p, sz, fn: bad_written[p][:sz]
+        if ("_rb.bin" in fn or "_after.bin" in fn) and p in bad_written
+        else (bytes(bad_misc_buf[:sz]) if p == "misc" else (bdir_t / p).read_bytes()[:sz])
+    )
+    sess_bad_dirty.cmd.side_effect = (
+        lambda args, _ok, **_kw: bad_written.__setitem__(str(args[1]), Path(str(args[2])).read_bytes()) or "ok"
+        if args[0] in ("w", "w_force")
+        else "ok"
+    )
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_bad_dirty):
+        with pytest.raises(RuntimeError, match="Unsafe live misc\\+2048 BCAB under allow_dirty_target=True"):
+            execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True, allow_dirty_target=True)
+
+    dirty_boot_live = bytearray((bdir_t / "boot_b").read_bytes())
+    dirty_boot_live[128:136] = b"DIRTY_B!"
+    dirty_misc_live = bytearray(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=5))
+    dirty_misc_full = bytearray((bdir_t / "misc").read_bytes())
+    dirty_misc_full[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = dirty_misc_live
+    dirty_written: dict[str, bytes] = {}
+    dirty_misc_cur = bytearray(dirty_misc_full)
+
+    def _dirty_read(p: str, sz: int, fn: str) -> bytes:
+        if "_rb.bin" in fn or "_after.bin" in fn:
+            return dirty_written[p][:sz]
+        if p == "misc":
+            return bytes(dirty_misc_cur[:sz])
+        if p == "boot_b":
+            return bytes(dirty_boot_live[:sz])
+        return (bdir_t / p).read_bytes()[:sz]
+
+    def _dirty_cmd(args: list, _ok: str, **_kw) -> str:
+        if args[0] in ("w", "w_force"):
+            dirty_written[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            dirty_misc_cur[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            dirty_written["misc"] = bytes(dirty_misc_cur)
+        return "ok"
+
+    sess_dirty = MagicMock()
+    sess_dirty.table.return_value = list(parse_partition_xml(bdir_t / "partition_list.xml").items())
+    sess_dirty.read_part.side_effect = _dirty_read
+    sess_dirty.cmd.side_effect = _dirty_cmd
+    sess_dirty._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_dirty):
+        res_dirty = execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True, allow_dirty_target=True)
+    assert "boot_b" in res_dirty["pre_overwrite_snapshots"]
+    assert "misc" in res_dirty["pre_overwrite_snapshots"]
+    assert Path(res_dirty["pre_overwrite_snapshots"]["boot_b"]["file"]).read_bytes() == bytes(dirty_boot_live)
+    assert Path(res_dirty["pre_overwrite_snapshots"]["misc"]["file"]).read_bytes() == bytes(dirty_misc_full)
+
+    # 4. Atomic write_json + SpdSession on_reset_written before proc.wait() + pre-reset close on error
+    wj_dir = tmp_path / "r3_wj"
+    wj_dir.mkdir()
+    wj_file = wj_dir / "state.json"
+    common.write_json(wj_file, {"ok": 1})
+    assert list(wj_dir.glob("*.tmp")) == []
+    with patch("common.is_link_or_reparse", return_value=True):
+        with pytest.raises(ValueError, match="Refusing symlink/junction/reparse JSON target"):
+            common.write_json(wj_file, {"ok": 2})
+
+    events: list[str] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = MagicMock()
+            self.stdin.write.side_effect = lambda s: events.append(f"write:{s.strip()}")
+
+        def poll(self):
+            return None if "wait" not in events else 0
+
+        def wait(self, timeout: float = 15.0) -> int:
+            events.append("wait")
+            return 0
+
+    fake_sess = object.__new__(bb.SpdSession)
+    fake_sess.proc = _FakeProc()
+    fake_sess.log = MagicMock(closed=False)
+    fake_sess._reader_thread = None
+    fake_sess._reset_written = False
+    fake_sess.on_reset_written = lambda: events.append("on_reset_written")
+    fake_sess.close(reboot=True)
+    assert fake_sess._reset_written is True
+    assert events.index("write:\"reset\"") < events.index("on_reset_written") < events.index("wait")
+
+    sess_fail_pre = MagicMock()
+    sess_fail_pre.table.side_effect = RuntimeError("table failed pre-reset")
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess_fail_pre),
+        pytest.raises(RuntimeError, match="table failed pre-reset"),
+    ):
+        execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
+    sess_fail_pre.close.assert_called_once_with(reboot=False)
+
+    # 5. kit.run_auto --resume accepts pending_reset checkpoint when OpenWrt TCP:22 is alive
+    work_res = tmp_path / "r3_resume_ws"
+    res_dir = work_res / "build"
+    res_bdir = tmp_path / "r3_resume_bdir"
+    shutil.copytree(synthetic_env["backup_dir"], res_bdir)
+    res_plan = build_profile(backup_dir=res_bdir, profile_id="2-dual-stock-openwrt", out_dir=res_dir, tools_dir=synthetic_env["tools_dir"])
+    res_plan_sha = common.sha256_file(res_dir / "flash_plan.json")
+    ckpt = {
+        "status": "FLASH_AND_READBACK_VERIFIED",
+        "profile": "2-dual-stock-openwrt",
+        "plan_sha256": res_plan_sha,
+        "backup_sha256sums_sha256": res_plan["backup_sha256sums_sha256"],
+        "reset_sent": False,
+        "reset_stage": "pending_reset",
+    }
+    common.write_json(res_dir / "flash-run" / "flash_result.json", ckpt)
+    common.write_json(res_dir / "flash-run" / "flash_state.json", ckpt)
+    fake_sock = MagicMock()
+    fake_sock.__enter__.return_value = fake_sock
+    with (
+        patch("kit.fetch_and_extract", return_value={"status": "ok"}),
+        patch("kit.run_preflight", return_value={"ready": True, "blocking_reasons": [], "host_routes": {"usb_default_route_leak": False}}),
+        patch("kit.socket.create_connection", return_value=fake_sock),
+        patch("kit.execute_flash", side_effect=AssertionError("Must not re-flash on valid pending_reset resume")),
+        patch("kit.provision_openwrt", return_value={"status": "OPENWRT_PROVISIONED"}),
+        patch("kit.verify_environment", return_value={"overall_status": "PASS"}),
+    ):
+        r_resumed = kit.run_auto(
+            kit.build_parser().parse_args([
+                "auto",
+                "--profile", "2-dual-stock-openwrt",
+                "--work-dir", str(work_res),
+                "--backup-dir", str(res_bdir),
+                "--tools-dir", str(synthetic_env["tools_dir"]),
+                "--reuse-backup",
+                "--resume",
+                "--skip-openwrt-updater",
+                "--no-host-isolate",
+                "--execute",
+                "--expected-plan-sha256", res_plan_sha,
+            ])
+        )
+    assert r_resumed["flash"]["resumed_from_verified_flash"] is True
+    assert r_resumed["flash"]["reset_sent"] is True
+    assert r_resumed["flash"]["reset_stage"] == "confirmed_live_boot"
+
+    # 6. Staging disk-space & link/reparse ancestry preflight
+    with (
+        patch("flash_images.shutil.disk_usage", return_value=shutil._ntuple_diskusage(1024, 512, 512)),
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", side_effect=AssertionError("Must not open SPD session when disk full")),
+        pytest.raises(RuntimeError, match="Insufficient free disk space in workspace staging directory"),
+    ):
+        execute_flash(out_t / "flash_plan.json", tools_dir=tools_t, execute=True)
+    anc_p = tmp_path / "anc_a" / "anc_b" / "file.bin"
+    anc_p.parent.mkdir(parents=True)
+    assert common.has_link_or_reparse_in_ancestry(anc_p, check_fn=lambda p: p == tmp_path / "anc_a") is True
+    with patch("common.sys.platform", "darwin"):
+        assert common.has_link_or_reparse_in_ancestry(Path("/tmp/work/file.bin"), check_fn=lambda p: p == Path("/tmp")) is False
+
+
+def test_v124_round4_same_version_active_openwrt_reflash_no_skip(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Round-4 P1 fix: untouched same-version active OpenWrt (backup boot_b already holds MU300-PERSIST-BEGIN & fulldumpdb same UUID) MUST NOT false-reconcile on tries=2->2 or 2->1."""
+    import json
+    import re
+
+    bdir_sv = tmp_path / "r4_sv_bdir"
+    tools_sv = tmp_path / "r4_sv_tools"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_sv)
+    shutil.copytree(synthetic_env["tools_dir"], tools_sv)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    xml_txt = (bdir_sv / "partition_list.xml").read_text(encoding="utf-8")
+    (bdir_sv / "partition_list.xml").write_text(
+        re.sub(r'(<Partition[^>]*id="boot_[ab]"[^>]*size=")[^"]+(")', r"\g<1>49\2", xml_txt),
+        encoding="utf-8",
+    )
+    big_a = make_synthetic_boot_v4(b"STOCK_RAMDISK", kernel=b"STOCK_KERNEL", total_size=49 << 20)
+    (bdir_sv / "boot_a").write_bytes(big_a)
+    (bdir_sv / "boot_b").write_bytes(big_a)
+    _install_openwrt_slot_and_retarget_tools(bdir_sv, tools_sv, android_slot="a", openwrt_slot="b")
+    ow_49 = make_synthetic_boot_v4(
+        encode_lz4_legacy_stored(encode_newc_cpio([])),
+        kernel=b"Linux version 6.12.94-u30pro-p1 (openwrt@builder) #1 SMP\x00".ljust(1024, b"\x00"),
+        total_size=49 << 20,
+    )
+    (bdir_sv / "boot_b").write_bytes(ow_49)
+    misc_2 = bytearray((bdir_sv / "misc").read_bytes())
+    misc_2[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
+    (bdir_sv / "misc").write_bytes(bytes(misc_2))
+    _rehash_backup(bdir_sv)
+
+    # Generate exact same-version target boot_b + fulldumpdb, then simulate device already running THAT exact OpenWrt (with boot log in backup boot_b + ext4 drift in fulldumpdb)
+    pre_out = tmp_path / "r4_sv_pre_out"
+    pre_plan = build_profile(backup_dir=bdir_sv, profile_id="2-dual-stock-openwrt", out_dir=pre_out, tools_dir=tools_sv)
+    exact_target_boot = Path([o["file"] for o in pre_plan["operations"] if o["partition"] == "boot_b"][0]).read_bytes()
+    bak_boot_with_log = bytearray(exact_target_boot)
+    bak_boot_with_log[0x3000000 : 0x300001A] = b"MU300-PERSIST-BEGIN\nprior1"
+    (bdir_sv / "boot_b").write_bytes(bytes(bak_boot_with_log))
+
+    fdb_base = bytearray(max((bdir_sv / "fulldumpdb").stat().st_size, 4096))
+    fdb_base[0x438:0x43A] = b"\x53\xef"
+    fdb_base[0x418:0x41C] = struct.pack("<I", 2)
+    fdb_base[0x430:0x434] = struct.pack("<I", 100)
+    fdb_base[0x434:0x436] = struct.pack("<H", 0)
+    fdb_base[0x468:0x478] = b"\x33" * 16
+    (bdir_sv / "fulldumpdb").write_bytes(bytes(fdb_base))
+    _rehash_backup(bdir_sv)
+
+    out_sv = tmp_path / "r4_sv_out"
+    plan_sv = build_profile(backup_dir=bdir_sv, profile_id="2-dual-stock-openwrt", out_dir=out_sv, tools_dir=tools_sv)
+    # Force target fulldumpdb op in plan_sv to also share the UUID so fulldumpdb passes _is_expected_openwrt_ext4_drift
+    same_uuid_fdb = out_sv / "stage3" / "rootfs_same_uuid.ext4"
+    same_uuid_fdb.write_bytes(bytes(fdb_base))
+    for op in plan_sv["operations"]:
+        if op["partition"] == "fulldumpdb":
+            op["file"] = str(same_uuid_fdb)
+            op["size_bytes"] = len(fdb_base)
+            op["sha256"] = hashlib.sha256(bytes(fdb_base)).hexdigest()
+    (out_sv / "flash_plan.json").write_text(json.dumps(plan_sv, indent=2), encoding="utf-8")
+
+    live_fdb_mounted = bytearray(fdb_base)
+    live_fdb_mounted[0x430:0x434] = struct.pack("<I", 120)
+    live_fdb_mounted[0x434:0x436] = struct.pack("<H", 1)
+    misc_1 = bytearray(misc_2)
+    misc_1[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=1)
+
+    for case_name, live_misc_buf in (("same_ver_tries_2_to_2", misc_2), ("same_ver_tries_2_to_1", misc_1)):
+        cur_misc = bytearray(live_misc_buf)
+        written: dict[str, bytes] = {}
+
+        def _sv_read(p: str, sz: int, fn: str, cm=cur_misc, wmap=written) -> bytes:
+            if "_rb.bin" in fn or "_after.bin" in fn:
+                return wmap[p][:sz]
+            if p == "misc":
+                return bytes(cm[:sz])
+            if p == "fulldumpdb":
+                return bytes(live_fdb_mounted[:sz])
+            return (bdir_sv / p).read_bytes()[:sz]
+
+        def _sv_cmd(args: list, _ok: str, cm=cur_misc, wmap=written, **_kw) -> str:
+            if args[0] in ("w", "w_force"):
+                wmap[str(args[1])] = Path(str(args[2])).read_bytes()
+            elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+                cm[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+                wmap["misc"] = bytes(cm)
+            return "ok"
+
+        sess_sv = MagicMock()
+        sess_sv.table.return_value = list(parse_partition_xml(bdir_sv / "partition_list.xml").items())
+        sess_sv.read_part.side_effect = _sv_read
+        sess_sv.cmd.side_effect = _sv_cmd
+        sess_sv._reset_written = True
+        with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_sv):
+            res_sv = execute_flash(out_sv / "flash_plan.json", tools_dir=tools_sv, execute=True)
+        assert res_sv["reconciled_committed_bcab"] is False, case_name
+        assert "boot_b" in written and sess_sv.cmd.call_count >= 1, case_name
+
+
+def test_v124_round5_same_slot_clock_rollback_and_clean_backup_drift_no_skip(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Round-5 P1 fix: same-slot reconciliation must not false-skip on RTC clock rollback or clean same-version backup boot drift."""
+    import json
+    import re
+
+    import common
+
+    # Case A: Batteryless RTC clock rollback on untouched same-version active OpenWrt (target_wtime=100, bak_wtime=500, live_wtime=200, live_mnt=1, tries=2->1)
+    bdir_rtc = tmp_path / "r5_rtc_bdir"
+    tools_rtc = tmp_path / "r5_rtc_tools"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_rtc)
+    shutil.copytree(synthetic_env["tools_dir"], tools_rtc)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    xml_txt = (bdir_rtc / "partition_list.xml").read_text(encoding="utf-8")
+    (bdir_rtc / "partition_list.xml").write_text(
+        re.sub(r'(<Partition[^>]*id="boot_[ab]"[^>]*size=")[^"]+(")', r"\g<1>49\2", xml_txt),
+        encoding="utf-8",
+    )
+    big_a = make_synthetic_boot_v4(b"STOCK_RAMDISK", kernel=b"STOCK_KERNEL", total_size=49 << 20)
+    (bdir_rtc / "boot_a").write_bytes(big_a)
+    (bdir_rtc / "boot_b").write_bytes(big_a)
+    _install_openwrt_slot_and_retarget_tools(bdir_rtc, tools_rtc, android_slot="a", openwrt_slot="b")
+    ow_49 = make_synthetic_boot_v4(
+        encode_lz4_legacy_stored(encode_newc_cpio([])),
+        kernel=b"Linux version 6.12.94-u30pro-p1 (openwrt@builder) #1 SMP\x00".ljust(1024, b"\x00"),
+        total_size=49 << 20,
+    )
+    (bdir_rtc / "boot_b").write_bytes(ow_49)
+    misc_2 = bytearray((bdir_rtc / "misc").read_bytes())
+    misc_2[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
+    (bdir_rtc / "misc").write_bytes(bytes(misc_2))
+
+    fdb_bak = bytearray(max((bdir_rtc / "fulldumpdb").stat().st_size, 4096))
+    fdb_bak[0x438:0x43A] = b"\x53\xef"
+    fdb_bak[0x418:0x41C] = struct.pack("<I", 2)
+    fdb_bak[0x430:0x434] = struct.pack("<I", 500)
+    fdb_bak[0x434:0x436] = struct.pack("<H", 0)
+    fdb_bak[0x468:0x478] = b"\x44" * 16
+    (bdir_rtc / "fulldumpdb").write_bytes(bytes(fdb_bak))
+    _rehash_backup(bdir_rtc)
+
+    out_rtc = tmp_path / "r5_rtc_out"
+    plan_rtc = build_profile(backup_dir=bdir_rtc, profile_id="2-dual-stock-openwrt", out_dir=out_rtc, tools_dir=tools_rtc)
+    fdb_target = bytearray(fdb_bak)
+    fdb_target[0x430:0x434] = struct.pack("<I", 100)
+    fdb_target_path = out_rtc / "stage3" / "rootfs_rtc_target.ext4"
+    fdb_target_path.write_bytes(bytes(fdb_target))
+    for op in plan_rtc["operations"]:
+        if op["op"] not in ("w", "w_force"):
+            continue
+        if op["partition"] == "fulldumpdb":
+            op["file"] = str(fdb_target_path)
+            op["size_bytes"] = len(fdb_target)
+            op["sha256"] = hashlib.sha256(bytes(fdb_target)).hexdigest()
+        else:
+            raw_op = Path(op["file"]).read_bytes()
+            (bdir_rtc / op["partition"]).write_bytes(raw_op)
+            op["expected_before_sha256"] = op["sha256"]
+            op["expected_before_size_bytes"] = len(raw_op)
+    _rehash_backup(bdir_rtc)
+    plan_rtc["backup_sha256sums_sha256"] = common.sha256_file(bdir_rtc / "SHA256SUMS.txt")
+    (out_rtc / "flash_plan.json").write_text(json.dumps(plan_rtc, indent=2), encoding="utf-8")
+
+    misc_1 = bytearray(misc_2)
+    misc_1[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=1)
+    fdb_live_rtc = bytearray(fdb_bak)
+    fdb_live_rtc[0x430:0x434] = struct.pack("<I", 200)
+    fdb_live_rtc[0x434:0x436] = struct.pack("<H", 1)
+
+    rtc_written: dict[str, bytes] = {}
+    rtc_cur_misc = bytearray(misc_1)
+
+    def _rtc_read(p: str, sz: int, fn: str) -> bytes:
+        if "_rb.bin" in fn or "_after.bin" in fn:
+            return rtc_written[p][:sz]
+        if p == "misc":
+            return bytes(rtc_cur_misc[:sz])
+        if p == "fulldumpdb":
+            return bytes(fdb_live_rtc[:sz])
+        return (bdir_rtc / p).read_bytes()[:sz]
+
+    def _rtc_cmd(args: list, _ok: str, **_kw) -> str:
+        if args[0] in ("w", "w_force"):
+            rtc_written[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            rtc_cur_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            rtc_written["misc"] = bytes(rtc_cur_misc)
+        return "ok"
+
+    sess_rtc = MagicMock()
+    sess_rtc.table.return_value = list(parse_partition_xml(bdir_rtc / "partition_list.xml").items())
+    sess_rtc.read_part.side_effect = _rtc_read
+    sess_rtc.cmd.side_effect = _rtc_cmd
+    sess_rtc._reset_written = True
+
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_rtc):
+        with pytest.raises(RuntimeError, match="Live partition fulldumpdb differs from verified backup baseline before write"):
+            execute_flash(out_rtc / "flash_plan.json", tools_dir=tools_rtc, execute=True, allow_dirty_target=False)
+    sess_rtc.cmd.assert_not_called()
+
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_rtc):
+        res_rtc_dirty = execute_flash(out_rtc / "flash_plan.json", tools_dir=tools_rtc, execute=True, allow_dirty_target=True)
+    assert res_rtc_dirty["reconciled_committed_bcab"] is False
+    assert sess_rtc.cmd.call_count >= 1
+    assert "fulldumpdb" in res_rtc_dirty["pre_overwrite_snapshots"]
+
+    # Clean same-version backup: every w_op has sha256 == expected_before_sha256
+    bdir_cl = tmp_path / "r5_clean_bdir"
+    tools_cl = tmp_path / "r5_clean_tools"
+    shutil.copytree(bdir_rtc, bdir_cl)
+    shutil.copytree(tools_rtc, tools_cl)
+    out_cl = tmp_path / "r5_clean_out"
+    plan_cl = build_profile(backup_dir=bdir_cl, profile_id="2-dual-stock-openwrt", out_dir=out_cl, tools_dir=tools_cl)
+    fdb_clean = bytearray(max((bdir_cl / "fulldumpdb").stat().st_size, 4096))
+    fdb_clean[0x438:0x43A] = b"\x53\xef"
+    fdb_clean[0x418:0x41C] = struct.pack("<I", 2)
+    fdb_clean[0x430:0x434] = struct.pack("<I", 100)
+    fdb_clean[0x434:0x436] = struct.pack("<H", 0)
+    fdb_clean[0x468:0x478] = b"\x55" * 16
+    fdb_clean_p = out_cl / "stage3" / "rootfs_clean.ext4"
+    fdb_clean_p.write_bytes(bytes(fdb_clean))
+    for op in plan_cl["operations"]:
+        if op["op"] not in ("w", "w_force"):
+            continue
+        if op["partition"] == "fulldumpdb":
+            op["file"] = str(fdb_clean_p)
+            op["size_bytes"] = len(fdb_clean)
+            op["sha256"] = hashlib.sha256(bytes(fdb_clean)).hexdigest()
+            raw_op = bytes(fdb_clean)
+        else:
+            raw_op = Path(op["file"]).read_bytes()
+        (bdir_cl / op["partition"]).write_bytes(raw_op)
+        op["expected_before_sha256"] = op["sha256"]
+        op["expected_before_size_bytes"] = len(raw_op)
+    _rehash_backup(bdir_cl)
+    plan_cl["backup_sha256sums_sha256"] = common.sha256_file(bdir_cl / "SHA256SUMS.txt")
+    (out_cl / "flash_plan.json").write_text(json.dumps(plan_cl, indent=2), encoding="utf-8")
+
+    cl_tmap = {o["partition"]: Path(o["file"]).read_bytes() for o in plan_cl["operations"] if o["op"] in ("w", "w_force")}
+    live_boot_drift = bytearray(cl_tmap["boot_b"])
+    live_boot_drift[0x3000000 : 0x3000018] = b"MU300-PERSIST-BEGINcln1\n"
+    live_fdb_drift = bytearray(fdb_clean)
+    live_fdb_drift[0x430:0x434] = struct.pack("<I", 125)
+    live_fdb_drift[0x434:0x436] = struct.pack("<H", 1)
+
+    # Case B: Clean same-version backup + boot/ext4 drift + tries=2->1 MUST NOT false-reconcile and MUST rewrite drifted parts + misc
+    cl_written_b: dict[str, bytes] = {}
+    cl_misc_b = bytearray(misc_1)
+
+    def _cl_b_read(p: str, sz: int, fn: str) -> bytes:
+        if "_rb.bin" in fn or "_after.bin" in fn:
+            return cl_written_b[p][:sz]
+        if p == "misc":
+            return bytes(cl_misc_b[:sz])
+        if p == "boot_b":
+            return bytes(live_boot_drift[:sz])
+        if p == "fulldumpdb":
+            return bytes(live_fdb_drift[:sz])
+        return cl_tmap.get(p, (bdir_cl / p).read_bytes())[:sz]
+
+    def _cl_b_cmd(args: list, _ok: str, **_kw) -> str:
+        if args[0] in ("w", "w_force"):
+            cl_written_b[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            cl_misc_b[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            cl_written_b["misc"] = bytes(cl_misc_b)
+        return "ok"
+
+    sess_cl_b = MagicMock()
+    sess_cl_b.table.return_value = list(parse_partition_xml(bdir_cl / "partition_list.xml").items())
+    sess_cl_b.read_part.side_effect = _cl_b_read
+    sess_cl_b.cmd.side_effect = _cl_b_cmd
+    sess_cl_b._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_cl_b):
+        res_cl_b = execute_flash(out_cl / "flash_plan.json", tools_dir=tools_cl, execute=True)
+    assert res_cl_b["reconciled_committed_bcab"] is False
+    assert "boot_b" in cl_written_b and "fulldumpdb" in cl_written_b and "misc" in cl_written_b
+
+    # Case C: All w_ops match byte-for-byte, but live misc is tries=2 (!= planned tries=3) -> MUST still write wof misc
+    cl_written_c: dict[str, bytes] = {}
+    cl_misc_c = bytearray(misc_2)
+
+    def _cl_c_read(p: str, sz: int, fn: str) -> bytes:
+        if "_rb.bin" in fn or "_after.bin" in fn:
+            return cl_written_c[p][:sz]
+        if p == "misc":
+            return bytes(cl_misc_c[:sz])
+        return cl_tmap.get(p, (bdir_cl / p).read_bytes())[:sz]
+
+    def _cl_c_cmd(args: list, _ok: str, **_kw) -> str:
+        if args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            cl_misc_c[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = Path(str(args[3])).read_bytes()
+            cl_written_c["misc"] = bytes(cl_misc_c)
+        return "ok"
+
+    sess_cl_c = MagicMock()
+    sess_cl_c.table.return_value = list(parse_partition_xml(bdir_cl / "partition_list.xml").items())
+    sess_cl_c.read_part.side_effect = _cl_c_read
+    sess_cl_c.cmd.side_effect = _cl_c_cmd
+    sess_cl_c._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_cl_c):
+        res_cl_c = execute_flash(out_cl / "flash_plan.json", tools_dir=tools_cl, execute=True)
+    assert res_cl_c["reconciled_committed_bcab"] is False
+    assert "misc" in cl_written_c and sess_cl_c.cmd.call_count >= 1
+
+    # Case D: Interrupted right after wof misc (all w_ops exact AND live misc == planned_trial tries=3) -> cleanly reconciles with 0 writes
+    planned_trial_cl = Path([o["file"] for o in plan_cl["operations"] if o["partition"] == "misc"][0]).read_bytes()
+    cl_misc_d = bytearray(misc_2)
+    cl_misc_d[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = planned_trial_cl
+    sess_cl_d = MagicMock()
+    sess_cl_d.table.return_value = list(parse_partition_xml(bdir_cl / "partition_list.xml").items())
+    sess_cl_d.read_part.side_effect = lambda p, sz, _fn: bytes(cl_misc_d[:sz]) if p == "misc" else cl_tmap.get(p, (bdir_cl / p).read_bytes())[:sz]
+    sess_cl_d._reset_written = True
+    with patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"), patch("flash_images._SpdSession", return_value=sess_cl_d):
+        res_cl_d = execute_flash(out_cl / "flash_plan.json", tools_dir=tools_cl, execute=True)
+    assert res_cl_d["reconciled_committed_bcab"] is True
+    sess_cl_d.cmd.assert_not_called()

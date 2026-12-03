@@ -30,6 +30,7 @@ from common import (
     build_slot_bcab_block,
     build_trial_bcab,
     decompress_lz4_legacy,
+    derive_expected_rollback_bcab,
     dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
@@ -1538,6 +1539,16 @@ def build_profile(
         board_id=board_id,
         usb_topology=usb_topology,
     )
+    non_fresh = hw.get("non_fresh_state") or {}
+    if non_fresh.get("unexpected_opposite_slot_active"):
+        raise ValueError(
+            "Backup misc BCAB selects opposite slot without positive OpenWrt image evidence; refusing ambiguous slot state."
+        )
+    if not profile["openwrt"] and non_fresh.get("openwrt_active_in_misc"):
+        raise ValueError(
+            "Target device is currently booted/active in OpenWrt according to backup misc BCAB; "
+            "Profile '1-android-ufi' only supports Android-active devices and cannot safely overwrite or retire active OpenWrt."
+        )
 
     detected_android_slot = str(hw["android_slot"])
     if android_slot == "auto":
@@ -1599,11 +1610,7 @@ def build_profile(
         misc_live_info["slots"][effective_android_slot]["successful"]
         or misc_live_info["slots"][effective_android_slot]["tries_remaining"]
     )
-    rollback_bcab = (
-        misc_live
-        if (misc_live_info.get("suffix") == f"_{effective_android_slot}" and and_slot_bootable)
-        else canonical_and_bcab
-    )
+    rollback_bcab = derive_expected_rollback_bcab(misc_live, effective_android_slot)
     trial_base = (
         misc_live
         if (misc_live_info.get("suffix") in (f"_{effective_android_slot}", f"_{effective_openwrt_slot}") and and_slot_bootable)
@@ -1815,7 +1822,13 @@ def build_profile(
     magisk_runtime = None
     if profile["android_root"]:
         runtime_manifest = magisk_dir / "magisk-env" / "manifest.json"
-        magisk_runtime = {"manifest": str(runtime_manifest), "sha256": sha256_file(runtime_manifest)}
+        magisk_runtime = {
+            "manifest": str(runtime_manifest),
+            "sha256": sha256_file(runtime_manifest),
+            "usb_mode": chosen_usb,
+            "adb_pubkey_sha256": key_sha,
+            "rollback_token": ib_meta.get("rollback_token", ""),
+        }
     populated_coproc_names = sorted(k for k, v in opp_coproc.items() if v)
     other_coproc = [k for k in populated_coproc_names if k != agdsp_ow_part or not l_agdsp_zeroed_for_openwrt]
     if effective_android_slot == "a":

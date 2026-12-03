@@ -13,11 +13,13 @@ import py_compile
 import re
 import secrets
 import string
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +30,13 @@ from common import (
     PROFILES,
     REPO_ROOT,
     AuthContext,
+    build_slot_bcab_block,
+    build_trial_bcab,
     compute_unit_identity_digest,
+    derive_expected_rollback_bcab,
     detect_host_platform,
     is_link_or_reparse,
+    opposite_slot,
     parse_boot_control,
     read_json,
     read_verified_asset_bytes,
@@ -59,23 +65,80 @@ def _paramiko():
     return paramiko
 
 
+def _host_key_fingerprint(key) -> tuple[str, str] | None:
+    try:
+        ktype = str(key.get_name())
+        raw = key.asbytes()
+    except Exception:
+        return None
+    if not ktype or not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    return (ktype, sha256_bytes(bytes(raw)))
+
+
+class SSHHostKeyError(RuntimeError):
+    """Terminal SSH host-key verification or pin-policy error (must never retry or fall back to serial)."""
+
+
+class _PinnedHostKeyPolicy:
+    """Reject SSH connections whose server host key mismatches a pinned SHA-256 or initial handshake key."""
+
+    def __init__(self, expected: str | tuple[str, str] | None = None) -> None:
+        self.expected = expected
+        self.observed: tuple[str, str] | None = None
+        self.rejected: bool = False
+
+    def missing_host_key(self, client, hostname, key) -> None:
+        fp = _host_key_fingerprint(key)
+        if fp is None:
+            self.rejected = True
+            raise _paramiko().SSHException(f"Unreadable SSH server host key for {hostname}")
+        if self.expected is not None:
+            if isinstance(self.expected, tuple):
+                ok = fp[0] == self.expected[0] and fp[1] == self.expected[1].lower()
+            else:
+                ok = fp[1] == str(self.expected).strip().lower()
+            if not ok:
+                self.rejected = True
+                raise _paramiko().SSHException(
+                    f"SSH host key mismatch for {hostname}: expected={self.expected!r}, got={fp!r}"
+                )
+        elif self.observed is None:
+            self.observed = fp
+        elif fp != self.observed:
+            self.rejected = True
+            raise _paramiko().SSHException(
+                f"SSH host key changed mid-handshake for {hostname}: expected={self.observed!r}, got={fp!r}"
+            )
+        client._host_keys.add(hostname, key.get_name(), key)
+
+
 def connect_ssh(
     host: str = "192.168.77.1",
     *,
     username: str = "root",
     passwords: tuple[str, ...] = ("", "root"),
     timeout: float = 8.0,
+    pinned_host_key: str | tuple[str, str] | None = None,
+    allow_unpinned_password: bool = False,
 ):
-    """Connect to OpenWrt dropbear via Paramiko, handling both empty and configured passwords."""
+    """Connect to OpenWrt dropbear via Paramiko with host-key pinning across retries."""
     pm = _paramiko()
     last_exc: Exception | None = None
     seen: list[str] = []
     for pw in passwords:
         if pw not in seen:
             seen.append(pw)
+    pin_target: str | tuple[str, str] | None = pinned_host_key
     for pw in seen:
+        if pw not in ("", "root") and pinned_host_key is None and not allow_unpinned_password:
+            raise SSHHostKeyError(
+                f"Refusing to send non-default SSH password to {username}@{host} without a trusted pinned_host_key "
+                "(supply --ssh-host-key-sha256 or saved credentials host-key pin)."
+            )
         client = pm.SSHClient()
-        client.set_missing_host_key_policy(pm.AutoAddPolicy())
+        policy = _PinnedHostKeyPolicy(pin_target)
+        client.set_missing_host_key_policy(policy)
         try:
             client.connect(
                 host,
@@ -88,19 +151,52 @@ def connect_ssh(
                 look_for_keys=False,
                 allow_agent=False,
             )
+            if pin_target is None and policy.observed is not None:
+                pin_target = policy.observed
             setattr(client, "_f50pro_auth_password", pw)
+            if pin_target is not None:
+                setattr(client, "_f50pro_host_key", pin_target[1] if isinstance(pin_target, tuple) else pin_target)
             return client
         except Exception as exc:
             last_exc = exc
+            if policy.rejected:
+                client.close()
+                raise SSHHostKeyError(f"SSH host key verification failed for {username}@{host}: {exc}") from exc
+            if pin_target is None and policy.observed is not None:
+                pin_target = policy.observed
             if pw == "":
                 # Paramiko may need auth_none on Dropbear accounts without a password.
                 try:
                     transport = client.get_transport()
-                    if transport is not None and transport.is_active():
+                    if not policy.rejected and transport is not None and transport.is_active():
+                        if pin_target is not None:
+                            fp = _host_key_fingerprint(transport.get_remote_server_key())
+                            ok = (
+                                fp is not None
+                                and (
+                                    (isinstance(pin_target, tuple) and fp[0] == pin_target[0] and fp[1] == pin_target[1].lower())
+                                    or (not isinstance(pin_target, tuple) and fp[1] == str(pin_target).strip().lower())
+                                )
+                            )
+                            if not ok:
+                                policy.rejected = True
+                                raise SSHHostKeyError(
+                                    f"SSH host key mismatch before auth_none for {host}: expected={pin_target!r}, got={fp!r}"
+                                )
                         transport.auth_none(username)
+                        setattr(client, "_f50pro_auth_password", pw)
+                        if pin_target is not None:
+                            setattr(
+                                client,
+                                "_f50pro_host_key",
+                                pin_target[1] if isinstance(pin_target, tuple) else pin_target,
+                            )
                         return client
                 except Exception as exc2:
                     last_exc = exc2
+                    if policy.rejected:
+                        client.close()
+                        raise SSHHostKeyError(f"SSH host key verification failed for {username}@{host}: {exc2}") from exc2
             client.close()
     raise RuntimeError(f"Unable to connect SSH to {username}@{host}: {last_exc}")
 
@@ -506,17 +602,63 @@ def _recover_broken_ncm_via_serial(
         if not any(ln.strip() == "f50pro" for ln in model_out.splitlines()):
             raise RuntimeError(f"Serial port {com_port} did not identify as f50pro: {model_out!r}")
 
-        if expected_plan is not None:
-            verify_target_identity_with_runner(
-                lambda cmd: _exec(cmd, wait_sec=10.0)[1],
-                expected_plan,
-                confirm_weak_identity=confirm_weak_identity,
-                context_label="OpenWrt serial recovery",
+        if expected_plan is None:
+            raise RuntimeError("Refusing serial NCM recovery mutation without a verified flash_plan.json")
+        verify_target_identity_with_runner(
+            lambda cmd: _exec(cmd, wait_sec=10.0)[1],
+            expected_plan,
+            confirm_weak_identity=confirm_weak_identity,
+            context_label="OpenWrt serial recovery",
+        )
+
+        _, slot_probe_out = _exec(
+            "printf 'linux_slot=%s\\nandroid_slot=%s\\ncmdline=%s\\nbootargs=%s\\n' "
+            "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
+            "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
+            "\"$(tr '\\r\\n' '  ' </proc/cmdline 2>/dev/null || true)\" "
+            "\"$(tr '\\0\\r\\n' '   ' </proc/device-tree/chosen/bootargs 2>/dev/null || true)\"",
+            wait_sec=3.0,
+        )
+        runtime_slot = ""
+        ser_kv: dict[str, str] = {}
+        for sln in slot_probe_out.splitlines():
+            if "=" in sln:
+                sk, sv = sln.split("=", 1)
+                ser_kv[sk.strip()] = sv.strip()
+        cand_ser_slot = (ser_kv.get("linux_slot") or "").lower()
+        cand_and_slot = (ser_kv.get("android_slot") or "").lower()
+        ser_sources: list[str] = []
+        if cand_ser_slot in ("a", "b"):
+            ser_sources.append(cand_ser_slot)
+        m_ser_slots = re.findall(
+            r"(?:(?:androidboot|sprdboot)\.)?slot_suffix=_([ab])\b",
+            f"{ser_kv.get('cmdline', '')} {ser_kv.get('bootargs', '')}",
+        )
+        ser_sources.extend(s.lower() for s in m_ser_slots)
+        if cand_and_slot in ("a", "b"):
+            ser_sources.append(opposite_slot(cand_and_slot))
+        if len(set(ser_sources)) > 1:
+            raise RuntimeError(
+                f"Contradictory OpenWrt A/B slot evidence over serial ({ser_kv!r}); refusing mu300-next-boot write."
+            )
+        if ser_sources:
+            runtime_slot = ser_sources[0]
+        if runtime_slot not in ("a", "b"):
+            raise RuntimeError(
+                f"Cannot verify live OpenWrt A/B runtime slot over serial ({slot_probe_out!r}); refusing mu300-next-boot write."
+            )
+        exp_ow = str(expected_plan.get("openwrt_slot") or "").strip().lower()
+        if exp_ow not in ("a", "b") or runtime_slot != exp_ow:
+            raise RuntimeError(
+                f"Live OpenWrt runtime slot _{runtime_slot} over serial mismatches flash_plan openwrt_slot _{exp_ow}; refusing boot-control write."
             )
 
-        rc_boot, boot_out = _exec("/opt/mu300/bin/mu300-next-boot linux", wait_sec=3.0)
-        if rc_boot not in (0, None):
-            raise RuntimeError(f"mu300-next-boot linux failed over serial rc={rc_boot}: {boot_out!r}")
+        _commit_openwrt_next_boot_verified(
+            lambda c, t: _exec(c, wait_sec=t),
+            expected_ow_slot=runtime_slot,
+            plan_obj=expected_plan,
+            context_label="OpenWrt serial recovery",
+        )
         rc_usb, usb_out = _exec(
             "/usr/libexec/unisoc-modem/device-usb set-net rndis permanent 1 && "
             "uci set u30pro.usb=usb && uci set u30pro.usb.mode=rndis && uci commit u30pro",
@@ -554,6 +696,7 @@ def wait_for_openwrt_ssh(
     auto_recover_broken_ncm_serial: bool = True,
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
+    pinned_host_key: str | tuple[str, str] | None = None,
 ):
     """Poll until target F50 Pro USB interface is isolated and OpenWrt SSH responds cleanly."""
     deadline = time.monotonic() + timeout
@@ -599,7 +742,22 @@ def wait_for_openwrt_ssh(
         ssh = None
         if not isolate_host or route_audit_ok:
             try:
-                ssh = connect_ssh(host, passwords=passwords, timeout=5.0)
+                # Never send non-default passwords until host-key pinning is established.
+                has_non_default_pw = any(p not in ("", "root") for p in passwords)
+                if pinned_host_key is None:
+                    default_pws = tuple(p for p in passwords if p in ("", "root"))
+                    if not default_pws:
+                        raise SSHHostKeyError(
+                            f"Refusing to send non-default SSH password to {host} without a trusted pinned_host_key "
+                            "(supply --ssh-host-key-sha256 or saved credentials host-key pin)."
+                        )
+                    probe_pws = default_pws
+                else:
+                    probe_pws = passwords
+                ssh_kw: dict[str, Any] = {"passwords": probe_pws, "timeout": 5.0}
+                if pinned_host_key is not None:
+                    ssh_kw["pinned_host_key"] = pinned_host_key
+                ssh = connect_ssh(host, **ssh_kw)
                 rc, out, _ = ssh_run(ssh, "cat /etc/mu300/model 2>/dev/null", check=False, timeout=5.0)
                 if rc == 0 and out.strip() == "f50pro":
                     if isolate_host and not iso_done:
@@ -634,6 +792,13 @@ def wait_for_openwrt_ssh(
                     return ssh
                 ssh.close()
                 ssh = None
+            except SSHHostKeyError:
+                if ssh is not None:
+                    try:
+                        ssh.close()
+                    except Exception:
+                        pass
+                raise
             except Exception as exc:
                 last_err = exc
                 if ssh is not None:
@@ -641,8 +806,18 @@ def wait_for_openwrt_ssh(
                         ssh.close()
                     except Exception:
                         pass
+                if (
+                    pinned_host_key is None
+                    and has_non_default_pw
+                    and any(tok in str(exc).lower() for tok in ("authentication", "bad authentication", "permission denied"))
+                ):
+                    raise SSHHostKeyError(
+                        f"OpenWrt SSH on {host} rejected default passwords and refuses non-default password "
+                        "without a pinned_host_key (supply --ssh-host-key-sha256 or openwrt-host-key.json)."
+                    ) from exc
         if (
             auto_recover_broken_ncm_serial
+            and expected_plan is not None
             and (not isolate_host or route_audit_ok)
             and not ncm_serial_attempted
             and detect_host_platform() == "win64"
@@ -652,15 +827,12 @@ def wait_for_openwrt_ssh(
             if com_port:
                 ncm_serial_attempted = True
                 try:
-                    if expected_plan is not None:
-                        _recover_broken_ncm_via_serial(
-                            com_port,
-                            passwords=passwords,
-                            expected_plan=expected_plan,
-                            confirm_weak_identity=confirm_weak_identity,
-                        )
-                    else:
-                        _recover_broken_ncm_via_serial(com_port, passwords=passwords)
+                    _recover_broken_ncm_via_serial(
+                        com_port,
+                        passwords=passwords,
+                        expected_plan=expected_plan,
+                        confirm_weak_identity=confirm_weak_identity,
+                    )
                     iso_done = False
                     time.sleep(6.0)
                     continue
@@ -1517,20 +1689,26 @@ def generate_strong_password(length: int = 16) -> str:
 
 
 def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
-    """Read non-PII hardware board_id, hashed machine marker, and active USB net mode over SSH."""
+    """Read non-PII hardware board_id, hashed machine marker, live A/B slot markers, and active USB net mode over SSH."""
     _, out, _ = ssh_run(
         ssh,
-        "printf 'board_id=%s\\ncmdline=%s\\nusb_get=%s\\nusb_mode=%s\\nhost_hash=%s\\n' "
+        "printf 'board_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nusb_get=%s\\nusb_mode=%s\\nhost_hash=%s\\n' "
         "\"$(cat /proc/driver/board_id 2>/dev/null || echo unknown)\" "
         "\"$(tr '\\r\\n' '  ' </proc/cmdline 2>/dev/null || true)\" "
+        "\"$(tr '\\0\\r\\n' '   ' </proc/device-tree/chosen/bootargs 2>/dev/null || true)\" "
+        "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
+        "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
         "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
         "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || echo unknown)\" "
         "\"$(sha256sum /etc/dropbear/dropbear_ed25519_host_key 2>/dev/null | cut -d' ' -f1 || cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)\"",
         check=False,
     )
-    res = {"board_id": "unknown", "usb_mode": "unknown", "host_hash": "unknown"}
+    res: dict[str, str] = {"board_id": "unknown", "usb_mode": "unknown", "host_hash": "unknown"}
     cmdline = ""
+    bootargs = ""
     usb_get_raw = ""
+    raw_linux_slot = ""
+    raw_android_slot = ""
     for ln in out.splitlines():
         if "=" in ln:
             k, v = ln.split("=", 1)
@@ -1538,14 +1716,44 @@ def _probe_remote_identity_and_usb_mode(ssh) -> dict[str, str]:
             val = v.strip()
             if key == "cmdline":
                 cmdline = val
+            elif key == "bootargs":
+                bootargs = val
             elif key == "usb_get":
                 usb_get_raw = val
+            elif key == "linux_slot" and val.lower() in ("a", "b"):
+                raw_linux_slot = val.lower()
+            elif key == "android_slot" and val.lower() in ("a", "b"):
+                raw_android_slot = val.lower()
             elif key in res and val:
                 res[key] = val
-    if res["board_id"] == "unknown" and cmdline:
-        m_bid = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", cmdline)
+    evidence_txt = f"{cmdline} {bootargs}"
+    if res["board_id"] == "unknown" and evidence_txt.strip():
+        m_bid = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", evidence_txt)
         if m_bid:
             res["board_id"] = m_bid.group(1)
+    kernel_slots = (
+        [
+            s.lower()
+            for s in re.findall(r"(?:(?:androidboot|sprdboot)\.)?slot_suffix=_([ab])\b", evidence_txt)
+        ]
+        if evidence_txt.strip()
+        else []
+    )
+    slot_candidates: list[str] = []
+    if raw_linux_slot in ("a", "b"):
+        slot_candidates.append(raw_linux_slot)
+    slot_candidates.extend(kernel_slots)
+    if raw_android_slot in ("a", "b"):
+        slot_candidates.append(opposite_slot(raw_android_slot))
+    if len(set(slot_candidates)) > 1:
+        res["slot_evidence_conflict"] = True
+        res["linux_slot"] = "conflict"
+        res["android_slot"] = "conflict"
+    else:
+        resolved_linux = slot_candidates[0] if slot_candidates else ""
+        if resolved_linux:
+            res["linux_slot"] = resolved_linux
+            res["android_slot"] = opposite_slot(resolved_linux)
     if usb_get_raw.startswith("{"):
         try:
             ujson = json.loads(usb_get_raw)
@@ -1568,6 +1776,21 @@ def _is_ssh_transport_drop(exc: BaseException) -> bool:
     return "SSHException" in cls_names
 
 
+def _extract_ssh_host_key(ssh) -> str | None:
+    hk = getattr(ssh, "_f50pro_host_key", None)
+    if isinstance(hk, str) and re.fullmatch(r"[0-9a-f]{64}", hk.strip().lower()):
+        return hk.strip().lower()
+    try:
+        tr = ssh.get_transport()
+        if tr is not None:
+            fp = _host_key_fingerprint(tr.get_remote_server_key())
+            if fp is not None:
+                return fp[1]
+    except Exception:
+        pass
+    return None
+
+
 def _apply_usb_net_mode_transition(
     ssh,
     *,
@@ -1583,6 +1806,7 @@ def _apply_usb_net_mode_transition(
     reconnect_timeout: int = 120,
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
+    pinned_host_key: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Apply an explicit USB gadget mode change cleanly, handling expected disconnect, reboot, and post-mode verification."""
     target_mode = plan["final_usb_net_mode"]
@@ -1647,17 +1871,19 @@ def _apply_usb_net_mode_transition(
     time.sleep(3.0)
 
     try:
-        ssh2 = wait_for_openwrt_ssh(
-            openwrt_host,
-            passwords=pw_candidates,
-            timeout=reconnect_timeout,
-            isolate_host=isolate_host,
-            target_iface=target_iface,
-            usb_topology=usb_topology,
-            snapshot_path=snapshot_path,
-            expected_plan=expected_plan,
-            confirm_weak_identity=confirm_weak_identity,
-        )
+        re_kw: dict[str, Any] = {
+            "passwords": pw_candidates,
+            "timeout": reconnect_timeout,
+            "isolate_host": isolate_host,
+            "target_iface": target_iface,
+            "usb_topology": usb_topology,
+            "snapshot_path": snapshot_path,
+            "expected_plan": expected_plan,
+            "confirm_weak_identity": confirm_weak_identity,
+        }
+        if pinned_host_key is not None:
+            re_kw["pinned_host_key"] = pinned_host_key
+        ssh2 = wait_for_openwrt_ssh(openwrt_host, **re_kw)
     except TimeoutError as exc:
         if out_dir is not None:
             intent["timeout_error"] = str(exc)
@@ -1850,6 +2076,209 @@ def verify_openwrt_target_identity(
     )
 
 
+def _read_remote_misc_state(exec_fn, *, context_label: str = "OpenWrt") -> dict[str, Any]:
+    """Read pre/post misc size, head SHA-256, 32-byte BCAB hex, tail SHA-256, and exact byte counts."""
+    inner = (
+        'M=/dev/block/by-name/misc; '
+        '[ -e "$M" ] || exit 2; '
+        'TD=$(mktemp -d /tmp/.misc_probe.XXXXXX) || exit 3; '
+        'trap \'rm -rf "$TD"\' EXIT; '
+        'SZ=$(blockdev --getsize64 "$M" 2>/dev/null || '
+        '(r=$(readlink -f "$M"); [ -n "$r" ] && [ -r "/sys/class/block/${r##*/}/size" ] && awk \'{print $1*512}\' "/sys/class/block/${r##*/}/size") || '
+        'wc -c < "$M"); '
+        '[ -n "$SZ" ] || exit 4; '
+        'dd if="$M" bs=2048 count=1 of="$TD/head" 2>/dev/null || exit 5; '
+        'dd if="$M" bs=1 skip=2048 count=32 of="$TD/bcab" 2>/dev/null || exit 6; '
+        'dd if="$M" bs=1 skip=2080 count=2016 of="$TD/tail_lo" 2>/dev/null || exit 7; '
+        'dd if="$M" bs=4096 skip=1 of="$TD/tail_hi" 2>/dev/null || exit 8; '
+        'HL=$(wc -c < "$TD/head"); '
+        'BL=$(wc -c < "$TD/bcab"); '
+        'TL=$(cat "$TD/tail_lo" "$TD/tail_hi" | wc -c); '
+        'H=$(sha256sum "$TD/head" | awk \'{print $1}\'); '
+        'B=$(hexdump -ve \'1/1 "%02x"\' "$TD/bcab" 2>/dev/null || od -An -tx1 -v "$TD/bcab" | tr -d \' \\n\\r\\t\'); '
+        'T=$(cat "$TD/tail_lo" "$TD/tail_hi" | sha256sum | awk \'{print $1}\'); '
+        'printf \'MISC_SIZE=%s\\nMISC_HEAD_LEN=%s\\nMISC_BCAB_LEN=%s\\nMISC_TAIL_LEN=%s\\nMISC_HEAD=%s\\nMISC_BCAB=%s\\nMISC_TAIL=%s\\n\' '
+        '"$SZ" "$HL" "$BL" "$TL" "$H" "$B" "$T"'
+    )
+    probe_cmd = f"sh -c '{inner.replace(chr(39), chr(39) + chr(34) + chr(39) + chr(34) + chr(39))}'"
+    rc, out = exec_fn(probe_cmd, 15.0)
+    if rc not in (0, None):
+        raise RuntimeError(f"Failed probing misc boot-control partition on {context_label} rc={rc}: {out!r}")
+    kv: dict[str, str] = {}
+    for ln in out.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            kv[k.strip().upper()] = v.strip().lower()
+    head_sha = kv.get("MISC_HEAD", "")
+    bcab_hex = kv.get("MISC_BCAB", "")
+    tail_sha = kv.get("MISC_TAIL", "")
+    sz_s = kv.get("MISC_SIZE", "")
+    hl_s = kv.get("MISC_HEAD_LEN", "")
+    bl_s = kv.get("MISC_BCAB_LEN", "")
+    tl_s = kv.get("MISC_TAIL_LEN", "")
+    if not (
+        sz_s.isdigit()
+        and hl_s.isdigit()
+        and bl_s.isdigit()
+        and tl_s.isdigit()
+        and re.fullmatch(r"[0-9a-f]{64}", head_sha)
+        and re.fullmatch(r"[0-9a-f]{64}", bcab_hex)
+        and re.fullmatch(r"[0-9a-f]{64}", tail_sha)
+    ):
+        raise RuntimeError(
+            f"Incomplete or malformed misc boot-control probe on {context_label}: "
+            f"size={sz_s!r} head_len={hl_s!r} bcab_len={bl_s!r} tail_len={tl_s!r} "
+            f"head={head_sha!r} bcab={bcab_hex!r} tail={tail_sha!r}"
+        )
+    misc_sz = int(sz_s)
+    if misc_sz < 4096 or int(hl_s) != 2048 or int(bl_s) != 32 or int(tl_s) != (misc_sz - 2080):
+        raise RuntimeError(
+            f"Truncated or inconsistent misc partition read lengths on {context_label}: "
+            f"size={misc_sz} head={hl_s} bcab={bl_s} tail={tl_s}"
+        )
+    return {"size": misc_sz, "head_sha": head_sha, "bcab": bytes.fromhex(bcab_hex), "tail_sha": tail_sha}
+
+
+def _expected_valid_bcabs(
+    target_slot: str,
+    other_slot: str,
+    *,
+    base_bcabs: list[bytes],
+    include_canonical_fallback: bool = False,
+) -> set[bytes]:
+    """Derive exact 32-byte CRC-checked BCAB blocks permitted from verified base block(s)."""
+    expected: set[bytes] = set()
+    if include_canonical_fallback:
+        expected.add(build_slot_bcab_block(target_slot, trial=False))
+    active_off, other_off = (12, 14) if target_slot == "a" else (14, 12)
+    for base in base_bcabs:
+        if len(base) != 32 or base[4:8] != b"BCAB":
+            continue
+        for t in range(1, 8):
+            expected.add(build_trial_bcab(base, target_slot, tries=t))
+        fb_byte = base[other_off]
+        fb_succ = fb_byte & 0x80
+        fb_tries = (fb_byte >> 4) & 0x07
+        if not (fb_succ or fb_tries):
+            continue
+        fb_cands = {fb_byte, fb_succ | (fb_tries << 4) | 14, fb_succ | (fb_tries << 4) | 15}
+        if fb_succ:
+            fb_cands.update(
+                {fb_succ | (0 << 4) | 14, fb_succ | (1 << 4) | 14, fb_succ | (0 << 4) | 15, fb_succ | (1 << 4) | 15}
+            )
+        for fb_val in fb_cands:
+            for cur_tries in range(0, 8):
+                blk = bytearray(base)
+                blk[:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
+                blk[active_off] = 15 | (cur_tries << 4) | 0x80
+                blk[active_off + 1] &= ~1
+                blk[other_off] = fb_val
+                struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
+                expected.add(bytes(blk))
+    return expected
+
+
+def _commit_openwrt_next_boot_verified(
+    exec_fn,
+    *,
+    expected_ow_slot: str,
+    target: str = "linux",
+    plan_obj: dict[str, Any] | None = None,
+    context_label: str = "OpenWrt",
+) -> bytes:
+    """Verify misc preimage, execute mu300-next-boot linux|android, and confirm full size/SHA/BCAB readback."""
+    if target not in ("linux", "android"):
+        raise ValueError(f"Invalid mu300-next-boot target: {target!r}")
+    if expected_ow_slot not in ("a", "b"):
+        raise ValueError(f"Invalid expected OpenWrt slot: {expected_ow_slot!r}")
+    expected_ow_suffix = f"_{expected_ow_slot}"
+    expected_ow_prefix = expected_ow_suffix.encode("ascii") + b"\x00\x00"
+    android_slot = opposite_slot(expected_ow_slot)
+
+    pre = _read_remote_misc_state(exec_fn, context_label=context_label)
+    pre_bcab = pre["bcab"]
+    try:
+        pre_info = parse_boot_control(b"\x00" * 2048 + pre_bcab)
+    except Exception as exc:
+        raise RuntimeError(f"Corrupt preimage misc+2048 BCAB on {context_label}: {exc}") from exc
+    if pre_bcab[:4] != expected_ow_prefix or pre_info.get("suffix") != expected_ow_suffix:
+        raise RuntimeError(
+            f"Unexpected preimage misc+2048 slot on {context_label}: prefix={pre_bcab[:4]!r}, "
+            f"suffix={pre_info.get('suffix')!r}, expected={expected_ow_suffix!r}"
+        )
+    pre_and = (pre_info.get("slots") or {}).get(android_slot) or {}
+    if not (pre_and.get("successful") or pre_and.get("tries_remaining")):
+        raise RuntimeError(
+            f"Preimage misc+2048 lacks bootable Android fallback slot _{android_slot} on {context_label}"
+        )
+
+    bak_bcab: bytes | None = None
+    planned_trial_bcab: bytes | None = None
+    if plan_obj and plan_obj.get("backup_dir"):
+        bak_misc_p = Path(str(plan_obj["backup_dir"])) / "misc"
+        if bak_misc_p.is_file():
+            bak_raw = bak_misc_p.read_bytes()
+            if len(bak_raw) != pre["size"]:
+                raise RuntimeError(
+                    f"Preimage misc byte length ({pre['size']}) mismatches backup misc ({len(bak_raw)}) on {context_label}"
+                )
+            if len(bak_raw) >= 2080:
+                bak_bcab = bak_raw[2048:2080]
+                for op_m in plan_obj.get("operations") or []:
+                    if op_m.get("partition") == "misc" and op_m.get("op") == "wof":
+                        mf = Path(str(op_m.get("file") or ""))
+                        if mf.is_file():
+                            m_bytes = mf.read_bytes()
+                            if len(m_bytes) == 32:
+                                planned_trial_bcab = m_bytes
+                        break
+                base_cands = [b for b in (bak_bcab, planned_trial_bcab) if b is not None]
+                allowed_pre = _expected_valid_bcabs(
+                    expected_ow_slot,
+                    android_slot,
+                    base_bcabs=base_cands,
+                    include_canonical_fallback=False,
+                )
+                if pre_bcab not in allowed_pre:
+                    raise RuntimeError(
+                        f"Preimage misc+2048 BCAB mismatches backup/plan-derived state on {context_label}"
+                    )
+
+    nb_cmd = "/opt/mu300/bin/mu300-next-boot linux" if target == "linux" else "/opt/mu300/bin/mu300-next-boot android && sync"
+    rc_boot, boot_out = exec_fn(nb_cmd, 20.0 if target == "android" else 10.0)
+    if rc_boot not in (0, None):
+        raise RuntimeError(f"mu300-next-boot {target} failed on {context_label} rc={rc_boot}: {boot_out!r}")
+
+    post = _read_remote_misc_state(exec_fn, context_label=context_label)
+    if post["size"] != pre["size"] or post["head_sha"] != pre["head_sha"] or post["tail_sha"] != pre["tail_sha"]:
+        raise RuntimeError(
+            f"misc partition mutated outside BCAB [2048:2080] during mu300-next-boot on {context_label}!"
+        )
+    post_bcab = post["bcab"]
+    try:
+        parse_boot_control(b"\x00" * 2048 + post_bcab)
+    except Exception as exc:
+        raise RuntimeError(f"Corrupt post-write misc+2048 BCAB on {context_label}: {exc}") from exc
+    target_slot = expected_ow_slot if target == "linux" else android_slot
+    other_slot = opposite_slot(target_slot)
+    post_bases = [pre_bcab]
+    if bak_bcab is not None:
+        post_bases.append(bak_bcab)
+    allowed_post = _expected_valid_bcabs(
+        target_slot,
+        other_slot,
+        base_bcabs=post_bases,
+        include_canonical_fallback=(target == "android"),
+    )
+    if target == "android" and bak_bcab is not None:
+        allowed_post.add(derive_expected_rollback_bcab(bak_bcab, android_slot))
+    if post_bcab not in allowed_post:
+        raise RuntimeError(
+            f"Post-write misc+2048 BCAB failed exact verification for {target} (_{target_slot}) on {context_label}"
+        )
+    return post_bcab
+
+
 def provision_openwrt(
     *,
     profile_id: str,
@@ -1876,13 +2305,19 @@ def provision_openwrt(
     expected_plan: dict[str, Any] | None = None,
     confirm_weak_identity: bool = False,
     skip_openwrt_updater: bool = False,
+    allow_planless_dev: bool = False,
+    ssh_host_key_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Configure OpenWrt _b after flashing without forcing permanent RNDIS across all host OSes."""
+    """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
     if generate_password and not root_password and out_dir is None and credentials_file is None:
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
+        )
+    if expected_plan is None and plan_path is None and not allow_planless_dev:
+        raise ValueError(
+            "provision_openwrt requires a verified flash_plan.json (--plan) to bind backup manifest and target device identity."
         )
     if not skip_openwrt_updater:
         _assert_openwrt_updater_pubkey_ready()
@@ -1891,22 +2326,65 @@ def provision_openwrt(
     cred_file = credentials_file or ((out_dir / "openwrt-credentials.json") if out_dir is not None else None)
     saved_pw: str | None = None
     pending_pw: str | None = None
+    saved_host_key: str | None = None
+    if ssh_host_key_sha256:
+        hk_arg = ssh_host_key_sha256.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", hk_arg):
+            raise ValueError(f"Invalid --ssh-host-key-sha256 fingerprint: {ssh_host_key_sha256!r}")
+        saved_host_key = hk_arg
+    elif auth_context is not None and auth_context.ssh_host_key_sha256:
+        saved_host_key = auth_context.ssh_host_key_sha256
     if cred_file is not None:
         if cred_file.is_file():
             try:
                 saved_rec = read_json(cred_file)
-                if isinstance(saved_rec, dict) and isinstance(saved_rec.get("password"), str) and saved_rec["password"]:
-                    saved_pw = saved_rec["password"]
+                if isinstance(saved_rec, dict):
+                    if isinstance(saved_rec.get("password"), str) and saved_rec["password"]:
+                        saved_pw = saved_rec["password"]
+                    if not saved_host_key:
+                        hk_val = str(saved_rec.get("ssh_host_key_sha256") or "").strip().lower()
+                        if re.fullmatch(r"[0-9a-f]{64}", hk_val):
+                            saved_host_key = hk_val
             except Exception:
                 saved_pw = None
         pend_file = cred_file.with_suffix(".pending.json")
         if pend_file.is_file():
             try:
                 pend_rec = read_json(pend_file)
-                if isinstance(pend_rec, dict) and isinstance(pend_rec.get("password"), str) and pend_rec["password"]:
-                    pending_pw = pend_rec["password"]
+                if isinstance(pend_rec, dict):
+                    if isinstance(pend_rec.get("password"), str) and pend_rec["password"]:
+                        pending_pw = pend_rec["password"]
+                    if not saved_host_key:
+                        hk_val = str(pend_rec.get("ssh_host_key_sha256") or "").strip().lower()
+                        if re.fullmatch(r"[0-9a-f]{64}", hk_val):
+                            saved_host_key = hk_val
             except Exception:
                 pending_pw = None
+    plan_supplied = expected_plan is not None or plan_path is not None
+    plan_obj: dict[str, Any] | None = expected_plan
+    if plan_obj is None and plan_path is not None:
+        plan_obj = read_json(plan_path)
+    cand_hk_dirs = [
+        cred_file.parent if cred_file is not None else None,
+        out_dir,
+        Path(str(plan_obj["out_dir"])) if isinstance(plan_obj, dict) and plan_obj.get("out_dir") else None,
+        plan_path.parent if plan_path is not None else None,
+    ]
+    if not saved_host_key:
+        for hk_d in cand_hk_dirs:
+            if hk_d is None:
+                continue
+            hk_file = hk_d / "openwrt-host-key.json"
+            if hk_file.is_file():
+                try:
+                    hk_rec = read_json(hk_file)
+                    if isinstance(hk_rec, dict):
+                        hk_val = str(hk_rec.get("ssh_host_key_sha256") or "").strip().lower()
+                        if re.fullmatch(r"[0-9a-f]{64}", hk_val):
+                            saved_host_key = hk_val
+                            break
+                except Exception:
+                    pass
 
     # Order: explicit root_password -> saved credentials_file password -> staged pending password ->
     #        non-default auth_context passwords -> defaults ("", "root")
@@ -1924,10 +2402,6 @@ def provision_openwrt(
     raw_cands.extend(["", "root"])
     pw_candidates = tuple(dict.fromkeys(raw_cands))
 
-    plan_supplied = expected_plan is not None or plan_path is not None
-    plan_obj: dict[str, Any] | None = expected_plan
-    if plan_obj is None and plan_path is not None:
-        plan_obj = read_json(plan_path)
     if plan_supplied:
         if not isinstance(plan_obj, dict):
             raise ValueError("Flash plan must be a JSON object (dict); refusing null/invalid flash_plan.json")
@@ -1950,16 +2424,18 @@ def provision_openwrt(
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
     snap_path = (out_dir / "host_network_snapshot.json") if out_dir is not None else None
-    ssh = wait_for_openwrt_ssh(
-        openwrt_host,
-        passwords=pw_candidates,
-        isolate_host=isolate_host,
-        target_iface=target_iface,
-        usb_topology=usb_topology,
-        snapshot_path=snap_path,
-        expected_plan=plan_obj,
-        confirm_weak_identity=confirm_weak_identity,
-    )
+    wait_kw: dict[str, Any] = {
+        "passwords": pw_candidates,
+        "isolate_host": isolate_host,
+        "target_iface": target_iface,
+        "usb_topology": usb_topology,
+        "snapshot_path": snap_path,
+        "expected_plan": plan_obj,
+        "confirm_weak_identity": confirm_weak_identity,
+    }
+    if saved_host_key is not None:
+        wait_kw["pinned_host_key"] = saved_host_key
+    ssh = wait_for_openwrt_ssh(openwrt_host, **wait_kw)
     applied_pw = root_password
     if not applied_pw and generate_password:
         # On retries after a previous password rotation, reuse the persisted generated password idempotently.
@@ -1985,6 +2461,13 @@ def provision_openwrt(
 
     transition_meta: dict[str, Any] | None = None
     device_identity_verified: dict[str, Any] | None = None
+    session_host_key: str | None = saved_host_key
+    host_key_dir = (
+        out_dir
+        or (cred_file.parent if cred_file is not None else None)
+        or (Path(str(plan_obj["out_dir"])) if isinstance(plan_obj, dict) and plan_obj.get("out_dir") else None)
+        or (plan_path.parent if plan_path is not None else None)
+    )
     try:
         remote_pre = _probe_remote_identity_and_usb_mode(ssh)
         if plan_obj is not None:
@@ -1993,6 +2476,26 @@ def provision_openwrt(
                 plan_obj,
                 confirm_weak_identity=confirm_weak_identity,
             )
+        runtime_ow_slot = str(remote_pre.get("linux_slot") or "unknown").strip().lower()
+        if runtime_ow_slot not in ("a", "b"):
+            raise RuntimeError(
+                f"Cannot verify live OpenWrt A/B runtime slot ({runtime_ow_slot!r}); refusing boot-control write."
+            )
+        if plan_obj is not None:
+            expected_ow_slot = str(plan_obj.get("openwrt_slot") or "").strip().lower()
+            if expected_ow_slot not in ("a", "b"):
+                raise ValueError(f"Invalid openwrt_slot in flash plan: {expected_ow_slot!r}")
+            if runtime_ow_slot != expected_ow_slot:
+                raise RuntimeError(
+                    f"Live OpenWrt runtime slot _{runtime_ow_slot} mismatches flash_plan openwrt_slot "
+                    f"_{expected_ow_slot}; refusing boot-control write."
+                )
+        else:
+            expected_ow_slot = runtime_ow_slot
+        session_host_key = _extract_ssh_host_key(ssh) or session_host_key
+        if session_host_key is not None and host_key_dir is not None:
+            host_key_dir.mkdir(parents=True, exist_ok=True)
+            write_json(host_key_dir / "openwrt-host-key.json", {"host": openwrt_host, "ssh_host_key_sha256": session_host_key})
         board_id = remote_pre["board_id"]
         usb_plan = resolve_host_usb_net_plan(
             host_platform=host_plat,
@@ -2001,8 +2504,14 @@ def provision_openwrt(
             persist_mode=usb_net_persist,
         )
 
-        # Commit permanent boot to OpenWrt _b immediately (only AFTER per-unit identity check when plan provided).
-        ssh_run(ssh, "/opt/mu300/bin/mu300-next-boot linux")
+        # Commit permanent boot to OpenWrt ONLY AFTER per-unit identity, runtime A/B slot, and misc preimage/readback verification.
+        _ssh_exec_fn = lambda c, t: ssh_run(ssh, c, check=False, timeout=t)[:2]
+        _commit_openwrt_next_boot_verified(
+            _ssh_exec_fn,
+            expected_ow_slot=expected_ow_slot,
+            plan_obj=plan_obj,
+            context_label="OpenWrt SSH",
+        )
 
         sftp = open_remote_fs(ssh)
         grow_res = _ensure_rootfs_grown(ssh, sftp)
@@ -2120,20 +2629,23 @@ def provision_openwrt(
                 ssh_run(ssh, f"rm -rf {updater_rb_ctx['stage_q']}", check=False, timeout=10)
 
         if usb_plan["switch_required"]:
-            ssh, transition_meta = _apply_usb_net_mode_transition(
-                ssh,
-                plan=usb_plan,
-                pre_identity=remote_pre,
-                openwrt_host=openwrt_host,
-                pw_candidates=pw_candidates,
-                isolate_host=isolate_host,
-                target_iface=target_iface,
-                usb_topology=usb_topology,
-                out_dir=out_dir,
-                snapshot_path=snap_path,
-                expected_plan=plan_obj,
-                confirm_weak_identity=confirm_weak_identity,
-            )
+            trans_kw: dict[str, Any] = {
+                "plan": usb_plan,
+                "pre_identity": remote_pre,
+                "openwrt_host": openwrt_host,
+                "pw_candidates": pw_candidates,
+                "isolate_host": isolate_host,
+                "target_iface": target_iface,
+                "usb_topology": usb_topology,
+                "out_dir": out_dir,
+                "snapshot_path": snap_path,
+                "expected_plan": plan_obj,
+                "confirm_weak_identity": confirm_weak_identity,
+            }
+            if session_host_key is not None:
+                trans_kw["pinned_host_key"] = session_host_key
+            ssh, transition_meta = _apply_usb_net_mode_transition(ssh, **trans_kw)
+            session_host_key = _extract_ssh_host_key(ssh) or session_host_key
             sftp = open_remote_fs(ssh)
 
         oc_res = None
@@ -2149,6 +2661,8 @@ def provision_openwrt(
             cred_payload: dict[str, Any] = {"host": openwrt_host, "username": "root", "password": applied_pw, "wifi_ssid": wifi_ssid}
             if effective_wifi_pw:
                 cred_payload["wifi_password"] = effective_wifi_pw
+            if session_host_key is not None:
+                cred_payload["ssh_host_key_sha256"] = session_host_key
             cred_targets: list[Path] = []
             if credentials_file is not None:
                 cred_targets.append(credentials_file)
@@ -2162,6 +2676,8 @@ def provision_openwrt(
             authed_pw = getattr(ssh, "_f50pro_auth_password", None)
             if pending_pw and authed_pw == pending_pw:
                 promoted_payload = {"host": openwrt_host, "username": "root", "password": pending_pw}
+                if session_host_key is not None:
+                    promoted_payload["ssh_host_key_sha256"] = session_host_key
                 for ct in cred_targets:
                     ct.parent.mkdir(parents=True, exist_ok=True)
                     write_json(ct, promoted_payload)
@@ -2199,20 +2715,21 @@ def provision_openwrt(
                 existing_rec.setdefault("username", "root")
                 existing_rec["wifi_ssid"] = wifi_ssid
                 existing_rec["wifi_password"] = effective_wifi_pw
+                if session_host_key is not None:
+                    existing_rec["ssh_host_key_sha256"] = session_host_key
                 ct.parent.mkdir(parents=True, exist_ok=True)
                 write_json(ct, existing_rec)
             if wifi_targets:
                 cred_path = str(wifi_targets[0])
 
-        # Confirm permanent boot to OpenWrt (slot _b or _a) and snapshot exact verified BCAB block
-        expected_ow_slot = str((plan_obj or {}).get("openwrt_slot") or "b")
-        expected_ow_suffix = f"_{expected_ow_slot}"
-        ssh_run(ssh, "/opt/mu300/bin/mu300-next-boot linux")
-        ssh_run(ssh, "dd if=/dev/block/by-name/misc bs=1 skip=2048 count=32 of=/tmp/known-good-b-bcab.bin 2>/dev/null")
-        bc_bytes = sftp_get_bytes(sftp, "/tmp/known-good-b-bcab.bin")
+        # Confirm permanent boot to OpenWrt (slot _b or _a) with full non-BCAB misc SHA-256 readback check
+        bc_bytes = _commit_openwrt_next_boot_verified(
+            _ssh_exec_fn,
+            expected_ow_slot=expected_ow_slot,
+            plan_obj=plan_obj,
+            context_label="OpenWrt SSH final",
+        )
         bc_info = parse_boot_control(b"\x00" * 2048 + bc_bytes)
-        if bc_info["suffix"] != expected_ow_suffix:
-            raise RuntimeError(f"Expected suffix={expected_ow_suffix} after mu300-next-boot linux, got {bc_info}")
 
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2228,17 +2745,19 @@ def provision_openwrt(
     final_live_usb_mode = usb_plan["final_usb_net_mode"]
     if reboot_after:
         time.sleep(10)
-        ssh2 = wait_for_openwrt_ssh(
-            openwrt_host,
-            passwords=pw_candidates,
-            timeout=150,
-            isolate_host=isolate_host,
-            target_iface=target_iface,
-            usb_topology=usb_topology,
-            snapshot_path=snap_path,
-            expected_plan=plan_obj,
-            confirm_weak_identity=confirm_weak_identity,
-        )
+        wait_post_kw: dict[str, Any] = {
+            "passwords": pw_candidates,
+            "timeout": 150,
+            "isolate_host": isolate_host,
+            "target_iface": target_iface,
+            "usb_topology": usb_topology,
+            "snapshot_path": snap_path,
+            "expected_plan": plan_obj,
+            "confirm_weak_identity": confirm_weak_identity,
+        }
+        if session_host_key is not None:
+            wait_post_kw["pinned_host_key"] = session_host_key
+        ssh2 = wait_for_openwrt_ssh(openwrt_host, **wait_post_kw)
         try:
             if plan_obj is not None:
                 verify_openwrt_target_identity(ssh2, plan_obj, confirm_weak_identity=confirm_weak_identity)
@@ -2300,6 +2819,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--plan", type=Path, required=True, help="Verified flash_plan.json to bind backup manifest and target unit identity")
     parser.add_argument("--credentials-file", type=Path, help="Optional openwrt-credentials.json for retries after password rotation")
+    parser.add_argument("--ssh-host-key-sha256", help="Optional pinned SHA-256 host key hex digest for OpenWrt SSH")
     parser.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     args = parser.parse_args()
 
@@ -2333,6 +2853,7 @@ def main() -> int:
         credentials_file=cred_p,
         plan_path=plan_p,
         skip_openwrt_updater=bool(args.skip_openwrt_updater),
+        ssh_host_key_sha256=args.ssh_host_key_sha256,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

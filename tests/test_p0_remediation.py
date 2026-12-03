@@ -438,8 +438,15 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
             client.executed_cmds.append(cmd)
             if "device-usb set-net" in cmd and disconnect_on_setnet:
                 raise EOFError("Simulated expected USB gadget re-enumeration disconnect")
+            if "MISC_BCAB=" in cmd:
+                return (
+                    0,
+                    f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                    f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab_b.hex()}\nMISC_TAIL={'f' * 64}\n",
+                    "",
+                )
             if "board_id=" in cmd and "usb_mode=" in cmd:
-                return 0, f"board_id={board_id}\nusb_mode={usb_mode}\nhost_hash={host_hash}\n", ""
+                return 0, f"board_id={board_id}\nusb_mode={usb_mode}\nhost_hash={host_hash}\nlinux_slot=b\n", ""
             if "f50pro-rootfs-grow.py" in cmd:
                 return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
             return 0, "", ""
@@ -467,6 +474,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
             tools_dir=tools,
             out_dir=out_ncm,
             reboot_after=False,
+            allow_planless_dev=True,
         )
     assert res_ncm["install_usb_net_mode"] == "ncm"
     assert res_ncm["final_usb_net_mode"] == "ncm"
@@ -501,6 +509,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
             tools_dir=tools,
             out_dir=out_sw,
             reboot_after=False,
+            allow_planless_dev=True,
         )
     assert res_sw["install_usb_net_mode"] == "ncm"
     assert res_sw["final_usb_net_mode"] == "rndis"
@@ -537,6 +546,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
                 tools_dir=tools,
                 out_dir=out_to,
                 reboot_after=False,
+                allow_planless_dev=True,
             )
 
     # 5. Swapped device during USB re-enumeration must abort cleanly
@@ -566,6 +576,7 @@ def test_p0_4_no_forced_permanent_rndis_and_safe_usb_mode_transition(
                 tools_dir=tools,
                 out_dir=out_swap,
                 reboot_after=False,
+                allow_planless_dev=True,
             )
 
 
@@ -589,12 +600,19 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
     seen_passwords: list[tuple[str, ...]] = []
 
     def _run_ow(client, cmd, *, check=True, timeout=60.0):
-        if "cat /proc/driver/board_id" in cmd and "model=" not in cmd:
-            return 0, "6", ""
         if "model=" in cmd:
             return (
                 0,
                 "model=f50pro\nboard_id=6\nwifi_device=phy0-ap0\nopenwrt_id=OpenWrt\ncmdline=console=ttyS0 androidboot.slot_suffix=_b\nbootargs=\nbutton_long=system-switch\n/dev/root 100 50 50 50% /\n",
+                "",
+            )
+        if "board_id=" in cmd:
+            return 0, "board_id=6\nusb_mode=ncm\nhost_hash=unit_hash_a\nlinux_slot=b\n", ""
+        if "MISC_BCAB=" in cmd:
+            return (
+                0,
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab_b.hex()}\nMISC_TAIL={'f' * 64}\n",
                 "",
             )
         if "uci -q get u30pro.usb.mode" in cmd or "device-usb" in cmd:
@@ -641,6 +659,7 @@ def test_p0_5_auth_context_verify_verdicts_and_preflight_gate(
             out_dir=out_cred,
             isolate_host=False,
             reboot_after=False,
+            allow_planless_dev=True,
         )
 
     cred_path = Path(prov["credentials_file"])
@@ -1498,6 +1517,20 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
             elif "cat /etc/mu300/model" in txt:
                 tag = txt.split("echo ")[1].split("_B;")[0]
                 self._rx.extend(f"echo {tag}_B; cat ...\r\n{tag}_B\r\nf50pro\r\n{tag}_E:0\r\n".encode("utf-8"))
+            elif "linux_slot=" in txt:
+                tag = txt.split("echo ")[1].split("_B;")[0]
+                self._rx.extend(f"{tag}_B\r\nlinux_slot=b\r\n{tag}_E:0\r\n".encode("utf-8"))
+            elif "MISC_BCAB=" in txt:
+                from common import build_slot_bcab_block, build_trial_bcab
+
+                tag = txt.split("echo ")[1].split("_B;")[0]
+                bc_hex = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6).hex()
+                self._rx.extend(
+                    (
+                        f"{tag}_B\r\nMISC_SIZE=1048576\r\nMISC_HEAD_LEN=2048\r\nMISC_BCAB_LEN=32\r\nMISC_TAIL_LEN=1046496\r\n"
+                        f"MISC_HEAD={'0' * 64}\r\nMISC_BCAB={bc_hex}\r\nMISC_TAIL={'f' * 64}\r\n{tag}_E:0\r\n"
+                    ).encode("utf-8")
+                )
             elif "_B;" in txt:
                 tag = txt.split("echo ")[1].split("_B;")[0]
                 self._rx.extend(f"{tag}_B\r\nOK\r\n{tag}_E:0\r\n".encode("utf-8"))
@@ -1514,9 +1547,19 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
         def close(self) -> None:
             self.closed = True
 
+    ser_plan = {
+        "profile": "2-dual-stock-openwrt",
+        "android_slot": "a",
+        "openwrt_slot": "b",
+        "device_identity": {"unit_identity_sha256": "deadbeef" * 8},
+    }
     fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
-    with patch.dict(sys.modules, {"serial": fake_serial_mod}), patch("provision_openwrt.time.sleep"):
-        rec = _recover_broken_ncm_via_serial("COM7")
+    with (
+        patch.dict(sys.modules, {"serial": fake_serial_mod}),
+        patch("provision_openwrt.verify_target_identity_with_runner", return_value={"verified": True}),
+        patch("provision_openwrt.time.sleep"),
+    ):
+        rec = _recover_broken_ncm_via_serial("COM7", expected_plan=ser_plan)
     assert rec == {"recovered": True, "com_port": "COM7", "target_mode": "rndis"}
     joined = "".join(written_cmds)
     assert "/opt/mu300/bin/mu300-next-boot linux" in joined
@@ -1539,10 +1582,11 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
 
     with (
         patch.dict(sys.modules, {"serial": types.SimpleNamespace(Serial=_WrongSerial)}),
+        patch("provision_openwrt.verify_target_identity_with_runner", return_value={"verified": True}),
         patch("provision_openwrt.time.sleep"),
         pytest.raises(RuntimeError, match="did not identify as f50pro"),
     ):
-        _recover_broken_ncm_via_serial("COM9")
+        _recover_broken_ncm_via_serial("COM9", expected_plan=ser_plan)
     assert not any("device-usb" in c or "mu300-next-boot" in c for c in bad_cmds)
 
     # 3. wait_for_openwrt_ssh triggers serial recovery on win64 after grace window, NEVER on linux
@@ -1566,9 +1610,14 @@ def test_win10_broken_ncm_serial_recovery_and_detached_usb_switch(tmp_path: Path
         patch("provision_openwrt.time.monotonic", side_effect=lambda: next(mono_vals, 9.0)),
         patch("provision_openwrt.time.sleep"),
     ):
-        assert wait_for_openwrt_ssh("192.168.77.1", timeout=30) is ssh_ok
+        assert wait_for_openwrt_ssh("192.168.77.1", timeout=30, expected_plan=ser_plan) is ssh_ok
     mock_find.assert_called_once()
-    mock_rec.assert_called_once_with("COM7", passwords=("", "root"))
+    mock_rec.assert_called_once_with(
+        "COM7",
+        passwords=("", "root"),
+        expected_plan=ser_plan,
+        confirm_weak_identity=False,
+    )
 
     # Linux never triggers Win10 serial recovery
     mono_linux = iter([0.0, 0.1, 10.0, 50.0])
@@ -1637,8 +1686,15 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
 
     def _order_ssh(client, cmd, *, check=True, timeout=60.0):
         executed.append(cmd)
+        if "MISC_BCAB=" in cmd:
+            return (
+                0,
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab_b.hex()}\nMISC_TAIL={'f' * 64}\n",
+                "",
+            )
         if "board_id=" in cmd:
-            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=h1\n", ""
+            return 0, "board_id=1\nusb_mode=rndis\nhost_hash=h1\nlinux_slot=b\n", ""
         if "f50pro-rootfs-grow.py" in cmd:
             return 0, json.dumps({"filesystem_bytes": 2147483648}), ""
         return 0, "", ""
@@ -1662,6 +1718,7 @@ def test_provision_openwrt_early_next_boot_timezone_and_pty_passwd_fallback(
             tools_dir=tools,
             out_dir=tmp_path / "ow_sg",
             reboot_after=False,
+            allow_planless_dev=True,
         )
     idx_next_boot = next(i for i, c in enumerate(executed) if "/opt/mu300/bin/mu300-next-boot linux" in c)
     idx_grow = next(i for i, c in enumerate(executed) if "f50pro-rootfs-grow.py" in c)

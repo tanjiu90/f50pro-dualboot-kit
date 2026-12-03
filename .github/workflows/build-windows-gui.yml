@@ -24,7 +24,46 @@ jobs:
           python -m pip install paramiko==5.1.0 pyserial==3.5 pytest==9.2.0 pyinstaller==6.22.3
 
       - name: Run full remediation, safety, GUI & sanitization pytest suite
-        run: python -m pytest -v
+        run: python -m pytest tests -v
+
+      - name: Stage and verify published release asset archives against release-manifest.json
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -c "
+          import json, os, shutil, sys, time, urllib.request
+          from pathlib import Path
+          man = json.loads(Path('assets/release-manifest.json').read_text(encoding='utf-8'))
+          rel_dir = Path('dist') / ('release-' + man['release_tag'])
+          rel_dir.mkdir(parents=True, exist_ok=True)
+          token = os.environ.get('GITHUB_TOKEN', '')
+          try:
+              for key, meta in man['packs'].items():
+                  url = man['base_url'].rstrip('/') + '/' + meta['filename']
+                  dst = rel_dir / meta['filename']
+                  req = urllib.request.Request(url, headers={'User-Agent': 'f50pro-ci-verify'})
+                  if token:
+                      req.add_header('Authorization', f'Bearer {token}')
+                  for attempt in range(3):
+                      try:
+                          with urllib.request.urlopen(req, timeout=120) as resp, dst.open('wb') as fh:
+                              shutil.copyfileobj(resp, fh)
+                          break
+                      except Exception:
+                          if attempt == 2:
+                              raise
+                          time.sleep(2 ** attempt)
+              os.environ['F50PRO_REQUIRE_DIST_RELEASE'] = '1'
+              import subprocess
+              subprocess.run(
+                  [sys.executable, '-m', 'pytest', 'tests/test_sanitization.py', '-k', 'test_release_manifest_matches_local_dist_when_present', '-v'],
+                  check=True,
+              )
+              print('VERIFIED RELEASE ARCHIVES AGAINST MANIFEST:', man['release_tag'], len(man['packs']))
+          finally:
+              shutil.rmtree(rel_dir, ignore_errors=True)
+          "
 
       - name: Build portable F50Pro-Flasher-win64.zip & audit source tarball from clean commit
         shell: pwsh
@@ -55,7 +94,18 @@ jobs:
           env['PATH'] = r'C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0'
           r1 = subprocess.run([exe, '--run-kit', bundled, 'fetch-assets', '--list-packs'], capture_output=True, text=True, env=env, timeout=30, check=True)
           d = json.loads(r1.stdout)
-          assert d['release_tag'] == 'v1.2.3' and len(d['packs']) >= 5
+          repo_man = json.loads(Path('assets/release-manifest.json').read_text(encoding='utf-8'))
+          assert d['release_tag'] == repo_man['release_tag']
+          by_pack = {row['pack']: row for row in d['packs']}
+          assert len(by_pack) == len(repo_man['packs']) and len(by_pack) >= 5
+          for k, m in repo_man['packs'].items():
+              assert k in by_pack
+              assert by_pack[k]['sha256'] == m['sha256']
+              assert by_pack[k]['bytes'] == m['bytes']
+          gh_ref = os.environ.get('GITHUB_REF', '')
+          if gh_ref.startswith('refs/tags/v'):
+              rel_tag = d['release_tag']
+              assert rel_tag == gh_ref.removeprefix('refs/tags/'), f'Tag {gh_ref} mismatches manifest {rel_tag}'
           r2 = subprocess.run([exe, '--run-host-network', bundled, 'audit'], capture_output=True, text=True, env=env, timeout=30, check=True)
           aud = json.loads(r2.stdout)
           assert 'host_platform' in aud

@@ -70,7 +70,7 @@ def _build_compat_kit_tar_bytes(
     *,
     protocol_version: int = 2,
     rootfs_name: str = "openwrt-f50pro-25.12.6-base-rootfs.ext4",
-    openwrt_base_sha: str = "5b790e49f152ea3f6b452b165c830245b45b886aad66c8e1df74fe3154fdc8a9",
+    openwrt_base_sha: str = "6c7ab362701f4b65889dc6b1e3d75c14019326a0f991214fb9706cb7d86ee1c9",
     extra_kit_text: str = "",
 ) -> bytes:
     buf = io.BytesIO()
@@ -81,7 +81,7 @@ def _build_compat_kit_tar_bytes(
     ).encode("utf-8")
     build_body = f'ROOTFS = "{rootfs_name}"\n'.encode("utf-8")
     manifest_body = json.dumps(
-        {"release_tag": "v1.2.3", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
+        {"release_tag": "v1.2.4", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
     flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -237,7 +237,36 @@ def test_parse_pnp_usb_devices_nested_json_openwrt_repair_and_stock_validation()
     )
     assert r_no_rb["ok"] is False
 
-    # Stock repair rejects non-MU3356 model AND rejects zero correlated adapters!
+    # Stock repair enforces management isolation readback + route audit in addition to MU3356 + 19D2:024* NIC
+    def worker_stock_ok(sub: list[str]) -> tuple[int, str]:
+        if sub[0] == "isolate":
+            assert "--zte-android-only" in sub
+            assert "--ip" in sub and "192.168.0.12" in sub
+            return 0, json.dumps({
+                "isolated": [{"name": "以太网 7", "ifIndex": 31, "ip": "192.168.0.12"}],
+                "readback": [{"name": "以太网 7", "query_ok": True, "ip_ok": True, "dhcp": "Disabled", "metric": 5000, "ipv6_enabled": False, "dns_count": 0, "register_dns": False}],
+                "target_default_routes": [],
+                "query_errors": [],
+            })
+        if sub[0] == "audit":
+            return 0, json.dumps({
+                "query_errors": [],
+                "audit_incomplete": False,
+                "usb_default_route_leak": False,
+                "rndis_adapters": [{"PnpDeviceID": r"USB\VID_19D2&PID_0246&MI_00\1", "Status": "Up"}],
+            })
+        return 0, "{}"
+
+    def worker_stock_unisolated(sub: list[str]) -> tuple[int, str]:
+        if sub[0] == "isolate":
+            return 0, json.dumps({
+                "isolated": [{"name": "以太网 7", "ifIndex": 31, "ip": "192.168.0.12"}],
+                "readback": [{"name": "以太网 7", "query_ok": True, "ip_ok": True, "dhcp": "Enabled", "metric": 5000, "ipv6_enabled": True, "dns_count": 1, "register_dns": False}],
+                "target_default_routes": [],
+                "query_errors": [],
+            })
+        return worker_stock_ok(sub)
+
     r_stock_wrong = repair_usb_network_via_worker(
         run_host_net_fn=lambda _a: (0, json.dumps({"query_errors": [], "rndis_adapters": []})),
         usb_state={"state": "stock_android", "webui_info": {"model_name": "MU300"}, "issues": []},
@@ -245,14 +274,40 @@ def test_parse_pnp_usb_devices_nested_json_openwrt_repair_and_stock_validation()
     assert r_stock_wrong["ok"] is False
     r_stock_no_nic = repair_usb_network_via_worker(
         run_host_net_fn=lambda _a: (0, json.dumps({"query_errors": [], "rndis_adapters": []})),
-        usb_state={"state": "stock_android", "webui_info": {"model_name": "MU3356"}, "issues": []},
+        usb_state={
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_usb_correlated": True,
+            "webui_host_source": "vid_19d2_gateway",
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
     )
     assert r_stock_no_nic["ok"] is False
-    r_stock_ok = repair_usb_network_via_worker(
-        run_host_net_fn=lambda _a: (0, json.dumps({"query_errors": [], "rndis_adapters": [{"PnpDeviceID": r"USB\VID_19D2&PID_0246&MI_00\1", "Status": "Up"}]})),
-        usb_state={"state": "stock_android", "webui_info": {"model_name": "MU3356"}, "issues": []},
+    r_stock_unisolated = repair_usb_network_via_worker(
+        run_host_net_fn=worker_stock_unisolated,
+        usb_state={
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_usb_correlated": True,
+            "webui_host_source": "vid_19d2_gateway",
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
     )
-    assert r_stock_ok["ok"] is True
+    assert r_stock_unisolated["ok"] is False
+    r_stock_ok = repair_usb_network_via_worker(
+        run_host_net_fn=worker_stock_ok,
+        usb_state={
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_usb_correlated": True,
+            "webui_host_source": "vid_19d2_gateway",
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
+    )
+    assert r_stock_ok["ok"] is True and r_stock_ok["isolated_count"] == 1
 
 
 def test_diagnose_failure_and_strict_typed_pii_sanitization(tmp_path: Path) -> None:
@@ -701,7 +756,7 @@ def test_embedded_run_kit_worker_mode() -> None:
     )
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
-    assert payload["release_tag"] == "v1.2.3"
+    assert payload["release_tag"] == "v1.2.4"
     assert len(payload["packs"]) >= 5
 
 
@@ -920,6 +975,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
     valid_b_bcab[4:8] = struct.pack("<I", 0x42414342)
     valid_b_bcab[8] = 1
     valid_b_bcab[9] = 2
+    valid_b_bcab[12] = 0xFE
     valid_b_bcab[14] = (3 << 4) | 0x0F
     struct.pack_into("<I", valid_b_bcab, 28, zlib.crc32(bytes(valid_b_bcab[:28])) & 0xFFFFFFFF)
 
@@ -931,7 +987,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
     with (
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch.object(po, "wait_for_openwrt_ssh", return_value=_DummySSH()),
-        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "u30pro", "usb_mode": "rndis"}),
+        patch.object(po, "_probe_remote_identity_and_usb_mode", return_value={"board_id": "u30pro", "usb_mode": "rndis", "linux_slot": "b"}),
         patch.object(
             po,
             "resolve_host_usb_net_plan",
@@ -944,7 +1000,20 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
         patch.object(po, "_ensure_5s_buttons", return_value={"status": "ok"}),
         patch.object(po, "_ensure_wifi_repeater", return_value={"status": "ok"}),
         patch.object(po, "_ensure_openwrt_updater", return_value={"status": "ok"}),
-        patch.object(po, "ssh_run", return_value="ok"),
+        patch.object(
+            po,
+            "ssh_run",
+            side_effect=lambda _s, c, **_k: (
+                (
+                    0,
+                    f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                    f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bytes(valid_b_bcab).hex()}\nMISC_TAIL={'f' * 64}\n",
+                    "",
+                )
+                if "MISC_BCAB=" in c
+                else (0, "", "")
+            ),
+        ),
         patch.object(po, "sftp_get_bytes", return_value=bytes(valid_b_bcab)),
     ):
         prov_res = po.provision_openwrt(
@@ -955,6 +1024,7 @@ def test_round4_guards_win64_route_hijack_driver_bat_auth_tarball_audit_and_wifi
             wifi_password=None,
             isolate_host=False,
             reboot_after=False,
+            allow_planless_dev=True,
         )
     cred_file = cred_out / "openwrt-credentials.json"
     assert cred_file.is_file()
@@ -1678,3 +1748,455 @@ def test_post_ota_bcab_promotion_init_boot_sig_zero_rescue_init_and_coproc_visib
     assert "l_agdsp_a" in plan["slot_layout_verification_note"]
     ib_a_out = (out_b28 / "stage3" / "init_boot_a.img").read_bytes()
     assert struct.unpack_from("<I", ib_a_out, 1580)[0] == 0
+
+
+def test_v124_reverse_slot_preview_omitted_agdsp_and_dist_release_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GUI reverse-slot preview announces l_agdsp_a wipe ONLY when l_agdsp_a is in operations, and release dist env gate fails when absent."""
+    from gui.flasher_app import _format_slot_preview_note
+    import test_sanitization
+
+    note_no_wipe = _format_slot_preview_note(
+        "2-dual-stock-openwrt",
+        "b",
+        "a",
+        {"operations": [{"partition": "boot_a"}, {"partition": "vendor_boot_a"}]},
+    )
+    assert "B→A" in note_no_wipe
+    assert "l_agdsp_a" not in note_no_wipe
+
+    note_with_wipe = _format_slot_preview_note(
+        "2-dual-stock-openwrt",
+        "b",
+        "a",
+        {"operations": [{"partition": "l_agdsp_a"}, {"partition": "boot_a"}]},
+    )
+    assert "l_agdsp_a" in note_with_wipe and "全零清空" in note_with_wipe
+
+    monkeypatch.setenv("F50PRO_REQUIRE_DIST_RELEASE", "1")
+    with pytest.raises(AssertionError, match="F50PRO_REQUIRE_DIST_RELEASE=1"):
+        test_sanitization.verify_release_manifest_against_dir(
+            test_sanitization.MANIFEST_PATH,
+            Path(__file__).resolve().parent / "__missing_dist__",
+            require_dist=True,
+        )
+
+
+def test_v124_round2_gui_preview_stock_precheck_isolated_release_and_ci_smoke(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Round-2 GUI & CI tests: stock RNDIS precheck gate, real kit.py preview dict wiring, isolated tmp_path release archive gate, and CI smoke script AST/shape verification."""
+    import hashlib
+    import shutil
+    import textwrap
+    from unittest.mock import patch
+
+    import test_sanitization
+    from common import MANIFEST_PATH
+    from fetch_assets import list_available_packs
+    from gui.diagnostics import parse_pnp_usb_devices, repair_usb_network_via_worker
+    from gui.flasher_app import _format_slot_preview_note
+    from kit import run_offline_plan
+
+    # 1. Stock RNDIS repair refuses BEFORE invoking worker when model mismatches or driver error present; passes --zte-android-only & --target-pnp-id when valid
+    worker_calls: list[list[str]] = []
+    r_err = repair_usb_network_via_worker(
+        run_host_net_fn=lambda a: worker_calls.append(a) or (0, "{}"),
+        usb_state={"state": "stock_android", "webui_info": {"model_name": "MU3356"}, "issues": [{"code": "STOCK_RNDIS_DRIVER_ERROR"}]},
+    )
+    assert r_err["ok"] is False and worker_calls == []
+
+    r_bad_model = repair_usb_network_via_worker(
+        run_host_net_fn=lambda a: worker_calls.append(a) or (0, "{}"),
+        usb_state={"state": "stock_android", "webui_info": {"model_name": "MU300"}, "issues": []},
+    )
+    assert r_bad_model["ok"] is False and worker_calls == []
+
+    parsed_stock = parse_pnp_usb_devices(
+        [{"PNPDeviceID": r"USB\VID_19D2&PID_0246&MI_00\ZTE1", "Name": "Remote NDIS", "Service": "usbrndis6", "ConfigManagerErrorCode": 0}],
+        webui_info={
+            "model_name": "MU3356",
+            "webui_host": "http://192.168.0.1:8080",
+            "webui_host_source": "vid_19d2_gateway",
+            "webui_usb_correlated": True,
+        },
+    )
+    assert parsed_stock["stock_pnp_ids"] == [r"USB\VID_19D2&PID_0246&MI_00\ZTE1"]
+
+    seen_cmds: list[list[str]] = []
+
+    def _stock_spy(sub: list[str]) -> tuple[int, str]:
+        seen_cmds.append(sub)
+        if sub[0] == "isolate":
+            return 0, json.dumps({
+                "isolated": [{"name": "EthStock", "ip": "192.168.0.12"}],
+                "readback": [{"name": "EthStock", "query_ok": True, "ip_ok": True, "dhcp": "Disabled", "metric": 5000, "ipv6_enabled": False, "dns_count": 0, "register_dns": False}],
+                "target_default_routes": [],
+                "query_errors": [],
+            })
+        return 0, json.dumps({
+            "query_errors": [],
+            "audit_incomplete": False,
+            "usb_default_route_leak": False,
+            "rndis_adapters": [{"PnpDeviceID": r"USB\VID_19D2&PID_0246&MI_00\ZTE1", "Status": "Up"}],
+        })
+
+    r_ok_target = repair_usb_network_via_worker(run_host_net_fn=_stock_spy, usb_state=parsed_stock)
+    assert r_ok_target["ok"] is True
+    assert "--zte-android-only" in seen_cmds[0] and "--target-pnp-id" in seen_cmds[0]
+    assert "--zte-android-only" in seen_cmds[1] and "--target-pnp-id" in seen_cmds[1]
+
+    # 2. Wire real kit.run_offline_plan output structure into GUI _format_slot_preview_note (operations live in parsed['flash'], not parsed['build'])
+    work_dsp = tmp_path / "gui_real_plan"
+    bdir_dsp = work_dsp / "backup"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_dsp)
+    (bdir_dsp / "l_agdsp_b").write_bytes(b"\x5a" * (1 << 20))
+    xml_l = (bdir_dsp / "partition_list.xml").read_text(encoding="utf-8").splitlines()
+    (bdir_dsp / "partition_list.xml").write_text("\n".join(xml_l[:-1] + ['  <Partition id="l_agdsp_b" size="1"/>', xml_l[-1]]), encoding="utf-8")
+    (bdir_dsp / "SHA256SUMS.txt").write_text(
+        "\n".join(
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
+            for f in sorted(bdir_dsp.iterdir())
+            if f.is_file() and f.name not in ("SHA256SUMS.txt", "verification_report.json")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _Args:
+        profile = "2-dual-stock-openwrt"
+        work_dir = work_dsp
+        backup_dir = None
+        tools_dir = synthetic_env["tools_dir"]
+        cache_dir = tmp_path / "cache"
+        adb_pubkey = synthetic_env["adb_pubkey"]
+        usb_mode = None
+
+    with patch("kit.fetch_and_extract", return_value={"status": "ok"}):
+        parsed_real = run_offline_plan(_Args())
+    assert "operations" not in parsed_real["build"]
+    assert any(o["partition"] == "l_agdsp_b" for o in parsed_real["flash"]["operations"])
+    gui_note = _format_slot_preview_note(
+        "2-dual-stock-openwrt",
+        parsed_real["build"]["android_slot"],
+        parsed_real["build"]["openwrt_slot"],
+        parsed_real["flash"],
+    )
+    assert "l_agdsp_b" in gui_note and "全零清空" in gui_note
+
+    # Verify flasher_app.py calls _format_slot_preview_note(..., fl), NOT bld
+    flasher_src = (Path(__file__).resolve().parents[1] / "gui" / "flasher_app.py").read_text(encoding="utf-8")
+    assert "_format_slot_preview_note(prof, android_slot, openwrt_slot, fl)" in flasher_src
+
+    # 3. Isolated tmp_path release-gate verification (missing, valid, corrupted) independent of repo checkout dist/
+    raw_man = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    syn_man_p = tmp_path / "release-manifest.json"
+    syn_packs: dict[str, dict] = {}
+    dist_ok = tmp_path / "dist_ok"
+    rel_ok = dist_ok / f"release-{raw_man['release_tag']}"
+    rel_ok.mkdir(parents=True)
+    for k, meta in raw_man["packs"].items():
+        payload = f"synthetic-pack-{k}".encode("utf-8")
+        arc = rel_ok / meta["filename"]
+        arc.write_bytes(payload)
+        syn_packs[k] = {**meta, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    syn_man_p.write_text(json.dumps({**raw_man, "packs": syn_packs}), encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="F50PRO_REQUIRE_DIST_RELEASE=1"):
+        test_sanitization.verify_release_manifest_against_dir(syn_man_p, tmp_path / "dist_missing", require_dist=True)
+    test_sanitization.verify_release_manifest_against_dir(syn_man_p, dist_ok, require_dist=True)
+    (rel_ok / syn_packs["openwrt_base"]["filename"]).write_bytes(b"corrupted")
+    with pytest.raises(AssertionError, match="byte count mismatch"):
+        test_sanitization.verify_release_manifest_against_dir(syn_man_p, dist_ok, require_dist=True)
+
+    # 4. Extract & compile inline Python CI blocks from build-windows-gui.yml and verify list[dict] pack lookup logic
+    wf_lines = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "build-windows-gui.yml").read_text(encoding="utf-8").splitlines()
+    py_blocks: list[str] = []
+    idx = 0
+    while idx < len(wf_lines):
+        if 'python -c "' in wf_lines[idx]:
+            idx += 1
+            blk: list[str] = []
+            while idx < len(wf_lines) and wf_lines[idx].strip() != '"':
+                blk.append(wf_lines[idx])
+                idx += 1
+            py_blocks.append(textwrap.dedent("\n".join(blk)))
+        idx += 1
+    assert len(py_blocks) == 2
+    for src in py_blocks:
+        compile(src, "<build-windows-gui.yml>", "exec")
+    # Exercise real list_available_packs() return shape against the smoke block's exact lookup expression
+    packs_payload = {"release_tag": raw_man["release_tag"], "packs": list_available_packs(raw_man)}
+    by_pack = {row["pack"]: row for row in packs_payload["packs"]}
+    assert len(by_pack) == len(raw_man["packs"])
+    for k, m in raw_man["packs"].items():
+        assert by_pack[k]["sha256"] == m["sha256"] and by_pack[k]["bytes"] == m["bytes"]
+
+
+def test_v124_round3_stock_rndis_correlation_and_preflight_audit(tmp_path: Path) -> None:
+    """Round-3 USB safety: uncorrelated/ambiguous stock WebUI refuses repair, custom subnet IP derived via urllib.parse, and kit preflight audits VID_19D2."""
+    from unittest.mock import patch
+
+    import kit
+    from gui import diagnostics as diag
+
+    called: list[list[str]] = []
+
+    def _forbid_worker(cmd: list[str]) -> tuple[int, str]:
+        called.append(cmd)
+        return 0, "{}"
+
+    # 1. Default fallback & uncorrelated explicit WebUI & multi-adapter ambiguity MUST fail closed with 0 worker calls
+    for bad_state in (
+        {
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_host": "http://192.168.0.1:8080",
+            "webui_host_source": "default_fallback",
+            "webui_usb_correlated": False,
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
+        {
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_host": "http://192.168.8.1:8080",
+            "webui_host_source": "explicit",
+            "webui_usb_correlated": False,
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
+        {
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_host": "http://192.168.0.1:8080",
+            "webui_host_source": "vid_19d2_gateway",
+            "webui_usb_correlated": True,
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1", r"USB\VID_19D2&PID_0246&MI_00\2"],
+            "issues": [],
+        },
+    ):
+        res_bad = diag.repair_usb_network_via_worker(run_host_net_fn=_forbid_worker, usb_state=bad_state)
+        assert res_bad["ok"] is False
+    assert called == []
+
+    # 2. Mismatched PnP ID in audit rndis_adapters or ambiguous=True is rejected
+    def _mismatch_audit_worker(sub: list[str]) -> tuple[int, str]:
+        if sub[0] == "isolate":
+            return 0, json.dumps({
+                "isolated": [{"name": "EthA", "pnp_id": r"USB\VID_19D2&PID_0246&MI_00\1", "ip": "192.168.8.12"}],
+                "readback": [{"query_ok": True, "ip_ok": True, "dhcp": "Disabled", "metric": 5000, "ipv6_enabled": False, "dns_count": 0, "register_dns": False}],
+                "target_default_routes": [],
+                "query_errors": [],
+            })
+        return 0, json.dumps({
+            "query_errors": [],
+            "audit_incomplete": False,
+            "usb_default_route_leak": False,
+            "rndis_adapters": [{"Name": "EthOther", "PnpDeviceID": r"USB\VID_19D2&PID_0246&MI_00\OTHER", "Status": "Up"}],
+        })
+
+    res_mis_aud = diag.repair_usb_network_via_worker(
+        run_host_net_fn=_mismatch_audit_worker,
+        usb_state={
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_host": "http://192.168.8.1:8080",
+            "webui_host_source": "vid_19d2_gateway",
+            "webui_usb_correlated": True,
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\1"],
+            "issues": [],
+        },
+    )
+    assert res_mis_aud["ok"] is False
+
+    # 3. probe_zte_webui_identity sets webui_usb_correlated from VID_19D2 lookup & _derive_stock_mgmt_static_ip handles URLs
+    assert diag._derive_stock_mgmt_static_ip("http://192.168.8.1:8080") == "192.168.8.12"
+    with (
+        patch.object(
+            diag,
+            "_import_brom_webui_helpers",
+            return_value=(
+                lambda **_k: {"found": False},
+                lambda h: h,
+                lambda url, **_k: {"model_name": "MU3356"},
+                lambda **_k: "192.168.8.1",
+                lambda *_a, **_k: True,
+                lambda h: [f"http://{h}:8080"],
+            ),
+        ),
+        patch("brom_backup._lookup_vid19d2_adapter_for_ip", return_value=None),
+    ):
+        uncorr = diag.probe_zte_webui_identity("192.168.8.1")
+    assert uncorr is not None and uncorr["webui_usb_correlated"] is False
+    with (
+        patch.object(
+            diag,
+            "_import_brom_webui_helpers",
+            return_value=(
+                lambda **_k: {"found": False},
+                lambda h: h,
+                lambda url, **_k: {"model_name": "MU3356"},
+                lambda **_k: "192.168.8.1",
+                lambda *_a, **_k: True,
+                lambda h: [f"http://{h}:8080"],
+            ),
+        ),
+        patch(
+            "brom_backup._lookup_vid19d2_adapter_for_ip",
+            return_value={"adapter_name": "EthZTE", "adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8", "source_ip": "192.168.8.50"},
+        ),
+    ):
+        corr = diag.probe_zte_webui_identity("192.168.8.1")
+    assert corr is not None and corr["webui_usb_correlated"] is True and corr["stock_adapter_name"] == "EthZTE"
+
+    # 4. kit.run_preflight audits with include_zte_android=True
+    with patch("kit.audit_default_routes", return_value={"usb_default_route_leak": False}) as mock_aud:
+        rep_pf = kit.run_preflight(tools_dir=tmp_path / "tools_pf")
+    mock_aud.assert_called_once_with(include_zte_android=True)
+    assert rep_pf["host_routes"]["usb_default_route_leak"] is False
+
+
+def test_v124_round4_vid19d2_enum_incomplete_and_source_ip_guard() -> None:
+    """Round-4 P2 fix: _lookup_vid19d2_adapter_for_ip fails closed when enum_incomplete=True and probe_zte_webui_identity requires source_ip bind."""
+    from unittest.mock import patch
+
+    import brom_backup as bb
+    from gui import diagnostics as diag
+
+    partial_rec = [{
+        "adapter_id": "1",
+        "gateway_ip": "192.168.8.1",
+        "local_ip": "192.168.8.50",
+        "networks": [],
+        "adapter_name": "EthZTE",
+        "adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8",
+    }]
+    with patch.object(bb, "_discover_zte_adapter_records_ex", return_value=(partial_rec, True)):
+        assert bb._lookup_vid19d2_adapter_for_ip("192.168.8.1") is None
+
+    with (
+        patch.object(
+            diag,
+            "_import_brom_webui_helpers",
+            return_value=(
+                lambda **_k: {"found": False},
+                lambda h: h,
+                lambda url, **_k: {"model_name": "MU3356"},
+                lambda **_k: "192.168.8.1",
+                lambda *_a, **_k: True,
+                lambda h: [f"http://{h}:8080"],
+            ),
+        ),
+        patch(
+            "brom_backup._lookup_vid19d2_adapter_for_ip",
+            return_value={"adapter_name": "EthZTE", "adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8", "source_ip": None},
+        ),
+    ):
+        no_src_ip = diag.probe_zte_webui_identity("192.168.8.1")
+    assert no_src_ip is not None and no_src_ip["webui_usb_correlated"] is False
+
+
+def test_v124_round5_usb_correlation_end_to_end_fail_closed() -> None:
+    """Round-5 P1/P2 fix: unbound probe_zte_webui_identity must omit adapter fields and downstream MUST honor explicit webui_usb_correlated=False."""
+    from unittest.mock import patch
+
+    from gui import diagnostics as diag
+
+    called: list[list[str]] = []
+
+    def _forbid_worker(cmd: list[str]) -> tuple[int, str]:
+        called.append(cmd)
+        return 0, "{}"
+
+    # 1. Explicit probe with source_ip=None -> omits stock_adapter_* -> parse_pnp_usb_devices -> repair_usb_network_via_worker refuses (0 calls)
+    with (
+        patch.object(
+            diag,
+            "_import_brom_webui_helpers",
+            return_value=(
+                lambda **_k: {"found": False},
+                lambda h: h,
+                lambda url, **_k: {"model_name": "MU3356"},
+                lambda **_k: "192.168.8.1",
+                lambda *_a, **_k: True,
+                lambda h: [f"http://{h}:8080"],
+            ),
+        ),
+        patch(
+            "brom_backup._lookup_vid19d2_adapter_for_ip",
+            return_value={"adapter_name": "EthZTE", "adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8", "source_ip": None},
+        ),
+    ):
+        no_src = diag.probe_zte_webui_identity("192.168.8.1")
+    assert no_src is not None
+    assert no_src["webui_usb_correlated"] is False
+    assert "stock_adapter_name" not in no_src and "stock_adapter_pnp_id" not in no_src
+
+    devs = [{"PNPDeviceID": r"USB\VID_19D2&PID_0246&MI_00\ZTE8", "Name": "Remote NDIS", "Service": "usbrndis6", "ConfigManagerErrorCode": 0}]
+    parsed_no_src = diag.parse_pnp_usb_devices(devs, webui_info=no_src)
+    assert parsed_no_src["state"] == "stock_android"
+    assert parsed_no_src["webui_usb_correlated"] is False
+    assert parsed_no_src["stock_adapter_name"] == "" and parsed_no_src["stock_adapter_pnp_id"] == ""
+    rep_no_src = diag.repair_usb_network_via_worker(run_host_net_fn=_forbid_worker, usb_state=parsed_no_src)
+    assert rep_no_src["ok"] is False and called == []
+
+    # 2. Even if adapter fields or vid_19d2_gateway source are present alongside webui_usb_correlated=False (or missing flag), downstream fails closed
+    for flag_patch in ({"webui_usb_correlated": False}, {}):
+        spoofed_web = {
+            "model_name": "MU3356",
+            "webui_host": "http://192.168.8.1:8080",
+            "webui_host_source": "vid_19d2_gateway",
+            "stock_adapter_name": "EthZTE",
+            "stock_adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8",
+            **flag_patch,
+        }
+        parsed_spoof = diag.parse_pnp_usb_devices(devs, webui_info=spoofed_web)
+        assert parsed_spoof["webui_usb_correlated"] is False
+        assert parsed_spoof["stock_adapter_name"] == "" and parsed_spoof["stock_adapter_pnp_id"] == ""
+
+        direct_spoof_state = {
+            "state": "stock_android",
+            "webui_info": {"model_name": "MU3356"},
+            "webui_host": "http://192.168.8.1:8080",
+            "webui_host_source": "vid_19d2_gateway",
+            "stock_adapter_name": "EthZTE",
+            "stock_adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE8",
+            "stock_pnp_ids": [r"USB\VID_19D2&PID_0246&MI_00\ZTE8"],
+            "issues": [],
+            **flag_patch,
+        }
+        rep_spoof = diag.repair_usb_network_via_worker(run_host_net_fn=_forbid_worker, usb_state=direct_spoof_state)
+        assert rep_spoof["ok"] is False and called == []
+
+    # 3. Auto branch also requires non-empty source_ip alongside vid_19d2_* before correlating or exposing adapter identity
+    for src_ip, expect_ok in ((None, False), ("192.168.0.50", True)):
+        with patch.object(
+            diag,
+            "_import_brom_webui_helpers",
+            return_value=(
+                lambda **_k: {
+                    "found": True,
+                    "host": "http://192.168.0.1:8080",
+                    "source": "vid_19d2_gateway",
+                    "source_ip": src_ip,
+                    "adapter_name": "EthZTE",
+                    "adapter_pnp_id": r"USB\VID_19D2&PID_0246\ZTE0",
+                    "probe_info": {"model_name": "MU3356"},
+                },
+                lambda h: h,
+                lambda url, **_k: {"model_name": "MU3356"},
+                lambda **_k: "192.168.0.1",
+                lambda *_a, **_k: True,
+                lambda h: [f"http://{h}:8080"],
+            ),
+        ):
+            auto_res = diag.probe_zte_webui_identity("auto")
+        assert auto_res is not None
+        assert auto_res["webui_usb_correlated"] is expect_ok
+        if expect_ok:
+            assert auto_res["stock_adapter_name"] == "EthZTE"
+            assert auto_res["stock_adapter_pnp_id"] == r"USB\VID_19D2&PID_0246\ZTE0"
+        else:
+            assert "stock_adapter_name" not in auto_res and "stock_adapter_pnp_id" not in auto_res

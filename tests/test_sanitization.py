@@ -130,14 +130,36 @@ def test_openclash_template_is_clean() -> None:
     assert not re.search(r"(?<![a-z-])(?:server|password|uuid|private-key|sni):", tpl, re.I)
 
 
-def test_release_manifest_matches_local_dist_when_present() -> None:
-    """Verify release-manifest.json sizes and SHA-256 digests match dist/release-v1.1.0 if built locally."""
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    dist_dir = REPO_ROOT / "dist" / f"release-{manifest['release_tag']}"
+def verify_release_manifest_against_dir(
+    manifest_path: Path,
+    dist_root: Path,
+    *,
+    require_dist: bool = False,
+) -> dict[str, object]:
+    """Validate release manifest schema/digests and enforce archive bytes/hashes in dist_root/release-<tag>."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    packs = manifest.get("packs") or {}
+    assert len(packs) >= 5
+    for key, meta in packs.items():
+        assert isinstance(meta.get("bytes"), int) and meta["bytes"] > 0, f"{key} invalid byte size"
+        assert re.fullmatch(r"[0-9a-f]{64}", str(meta.get("sha256") or "")), f"{key} invalid sha256"
+        assert str(meta.get("filename") or "").endswith((".tar.gz", ".tar.xz", ".zip")), f"{key} invalid filename"
+    dist_dir = dist_root / f"release-{manifest['release_tag']}"
     if not dist_dir.is_dir():
-        return
-    for key, meta in manifest["packs"].items():
+        assert not require_dist, f"F50PRO_REQUIRE_DIST_RELEASE=1 set but missing {dist_dir}"
+        return manifest
+    for key, meta in packs.items():
         arc = dist_dir / meta["filename"]
         assert arc.is_file(), f"Missing release pack {arc}"
         assert arc.stat().st_size == meta["bytes"], f"{key} byte count mismatch"
         assert sha256_file(arc) == meta["sha256"], f"{key} SHA-256 mismatch"
+    return manifest
+
+
+def test_release_manifest_matches_local_dist_when_present() -> None:
+    """Always validate manifest schema/digests, and enforce archive bytes whenever dist/release-<tag> exists or required."""
+    verify_release_manifest_against_dir(
+        MANIFEST_PATH,
+        REPO_ROOT / "dist",
+        require_dist=(os.environ.get("F50PRO_REQUIRE_DIST_RELEASE") == "1"),
+    )

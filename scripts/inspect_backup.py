@@ -16,6 +16,7 @@ from common import (
     align_up,
     build_backup_identity_record,
     decompress_lz4_legacy,
+    file_has_nonzero_bytes,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
@@ -244,17 +245,7 @@ def inspect_boot_banner(boot_bytes: bytes) -> dict[str, Any]:
     }
 
 
-def _file_has_nonzero_bytes(path: Path) -> bool:
-    """Stream-scan an entire partition dump, returning True as soon as any non-zero byte appears."""
-    zero_blk = b"\x00" * 262144
-    with path.open("rb") as fh:
-        while chunk := fh.read(262144):
-            if len(chunk) == len(zero_blk):
-                if chunk != zero_blk:
-                    return True
-            elif any(chunk):
-                return True
-    return False
+_file_has_nonzero_bytes = file_has_nonzero_bytes
 
 
 def _probe_slot_os(backup_dir: Path, slot: str) -> dict[str, Any]:
@@ -367,6 +358,7 @@ def inspect_backup_dir(
         android_slot=android_slot,
     )
 
+    ow_present = bool(opp_probe.get("is_openwrt_kernel"))
     report = {
         "device_family": "ZTE F50 Pro (MU3356 / UMS9632)",
         "supported": True,
@@ -374,11 +366,9 @@ def inspect_backup_dir(
         "openwrt_slot": openwrt_slot,
         "active_slot_from_misc": raw_suffix,
         "non_fresh_state": {
-            "openwrt_already_present": bool(
-                opp_probe.get("is_openwrt_kernel")
-                or (opp_probe.get("ib_ok") and (opp_probe.get("ib_info") or {}).get("entry_count") == 0)
-            ),
-            "openwrt_active_in_misc": raw_suffix == f"_{openwrt_slot}",
+            "openwrt_already_present": ow_present,
+            "openwrt_active_in_misc": bool(raw_suffix == f"_{openwrt_slot}" and ow_present),
+            "unexpected_opposite_slot_active": bool(raw_suffix == f"_{openwrt_slot}" and not ow_present),
             "trustos_already_patched": bool(tos_info.get("already_patched")),
             "trustos_already_sml_wrapped": bool(tos_info.get("already_sml_wrapped")),
             "init_boot_already_magisk": bool(ib_info.get("already_magisk")),

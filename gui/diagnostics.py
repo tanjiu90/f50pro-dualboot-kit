@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -924,8 +925,46 @@ def discover_stock_webui_host(*, timeout: float = 1.2) -> dict[str, Any]:
     }
 
 
+def _extract_host_ip(host_or_url: str) -> str:
+    raw = str(host_or_url or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        return str(parsed.hostname or "").strip()
+    if "/" in raw or ":" in raw:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        if parsed.hostname:
+            return str(parsed.hostname).strip()
+    return raw
+
+
+def _lookup_stock_usb_adapter_for_url(cand_url: str) -> dict[str, Any] | None:
+    host_ip = _extract_host_ip(cand_url)
+    if not host_ip:
+        return None
+    _import_brom_webui_helpers()
+    import brom_backup
+
+    lookup_fn = getattr(brom_backup, "_lookup_vid19d2_adapter_for_ip", None)
+    if not callable(lookup_fn):
+        return None
+    try:
+        res = lookup_fn(host_ip, timeout_sec=1.5)
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+def _is_webui_usb_correlated(info: dict[str, Any] | None) -> bool:
+    """Strict fail-closed USB-WebUI correlation check: only an explicit boolean True is trusted."""
+    return isinstance(info, dict) and info.get("webui_usb_correlated") is True
+
+
 def probe_zte_webui_identity(host: str = "auto", *, timeout: float = 1.8) -> dict[str, Any] | None:
     """Read-only probe of stock ZTE WebUI identity (auto-discovers custom LAN IP; keeps non-MU3356 visible to guard)."""
+    import inspect
+
     discover_fn, normalize_fn, probe_fn, _, _, explicit_urls_fn = _import_brom_webui_helpers()
     try:
         norm = normalize_fn(host)
@@ -939,15 +978,47 @@ def probe_zte_webui_identity(host: str = "auto", *, timeout: float = 1.8) -> dic
         safe = _sanitize_webui_identity(disc.get("probe_info"))
         if safe is None:
             return None
+        src = str(disc.get("source") or "default_fallback")
         safe["webui_host"] = str(disc["host"])
-        safe["webui_host_source"] = str(disc.get("source") or "default_fallback")
+        safe["webui_host_source"] = src
+        correlated = bool(src in ("vid_19d2_gateway", "vid_19d2_subnet") and disc.get("source_ip"))
+        safe["webui_usb_correlated"] = correlated
+        if correlated:
+            if disc.get("adapter_name"):
+                safe["stock_adapter_name"] = str(disc["adapter_name"])
+            if disc.get("adapter_pnp_id"):
+                safe["stock_adapter_pnp_id"] = str(disc["adapter_pnp_id"])
         return safe
+    try:
+        sig_params = inspect.signature(probe_fn).parameters
+        accepts_source_ip = ("source_ip" in sig_params) or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_source_ip = False
     for cand_url in explicit_urls_fn(host):
-        data = probe_fn(cand_url, timeout=timeout, require_mu3356=False)
+        meta = _lookup_stock_usb_adapter_for_url(cand_url)
+        kwargs: dict[str, Any] = {"timeout": timeout, "require_mu3356": False}
+        bound_source_ip = False
+        if meta and meta.get("source_ip") and accepts_source_ip:
+            kwargs["source_ip"] = str(meta["source_ip"])
+            bound_source_ip = True
+        data = probe_fn(cand_url, **kwargs)
         safe = _sanitize_webui_identity(data)
         if safe is not None:
             safe["webui_host"] = cand_url
             safe["webui_host_source"] = "explicit"
+            correlated = bool(
+                bound_source_ip
+                and meta
+                and (meta.get("adapter_pnp_id") or meta.get("adapter_name") or meta.get("source_ip"))
+            )
+            safe["webui_usb_correlated"] = correlated
+            if correlated and meta:
+                if meta.get("adapter_name"):
+                    safe["stock_adapter_name"] = str(meta["adapter_name"])
+                if meta.get("adapter_pnp_id"):
+                    safe["stock_adapter_pnp_id"] = str(meta["adapter_pnp_id"])
             return safe
     return None
 
@@ -1143,6 +1214,9 @@ def parse_pnp_usb_devices(
         safe_web = _sanitize_webui_identity(webui_info)
         detected_host = str((webui_info or {}).get("webui_host") or "")
         detected_src = str((webui_info or {}).get("webui_host_source") or "")
+        webui_usb_correlated = bool(safe_web) and _is_webui_usb_correlated(webui_info)
+        stock_adapter_name = str((webui_info or {}).get("stock_adapter_name") or "") if webui_usb_correlated else ""
+        stock_adapter_pnp_id = str((webui_info or {}).get("stock_adapter_pnp_id") or "") if webui_usb_correlated else ""
         model = str((safe_web or {}).get("model_name") or "")
         ver = str((safe_web or {}).get("cr_version") or "")
         if model and model.upper() != "MU3356":
@@ -1175,6 +1249,10 @@ def parse_pnp_usb_devices(
             "webui_info": safe_web,
             "webui_host": detected_host,
             "webui_host_source": detected_src,
+            "webui_usb_correlated": webui_usb_correlated,
+            "stock_adapter_name": stock_adapter_name,
+            "stock_adapter_pnp_id": stock_adapter_pnp_id,
+            "stock_pnp_ids": sorted({d["pnp_upper"] for d in stock_devs if d.get("pnp_upper")}),
             "device_count": len(stock_devs),
             "error_codes": sorted({d["error_code"] for d in stock_devs if d["error_code"] != 0}),
             "issues": issues,
@@ -1289,6 +1367,37 @@ def _probe_openwrt_mgmt_port(host: str = "192.168.77.1", timeout: float = 1.2) -
     return False
 
 
+def _isolation_readback_ok(iso_json: dict[str, Any]) -> bool:
+    readback = iso_json.get("readback")
+    return (
+        isinstance(readback, list)
+        and len(readback) >= 1
+        and all(
+            isinstance(rb, dict)
+            and (rb.get("query_ok") is not False)
+            and bool(rb.get("ip_ok"))
+            and str(rb.get("dhcp") or "").lower() == "disabled"
+            and int(rb.get("metric") or 0) == 5000
+            and (rb.get("ipv6_enabled") is False)
+            and int(rb.get("dns_count") or 0) == 0
+            and (rb.get("register_dns") is False)
+            for rb in readback
+        )
+    )
+
+
+def _derive_stock_mgmt_static_ip(used_host: str) -> str:
+    import ipaddress
+
+    try:
+        addr = ipaddress.IPv4Address(_extract_host_ip(used_host))
+        octets = addr.packed
+        host_oct = 12 if octets[3] != 12 else 13
+        return f"{octets[0]}.{octets[1]}.{octets[2]}.{host_oct}"
+    except Exception:
+        return "192.168.0.12"
+
+
 def repair_usb_network_via_worker(
     *,
     run_host_net_fn: Callable[[list[str]], tuple[int, str]],
@@ -1321,40 +1430,99 @@ def repair_usb_network_via_worker(
     if state == "stock_android":
         has_err = any(i.get("code") == "STOCK_RNDIS_DRIVER_ERROR" for i in (cur.get("issues") or []))
         web = cur.get("webui_info") or {}
-        used_host = str(cur.get("webui_host") or (webui_host if webui_host != "auto" else "原厂管理后台"))
+        used_host = str(cur.get("webui_host") or (webui_host if webui_host != "auto" else "192.168.0.1"))
         model_ok = str(web.get("model_name") or "").upper() == "MU3356"
-        rc_aud, out_aud = run_host_net_fn(["audit", "--include-zte-android"])
+        usb_correlated = _is_webui_usb_correlated(cur)
+        stock_iface_name = str(cur.get("stock_adapter_name") or "").strip() if usb_correlated else ""
+        stock_adapter_pnp = str(cur.get("stock_adapter_pnp_id") or "").strip() if usb_correlated else ""
+        stock_pnp_ids = [str(p).strip() for p in (cur.get("stock_pnp_ids") or []) if str(p).strip()]
+        target_pnp = stock_adapter_pnp or (stock_pnp_ids[0] if len(stock_pnp_ids) == 1 else "")
+        single_target_resolved = bool(stock_iface_name or target_pnp)
+        if has_err or not model_ok or not usb_correlated or not single_target_resolved:
+            return {
+                "ok": False,
+                "mode": "stock_android",
+                "webui_host": used_host,
+                "isolated_count": 0,
+                "correlated_stock_adapters": 0,
+                "notes": notes,
+                "error": (
+                    f"原厂 19D2:0246 网卡驱动异常、未通过 USB 路由关联确认唯一原厂网卡，或 {used_host} 后台（MU3356）身份未确认，已停止修改网卡配置。"
+                    "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，并确保仅连接一台目标 F50 Pro。"
+                ),
+            }
+        stock_ip = _derive_stock_mgmt_static_ip(used_host)
+        iso_cmd = ["isolate", "--mode", "management", "--zte-android-only", "--ip", stock_ip]
+        aud_cmd = ["audit", "--zte-android-only"]
+        if stock_iface_name:
+            iso_cmd += ["--target-iface", stock_iface_name]
+            aud_cmd += ["--target-iface", stock_iface_name]
+        if target_pnp:
+            iso_cmd += ["--target-pnp-id", target_pnp]
+            aud_cmd += ["--target-pnp-id", target_pnp]
+        if snapshot_path is not None:
+            iso_cmd += ["--snapshot", str(snapshot_path)]
+        rc_iso, out_iso = run_host_net_fn(iso_cmd)
+        rc_aud, out_aud = run_host_net_fn(aud_cmd)
+        iso_json = extract_last_json_object(out_iso) or {}
         aud_json = extract_last_json_object(out_aud) or {}
+        isolated_list = iso_json.get("isolated")
+        iso_targets = len(isolated_list) if isinstance(isolated_list, list) else 0
+        iso_match = (
+            isinstance(isolated_list, list)
+            and iso_targets == 1
+            and all(
+                isinstance(item, dict)
+                and (not target_pnp or not item.get("pnp_id") or str(item.get("pnp_id") or "").upper() == target_pnp.upper())
+                and (not stock_iface_name or not item.get("name") or str(item.get("name") or "") == stock_iface_name)
+                for item in isolated_list
+            )
+        )
+        iso_ok = (
+            (rc_iso == 0)
+            and iso_match
+            and _isolation_readback_ok(iso_json)
+            and (not iso_json.get("target_default_routes"))
+            and (not iso_json.get("query_errors"))
+        )
         adapters = aud_json.get("rndis_adapters") or []
         stock_up = [
             a for a in adapters
             if isinstance(a, dict)
-            and "VID_19D2&PID_024" in str(a.get("PnpDeviceID") or "").upper()
-            and str(a.get("Status") or "").lower() == "up"
+            and "VID_19D2&PID_024" in str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper()
+            and str(a.get("Status") or a.get("status") or "").lower() == "up"
+            and (not target_pnp or str(a.get("PnpDeviceID") or a.get("pnp_id") or "").upper() == target_pnp.upper())
+            and (not stock_iface_name or str(a.get("Name") or a.get("name") or "") == stock_iface_name)
         ]
         aud_ok = (
             (rc_aud == 0)
             and (not aud_json.get("query_errors"))
             and (not aud_json.get("audit_incomplete"))
+            and (not bool(aud_json.get("ambiguous")))
+            and (not aud_json.get("target_iface_not_found"))
+            and (not aud_json.get("target_pnp_id_not_found"))
+            and (not bool(aud_json.get("usb_default_route_leak", True)))
             and (len(stock_up) >= 1)
         )
-        if not has_err and model_ok and aud_ok:
+        if iso_ok and aud_ok:
             return {
                 "ok": True,
                 "mode": "stock_android",
                 "webui_host": used_host,
+                "isolated_count": iso_targets,
                 "correlated_stock_adapters": len(stock_up),
                 "notes": notes,
-                "message": f"原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已关联在线且 {used_host} 后台与路由审计通过。",
+                "message": f"原厂 F50 Pro (MU3356 / 19D2:0246) RNDIS 网卡已隔离并关联在线（{stock_ip}/24 无默认网关/DNS/IPv6），{used_host} 后台与路由审计通过。",
             }
         return {
             "ok": False,
             "mode": "stock_android",
             "webui_host": used_host,
+            "isolated_count": iso_targets,
             "correlated_stock_adapters": len(stock_up),
             "notes": notes,
             "error": (
-                f"原厂 19D2:0246 网卡关联、{used_host} 后台（MU3356）或路由审计尚未全部就绪。"
+                f"原厂 19D2:0246 网卡防断网隔离、{used_host} 后台（MU3356）或路由审计尚未全部通过。"
                 "请更换主板后置 USB 口/数据线，或在「② 方案与密码设置」确认自定义原厂后台 IP，或在设备管理器中更新为「Microsoft -> 基于远程 NDIS 的 Internet 共享设备」。"
             ),
         }
@@ -1377,22 +1545,7 @@ def repair_usb_network_via_worker(
         iso_targets = len(isolated_list) if isinstance(isolated_list, list) else 0
         iso_target_routes = iso_json.get("target_default_routes")
         iso_qerrs = iso_json.get("query_errors") or []
-        readback = iso_json.get("readback")
-        readback_ok = (
-            isinstance(readback, list)
-            and len(readback) >= 1
-            and all(
-                isinstance(rb, dict)
-                and (rb.get("query_ok") is not False)
-                and bool(rb.get("ip_ok"))
-                and str(rb.get("dhcp") or "").lower() == "disabled"
-                and int(rb.get("metric") or 0) == 5000
-                and (rb.get("ipv6_enabled") is False)
-                and int(rb.get("dns_count") or 0) == 0
-                and (rb.get("register_dns") is False)
-                for rb in readback
-            )
-        )
+        readback_ok = _isolation_readback_ok(iso_json)
         leak = bool(aud_json.get("usb_default_route_leak", True))
         aud_incomplete = bool(aud_json.get("audit_incomplete", False))
         aud_qerrs = aud_json.get("query_errors") or []

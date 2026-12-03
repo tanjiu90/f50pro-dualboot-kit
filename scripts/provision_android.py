@@ -34,6 +34,8 @@ from common import (
     write_json,
 )
 from provision_openwrt import (
+    _commit_openwrt_next_boot_verified,
+    _extract_ssh_host_key,
     open_remote_fs,
     sftp_put_bytes,
     ssh_run,
@@ -41,6 +43,72 @@ from provision_openwrt import (
     verify_target_identity_with_runner,
     wait_for_openwrt_ssh,
 )
+
+
+def _normalize_ssh_pin(val: str | None) -> str | None:
+    if not val:
+        return None
+    cand = val.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", cand):
+        raise ValueError(f"Invalid --ssh-host-key-sha256 fingerprint: {val!r}")
+    return cand
+
+
+def _resolve_saved_openwrt_pin(
+    plan: dict[str, Any] | None,
+    *,
+    explicit_pin: str | None = None,
+    auth_context: AuthContext | None = None,
+    credentials_file: Path | None = None,
+) -> str | None:
+    norm = _normalize_ssh_pin(explicit_pin)
+    if norm:
+        return norm
+    if auth_context is not None and auth_context.ssh_host_key_sha256:
+        return _normalize_ssh_pin(auth_context.ssh_host_key_sha256)
+    cand_dirs: list[Path] = []
+    if credentials_file is not None:
+        if credentials_file.is_file():
+            try:
+                rec = read_json(credentials_file)
+                if isinstance(rec, dict) and rec.get("ssh_host_key_sha256"):
+                    return _normalize_ssh_pin(str(rec["ssh_host_key_sha256"]))
+            except Exception:
+                pass
+        cand_dirs.append(credentials_file.parent)
+    if isinstance(plan, dict) and plan.get("out_dir"):
+        cand_dirs.append(Path(str(plan["out_dir"])))
+    for d in cand_dirs:
+        for fn in ("openwrt-credentials.json", "openwrt-host-key.json"):
+            fp = d / fn
+            if fp.is_file():
+                try:
+                    rec = read_json(fp)
+                    if isinstance(rec, dict) and rec.get("ssh_host_key_sha256"):
+                        return _normalize_ssh_pin(str(rec["ssh_host_key_sha256"]))
+                except Exception:
+                    pass
+    return None
+
+
+def _persist_openwrt_host_key_pin(
+    plan: dict[str, Any] | None,
+    *,
+    host: str,
+    host_key: str | None,
+    credentials_file: Path | None = None,
+) -> None:
+    if not host_key:
+        return
+    pin = _normalize_ssh_pin(host_key)
+    out_raw = plan.get("out_dir") if isinstance(plan, dict) else None
+    target_dir = Path(str(out_raw)) if out_raw else (credentials_file.parent if credentials_file is not None else None)
+    if target_dir is None:
+        return
+    hk_path = target_dir / "openwrt-host-key.json"
+    if not hk_path.is_file():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        write_json(hk_path, {"host": host, "ssh_host_key_sha256": pin})
 
 
 def _adb(adb_exe: Path, args: list[str], *, serial: str | None = None, check: bool = True, timeout: float = 60.0) -> str:
@@ -130,6 +198,18 @@ def _verify_openwrt_target_identity(
     )
 
 
+def _parse_expected_stock_len(spec: dict[str, Any], default_len: int, part: str) -> int:
+    """Require expected_stock_first_bytes (when present) to be an exact int (rejecting bool/str/float)."""
+    raw = spec.get("expected_stock_first_bytes")
+    if raw is None:
+        return default_len
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"Plan expected_stock_first_bytes ({raw!r}) must be an exact int for {part}"
+        )
+    return raw
+
+
 def apply_slot_a_from_openwrt(
     plan: dict[str, Any],
     *,
@@ -141,6 +221,7 @@ def apply_slot_a_from_openwrt(
     confirm_weak_identity: bool = False,
     snapshot_path: Path | None = None,
     target_iface: str | None = None,
+    ssh_host_key_sha256: str | None = None,
 ) -> dict[str, Any]:
     """For Profile 3: verify backup, target identity & stock digests, stage both images, then write trustos_a + init_boot_a."""
     stage = plan.get("android_a_stage")
@@ -158,6 +239,7 @@ def apply_slot_a_from_openwrt(
     sums_path = bdir / "SHA256SUMS.txt"
     from brom_backup import verify_backup_dir
     from common import sha256_file
+    from flash_images import validate_plan_safety
 
     verify_backup_dir(
         bdir,
@@ -167,8 +249,9 @@ def apply_slot_a_from_openwrt(
     if sha256_file(sums_path) != expected_sums_sha:
         raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
 
-    # Phase 0 (offline pre-check): validate BOTH non-empty local artifacts before touching SSH or any device block.
-    android_slot = str(stage.get("android_slot") or plan.get("android_slot") or "a")
+    # Phase 0 (offline pre-check): validate BOTH non-empty local artifacts + full plan/Magisk provenance BEFORE SSH.
+    android_slot = str(stage.get("android_slot") or plan.get("android_slot") or "a").lower()
+    openwrt_slot = str(stage.get("openwrt_slot") or plan.get("openwrt_slot") or opposite_slot(android_slot)).lower()
     allowed_stage = allowed_openwrt_stage_ops(android_slot)
     stage_parts = (f"trustos_{android_slot}", f"init_boot_{android_slot}")
     staged_payloads: dict[str, tuple[dict[str, Any], bytes]] = {}
@@ -183,25 +266,61 @@ def apply_slot_a_from_openwrt(
             raise ValueError(f"Size mismatch on local {part} image: {len(payload)} != {spec['size_bytes']}")
         if sha256_bytes(payload) != spec["sha256"]:
             raise ValueError(f"Digest mismatch on local {part} image")
+        exp_stock_sha = str(spec.get("expected_stock_sha256") or "").strip().lower()
+        if not exp_stock_sha:
+            raise ValueError(f"Plan missing mandatory expected_stock_sha256 for {part}")
+        bak_part = bdir / part
+        if not bak_part.is_file():
+            raise ValueError(f"Backup missing expected stock preimage for {part}")
+        bak_raw = bak_part.read_bytes()
+        if len(bak_raw) == 0:
+            raise ValueError(f"Backup stock preimage for {part} is empty (0 bytes)")
+        stock_len = _parse_expected_stock_len(spec, len(bak_raw), part)
+        if stock_len != len(bak_raw):
+            raise ValueError(
+                f"Plan expected_stock_first_bytes ({stock_len}) must match full backup preimage length "
+                f"({len(bak_raw)}) for {part}"
+            )
+        if sha256_bytes(bak_raw) != exp_stock_sha:
+            raise ValueError(f"Plan expected_stock_sha256 mismatches verified backup for {part}")
         staged_payloads[part] = (spec, payload)
+
+    validate_plan_safety(plan)
 
     ctx = auth_context or resolve_auth_context(
         explicit_password=root_password,
         credentials_file=credentials_file,
         host=openwrt_host,
+        ssh_host_key_sha256=ssh_host_key_sha256,
     )
-    ssh = wait_for_openwrt_ssh(
-        ctx.host,
-        passwords=ctx.candidate_passwords(),
-        isolate_host=isolate_host,
-        target_iface=target_iface,
-        snapshot_path=snapshot_path,
-        expected_plan=plan,
-        confirm_weak_identity=confirm_weak_identity,
+    eff_pin = _resolve_saved_openwrt_pin(
+        plan,
+        explicit_pin=ssh_host_key_sha256,
+        auth_context=ctx,
+        credentials_file=credentials_file,
     )
+    wait_kw: dict[str, Any] = {
+        "passwords": ctx.candidate_passwords(),
+        "isolate_host": isolate_host,
+        "target_iface": target_iface,
+        "snapshot_path": snapshot_path,
+        "expected_plan": plan,
+        "confirm_weak_identity": confirm_weak_identity,
+    }
+    if eff_pin is not None:
+        wait_kw["pinned_host_key"] = eff_pin
+    ssh = wait_for_openwrt_ssh(ctx.host, **wait_kw)
+    observed_hk: str | None = None
     try:
-        # Phase 1: verify live hardware identity + target capacities + stock digests for BOTH partitions BEFORE any write.
+        # Phase 1: verify live hardware identity + target capacities + stock digests for BOTH partitions BEFORE any write or pin persistence.
         _verify_openwrt_target_identity(ssh, plan, confirm_weak_identity=confirm_weak_identity)
+        observed_hk = _extract_ssh_host_key(ssh) or eff_pin
+        _persist_openwrt_host_key_pin(
+            plan,
+            host=ctx.host,
+            host_key=observed_hk,
+            credentials_file=credentials_file,
+        )
 
         results: dict[str, Any] = {}
         to_write: list[tuple[str, dict[str, Any], bytes]] = []
@@ -231,7 +350,11 @@ def apply_slot_a_from_openwrt(
             exp_stock_sha = str(spec.get("expected_stock_sha256") or "").strip().lower()
             if not exp_stock_sha:
                 raise ValueError(f"Plan missing mandatory expected_stock_sha256 for {part}")
-            stock_len = int(spec.get("expected_stock_first_bytes") or spec["size_bytes"])
+            stock_len = _parse_expected_stock_len(spec, (bdir / part).stat().st_size, part)
+            if stock_len <= 0 or stock_len > live_cap:
+                raise ValueError(
+                    f"Plan expected_stock_first_bytes ({stock_len}) out of valid range (1..{live_cap}) for {part}"
+                )
             if stock_len == int(spec["size_bytes"]):
                 stock_cur_sha = cur_sha
             else:
@@ -272,8 +395,16 @@ def apply_slot_a_from_openwrt(
                 rm_targets = " ".join(f"/tmp/{p}.new.img" for p, _, _ in to_write)
                 ssh_run(ssh, f"rm -f {rm_targets}", check=False)
 
-        # Switch next boot cleanly to Android _a; fail loudly if mu300-next-boot fails before rebooting.
-        ssh_run(ssh, "/opt/mu300/bin/mu300-next-boot android && sync", check=True, timeout=20)
+        # Switch next boot cleanly to Android slot with preimage + readback verification before rebooting.
+        _commit_openwrt_next_boot_verified(
+            lambda c, t: ssh_run(ssh, c, check=False, timeout=t)[:2],
+            expected_ow_slot=openwrt_slot,
+            target="android",
+            plan_obj=plan,
+            context_label="OpenWrt->Android stage",
+        )
+        if observed_hk:
+            results["ssh_host_key_sha256"] = observed_hk
         ssh_run(ssh, "reboot", check=False, timeout=10)
     finally:
         ssh.close()
@@ -293,9 +424,16 @@ def provision_android(
     serial: str | None = None,
     target_iface: str | None = None,
     confirm_weak_identity: bool = False,
+    ssh_host_key_sha256: str | None = None,
+    expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Provision Magisk runtime, UFI-TOOLS, 5s return daemon (Profile 3), and verify cold reboot."""
-    plan = read_json(plan_path)
+    plan_raw = plan_path.read_bytes()
+    if expected_plan_sha256 and sha256_bytes(plan_raw) != expected_plan_sha256:
+        raise ValueError(
+            f"Approved flash_plan.json SHA-256 mismatch in provision_android: {sha256_bytes(plan_raw)} != {expected_plan_sha256}"
+        )
+    plan = json.loads(plan_raw.decode("utf-8"))
     profile_id = plan["profile"]
     if profile_id not in ("1-android-ufi", "3-dual-full"):
         raise ValueError(f"Profile {profile_id!r} does not permit Android provisioning")
@@ -311,7 +449,9 @@ def provision_android(
         if sha256_file(backup_path / "SHA256SUMS.txt") != expected_sums:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
     from build_images import verify_magisk_runtime
+    from flash_images import validate_plan_safety
 
+    validate_plan_safety(plan)
     manifest_path, entries = verify_magisk_runtime(plan)
     out_dir = Path(plan["out_dir"])
     android_slot = str(plan.get("android_slot") or "a").lower()
@@ -327,24 +467,47 @@ def provision_android(
     cred_path = credentials_file
     if cred_path is None and (out_dir / "openwrt-credentials.json").is_file():
         cred_path = out_dir / "openwrt-credentials.json"
+    eff_pin = _resolve_saved_openwrt_pin(
+        plan,
+        explicit_pin=ssh_host_key_sha256,
+        auth_context=auth_context,
+        credentials_file=cred_path,
+    )
     ctx = auth_context or resolve_auth_context(
         explicit_password=root_password,
         credentials_file=cred_path,
         host=openwrt_host,
+        ssh_host_key_sha256=eff_pin,
     )
+    if eff_pin is not None and ctx.ssh_host_key_sha256 is None:
+        cred_str = str(ctx.credentials_file or "").strip()
+        ctx = resolve_auth_context(
+            explicit_password=ctx.password,
+            credentials_file=Path(cred_str) if cred_str else None,
+            host=ctx.host,
+            username=ctx.username,
+            ssh_host_key_sha256=eff_pin,
+        )
 
     from_owrt_res = None
     dual_boot = profile_id == "3-dual-full"
+    if not dual_boot and (plan.get("non_fresh_detected") or {}).get("openwrt_active_in_misc"):
+        raise ValueError(
+            "Target backup indicates OpenWrt is currently active in misc BCAB; "
+            "Profile '1-android-ufi' cannot provision Android without a boot-selector transition."
+        )
     snap_path = out_dir / "host_network_snapshot.json"
     if dual_boot:
         from_owrt_res = apply_slot_a_from_openwrt(
             plan,
             openwrt_host=ctx.host,
             auth_context=ctx,
+            credentials_file=cred_path,
             isolate_host=isolate_host,
             confirm_weak_identity=confirm_weak_identity,
             snapshot_path=snap_path,
             target_iface=target_iface,
+            ssh_host_key_sha256=ctx.ssh_host_key_sha256,
         )
         time.sleep(8)
 
@@ -631,15 +794,26 @@ def provision_android(
             _su(adb_exe, "/system/bin/sh /data/adb/switch-to-openwrt.sh", serial=serial, check=False)
             switched_to_openwrt = True
             time.sleep(10)
-            ssh_b = wait_for_openwrt_ssh(
-                ctx.host,
-                passwords=ctx.candidate_passwords(),
-                isolate_host=isolate_host,
-                target_iface=target_iface,
-                snapshot_path=snap_path,
-                expected_plan=plan,
-                confirm_weak_identity=confirm_weak_identity,
+            ret_pin = _resolve_saved_openwrt_pin(
+                plan,
+                explicit_pin=(
+                    ssh_host_key_sha256
+                    or ((from_owrt_res or {}).get("ssh_host_key_sha256") if isinstance(from_owrt_res, dict) else None)
+                ),
+                auth_context=ctx,
+                credentials_file=cred_path,
             )
+            ret_wait_kw: dict[str, Any] = {
+                "passwords": ctx.candidate_passwords(),
+                "isolate_host": isolate_host,
+                "target_iface": target_iface,
+                "snapshot_path": snap_path,
+                "expected_plan": plan,
+                "confirm_weak_identity": confirm_weak_identity,
+            }
+            if ret_pin is not None:
+                ret_wait_kw["pinned_host_key"] = ret_pin
+            ssh_b = wait_for_openwrt_ssh(ctx.host, **ret_wait_kw)
             try:
                 verify_openwrt_target_identity(ssh_b, plan, confirm_weak_identity=confirm_weak_identity)
             finally:
@@ -680,8 +854,16 @@ def main() -> int:
     parser.add_argument("--stay-android", action="store_true")
     parser.add_argument("--serial")
     parser.add_argument("--target-iface")
+    parser.add_argument("--ssh-host-key-sha256")
+    parser.add_argument(
+        "--expected-plan-sha256",
+        required=True,
+        help="Require flash_plan.json SHA-256 to match an approved dry-run digest",
+    )
     args = parser.parse_args()
 
+    if not str(args.expected_plan_sha256).strip():
+        raise ValueError("--expected-plan-sha256 must not be empty")
     p = args.plan if args.plan.is_absolute() else (REPO_ROOT / args.plan)
     res = provision_android(
         plan_path=p,
@@ -693,6 +875,8 @@ def main() -> int:
         return_to_openwrt=not args.stay_android,
         serial=args.serial,
         target_iface=args.target_iface,
+        ssh_host_key_sha256=args.ssh_host_key_sha256,
+        expected_plan_sha256=args.expected_plan_sha256,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

@@ -124,6 +124,8 @@ def select_target_usb_adapters(
     target_iface: str | None = None,
     usb_topology: dict[str, Any] | None = None,
     include_zte_android: bool = False,
+    zte_android_only: bool = False,
+    target_pnp_id: str | None = None,
 ) -> dict[str, Any]:
     """Strictly select ONLY interfaces correlated to the target F50 Pro (rejecting generic phone RNDIS/USB docks)."""
     matched: list[dict[str, Any]] = []
@@ -144,11 +146,20 @@ def select_target_usb_adapters(
                 ignored.append({"candidate": name or bsd_dev, "reason": "not matching explicit target_iface"})
                 continue
 
-        is_f50_openwrt_vid = (vid == "1d6b" and pid == "0104") or ("VID_1D6B&PID_0104" in pnp_id.upper())
-        is_f50_zte_vid = include_zte_android and (vid == "19d2" or "VID_19D2" in pnp_id.upper())
+        if target_pnp_id:
+            if pnp_id.upper() != target_pnp_id.strip().upper():
+                ignored.append({"candidate": name or bsd_dev, "reason": "not matching explicit target_pnp_id"})
+                continue
+
+        is_f50_openwrt_vid = (not zte_android_only) and (
+            (vid == "1d6b" and pid == "0104") or ("VID_1D6B&PID_0104" in pnp_id.upper())
+        )
+        is_f50_zte_vid = (include_zte_android or zte_android_only) and (
+            (vid == "19d2" and pid.startswith("024")) or ("VID_19D2&PID_024" in pnp_id.upper())
+        )
         if not (is_f50_openwrt_vid or is_f50_zte_vid):
             # Explicitly refuse matching solely on broad strings like RNDIS / USB Ethernet / CDC NCM / usb0
-            ignored.append({"candidate": name or bsd_dev, "reason": "uncorrelated VID/PID (not F50 Pro 1d6b:0104)"})
+            ignored.append({"candidate": name or bsd_dev, "reason": "uncorrelated VID/PID (not expected F50 Pro USB ID)"})
             continue
 
         if usb_topology:
@@ -523,7 +534,9 @@ def _snapshot_windows_adapter(iface_name: str) -> dict[str, Any]:
         "$staticDns = if ($ns) { @($ns -split '[,\\s]+' | Where-Object { $_ }) } else { @() }; "
         "$v6 = (Get-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue).Enabled; "
         "$regDns = (Get-DnsClient -InterfaceIndex $ad.ifIndex -ErrorAction SilentlyContinue).RegisterThisConnectionsAddress; "
-        "@{ name = $ad.Name; ifIndex = $ad.ifIndex; pnp_id = $ad.PnpDeviceID; status = [string]$ad.Status; dhcp = ($ifv4.Dhcp -eq 'Enabled'); ips = $ips; gateways = $gws; dns = @($dns); static_dns = $staticDns; ipv6_enabled = $v6; register_dns = $regDns } | ConvertTo-Json -Depth 4 -Compress }"
+        "$autoMetric = if ($ifv4) { ($ifv4.AutomaticMetric -eq 'Enabled') } else { $true }; "
+        "$ifMetric = if ($ifv4) { [int]$ifv4.InterfaceMetric } else { $null }; "
+        "@{ name = $ad.Name; ifIndex = $ad.ifIndex; pnp_id = $ad.PnpDeviceID; status = [string]$ad.Status; dhcp = ($ifv4.Dhcp -eq 'Enabled'); automatic_metric = $autoMetric; interface_metric = $ifMetric; ips = $ips; gateways = $gws; dns = @($dns); static_dns = $staticDns; ipv6_enabled = $v6; register_dns = $regDns } | ConvertTo-Json -Depth 4 -Compress }"
     )
     return {"platform": "win64", **json.loads(raw)} if raw else {"platform": "win64", "name": iface_name}
 
@@ -543,7 +556,7 @@ def _save_initial_snapshot(
     if snapshot_path is None:
         return
     merged_entries: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
     created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     if snapshot_path.is_file():
         try:
@@ -553,16 +566,22 @@ def _save_initial_snapshot(
                 for item in existing["entries"]:
                     if isinstance(item, dict):
                         key = _snapshot_entry_key(item)
-                        if key not in seen_keys:
-                            seen_keys.add(key)
-                            merged_entries.append(item)
+                        if key not in by_key:
+                            rec = dict(item)
+                            by_key[key] = rec
+                            merged_entries.append(rec)
         except Exception:
             pass
     for item in new_entries:
         key = _snapshot_entry_key(item)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            merged_entries.append(item)
+        if key not in by_key:
+            rec = dict(item)
+            rec["applied_static_ip"] = applied_static_ip
+            by_key[key] = rec
+            merged_entries.append(rec)
+        else:
+            # Keep pre-isolation baseline settings intact, but track latest applied isolation IP.
+            by_key[key]["applied_static_ip"] = applied_static_ip
     write_json(
         snapshot_path,
         {
@@ -599,7 +618,7 @@ def restore_network_snapshot(
     snap = read_json(snapshot_path)
     results: list[dict[str, Any]] = []
     for entry in snap.get("entries", []):
-        applied_ip = snap.get("applied_static_ip", "192.168.77.12")
+        applied_ip = entry.get("applied_static_ip") or snap.get("applied_static_ip", "192.168.77.12")
         plat = entry.get("platform")
         ident = entry.get("name") or entry.get("iface") or entry.get("network_service")
         if target_names is not None and ident not in target_names:
@@ -615,6 +634,12 @@ def restore_network_snapshot(
             conn = entry.get("nm_connection", "")
             nm = entry.get("nm_state", {})
             if nmcli and conn and nm:
+                exp_method = nm.get("ipv4.method") or "auto"
+                exp_addrs = nm.get("ipv4.addresses", "")
+                exp_gw = nm.get("ipv4.gateway", "")
+                exp_never_default = nm.get("ipv4.never-default") or "no"
+                exp_ignore_auto_dns = nm.get("ipv4.ignore-auto-dns") or "no"
+                exp_ipv6_method = nm.get("ipv6.method") or "auto"
                 _run_priv_posix(
                     [
                         nmcli,
@@ -622,20 +647,80 @@ def restore_network_snapshot(
                         "mod",
                         conn,
                         "ipv4.method",
-                        nm.get("ipv4.method") or "auto",
+                        exp_method,
                         "ipv4.addresses",
-                        nm.get("ipv4.addresses", ""),
+                        exp_addrs,
                         "ipv4.gateway",
-                        nm.get("ipv4.gateway", ""),
+                        exp_gw,
                         "ipv4.never-default",
-                        nm.get("ipv4.never-default") or "no",
+                        exp_never_default,
                         "ipv4.ignore-auto-dns",
-                        nm.get("ipv4.ignore-auto-dns") or "no",
+                        exp_ignore_auto_dns,
                         "ipv6.method",
-                        nm.get("ipv6.method") or "auto",
+                        exp_ipv6_method,
                     ]
                 )
-                _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
+                r_reapply = _run_priv_posix([nmcli, "dev", "reapply", ifname], check=False)
+                if r_reapply.returncode != 0:
+                    r_up = _run_priv_posix([nmcli, "con", "up", conn], check=False)
+                    if r_up.returncode != 0:
+                        err_msg = (r_up.stderr or r_up.stdout or r_reapply.stderr or r_reapply.stdout).strip()
+                        raise RuntimeError(f"Failed applying restored NetworkManager settings on {ifname}: {err_msg}")
+                rb = _snapshot_linux_iface(ifname)
+                rb_nm = rb.get("nm_state") if isinstance(rb, dict) else None
+                if not isinstance(rb_nm, dict):
+                    raise RuntimeError(
+                        f"Linux NetworkManager restore readback missing nm_state on {ifname}: {rb!r}"
+                    )
+
+                def _nm_val_match(got: str | None, exp: str, *, empty_equiv: tuple[str, ...] = ("", "--")) -> bool:
+                    g = str(got or "").strip()
+                    e = str(exp or "").strip()
+                    if e in empty_equiv:
+                        return g in empty_equiv
+                    return g == e
+
+                exp_map = {
+                    "ipv4.method": (exp_method, ("",)),
+                    "ipv4.addresses": (exp_addrs, ("", "--")),
+                    "ipv4.gateway": (exp_gw, ("", "--")),
+                    "ipv4.never-default": (exp_never_default, ("", "--")),
+                    "ipv4.ignore-auto-dns": (exp_ignore_auto_dns, ("", "--")),
+                    "ipv6.method": (exp_ipv6_method, ("",)),
+                }
+                nm_mismatches = [
+                    f"{k}:expected={exp_v!r},got={rb_nm.get(k)!r}"
+                    for k, (exp_v, empty_ok) in exp_map.items()
+                    if (k in rb_nm or k in nm or k == "ipv4.method")
+                    and not _nm_val_match(rb_nm.get(k), exp_v, empty_equiv=empty_ok)
+                ]
+                rb_live_ips = [
+                    ai.get("local")
+                    for blk in (rb.get("ip_addr_json") or [])
+                    for ai in (blk.get("addr_info") or [])
+                    if ai.get("local") and ai.get("family") in (None, "inet")
+                ]
+                orig_live_ips = [
+                    ai.get("local")
+                    for blk in (entry.get("ip_addr_json") or [])
+                    for ai in (blk.get("addr_info") or [])
+                    if ai.get("local") and ai.get("family") in (None, "inet")
+                ]
+                if applied_ip and applied_ip not in orig_live_ips and applied_ip in rb_live_ips:
+                    nm_mismatches.append(f"stale_isolated_ip_still_active:{applied_ip}")
+                if exp_method == "manual":
+                    expected_static_ips = orig_live_ips or [
+                        addr.split("/", 1)[0].strip()
+                        for addr in exp_addrs.replace(";", ",").split(",")
+                        if addr.strip() and addr.strip() != "--"
+                    ]
+                    for exp_ip in expected_static_ips:
+                        if exp_ip not in rb_live_ips:
+                            nm_mismatches.append(f"live_ip_missing:{exp_ip}")
+                if nm_mismatches:
+                    raise RuntimeError(
+                        f"Linux NetworkManager restore readback mismatch on {ifname}: {nm_mismatches} (rb={rb!r})"
+                    )
                 results.append({"iface": ifname, "status": "restored_nmcli"})
             else:
                 _run_priv_posix(["ip", "addr", "flush", "dev", ifname], check=False)
@@ -705,6 +790,12 @@ def restore_network_snapshot(
             # For DHCP adapters, only apply explicit static_dns overrides (never pin DHCP-leased DNS as static).
             dns_to_set = orig_static_dns if was_dhcp else (orig_static_dns or orig_dns)
             orig_gws = [g for g in (entry.get("gateways") or []) if g and g != "0.0.0.0"]
+            auto_metric = entry.get("automatic_metric")
+            if_metric = entry.get("interface_metric")
+            if auto_metric is False and isinstance(if_metric, int) and if_metric > 0:
+                metric_args = f"-AutomaticMetric Disabled -InterfaceMetric {if_metric}"
+            else:
+                metric_args = "-AutomaticMetric Enabled"
 
             ps_lines = [
                 "$errs = @()",
@@ -719,7 +810,7 @@ def restore_network_snapshot(
                     "    Remove-ItemProperty -Path $reg -Name IPAddress,SubnetMask,DefaultGateway,NameServer -ErrorAction SilentlyContinue",
                     "  }",
                     "  Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -eq 'Manual' } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue",
-                    "  try { Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -Dhcp Enabled -AutomaticMetric Enabled -ErrorAction Stop } catch { $errs += $_.Exception.Message }",
+                    f"  try {{ Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -Dhcp Enabled {metric_args} -ErrorAction Stop }} catch {{ $errs += $_.Exception.Message }}",
                 ])
             else:
                 manual_ips = [x for x in orig_ips if x.get("IPAddress")]
@@ -733,6 +824,9 @@ def restore_network_snapshot(
                     ps_lines.append(
                         f"  try {{ New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress {ip_val} -PrefixLength {plen}{gw_arg} -Confirm:$false -ErrorAction Stop | Out-Null }} catch {{ $errs += $_.Exception.Message }}"
                     )
+                ps_lines.append(
+                    f"  try {{ Set-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -Dhcp Disabled {metric_args} -ErrorAction Stop }} catch {{ $errs += $_.Exception.Message }}"
+                )
             if dns_to_set:
                 dns_arr = ",".join(_ps_quote(d) for d in dns_to_set)
                 ps_lines.append(
@@ -754,6 +848,62 @@ def restore_network_snapshot(
                 ps_lines.append(
                     "  try { Enable-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction Stop } catch { $errs += $_.Exception.Message }"
                 )
+            expected_dhcp_str = "Enabled" if was_dhcp else "Disabled"
+            ps_lines.extend([
+                "  $rbIf = Get-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue",
+                f"  if (-not $rbIf -or $rbIf.Dhcp -ne '{expected_dhcp_str}') {{ $errs += ('readback_dhcp:' + ($rbIf.Dhcp)) }}",
+            ])
+            if auto_metric is False and isinstance(if_metric, int) and if_metric > 0:
+                ps_lines.append(
+                    f"  if (-not $rbIf -or $rbIf.AutomaticMetric -ne 'Disabled' -or [int]$rbIf.InterfaceMetric -ne {if_metric}) {{ $errs += ('readback_metric:' + $rbIf.AutomaticMetric + ':' + $rbIf.InterfaceMetric) }}"
+                )
+            elif auto_metric is True:
+                ps_lines.append(
+                    "  if (-not $rbIf -or $rbIf.AutomaticMetric -ne 'Enabled') { $errs += ('readback_auto_metric:' + $rbIf.AutomaticMetric) }"
+                )
+            expected_v6 = "$false" if v6_enabled is False else "$true"
+            ps_lines.extend([
+                "  $rbV6 = (Get-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue).Enabled",
+                f"  if ($rbV6 -ne {expected_v6}) {{ $errs += ('readback_v6:' + $rbV6) }}",
+                "  $rbReg = (Get-DnsClient -InterfaceIndex $ad.ifIndex -ErrorAction SilentlyContinue).RegisterThisConnectionsAddress",
+                f"  if ($rbReg -ne {reg_dns_ps}) {{ $errs += ('readback_regdns:' + $rbReg) }}",
+            ])
+            if not was_dhcp:
+                for ip_rec in manual_ips:
+                    ip_val = _ps_quote(ip_rec["IPAddress"])
+                    plen = int(ip_rec.get("PrefixLength") or 24)
+                    ps_lines.append(
+                        f"  $rbHas = @(Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.IPAddress -eq {ip_val} -and [int]$_.PrefixLength -eq {plen} }}).Count;"
+                        f"  if ($rbHas -lt 1) {{ $errs += ('readback_ip_missing:' + {ip_val} + '/' + {plen}) }}"
+                    )
+                ps_lines.append(
+                    "  $rbGws = @(Get-NetRoute -InterfaceIndex $ad.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty NextHop);"
+                )
+                if orig_gws:
+                    q_gw = _ps_quote(orig_gws[0])
+                    ps_lines.append(
+                        f"  if (@($rbGws | Where-Object {{ $_ -eq {q_gw} }}).Count -lt 1) {{ $errs += ('readback_gateway_missing:' + {q_gw}) }}"
+                    )
+                else:
+                    ps_lines.append(
+                        "  $nonZeroGws = @($rbGws | Where-Object { $_ -and $_ -ne '0.0.0.0' });"
+                        "  if ($nonZeroGws.Count -gt 0) { $errs += ('readback_unexpected_gateway:' + ($nonZeroGws -join ',')) }"
+                    )
+            if dns_to_set:
+                exp_dns_arr = ",".join(_ps_quote(d) for d in dns_to_set)
+                ps_lines.extend([
+                    "  $rbDns = @((Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { $_ });",
+                    f"  foreach ($ed in @({exp_dns_arr})) {{ if ($rbDns -notcontains $ed) {{ $errs += ('readback_dns_missing:' + $ed) }} }}",
+                ])
+                if not was_dhcp:
+                    ps_lines.append(
+                        f"  foreach ($gd in $rbDns) {{ if (@({exp_dns_arr}) -notcontains $gd) {{ $errs += ('readback_unexpected_dns:' + $gd) }} }}"
+                    )
+            elif not was_dhcp:
+                ps_lines.extend([
+                    "  $rbDns = @((Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object { $_ });",
+                    "  if ($rbDns.Count -gt 0) { $errs += ('readback_unexpected_dns:' + ($rbDns -join ',')) }",
+                ])
             ps_lines.append("  @{ found = $true; errors = $errs } | ConvertTo-Json -Compress")
             ps_lines.append("}")
             raw_res = _ps("\n".join(ps_lines))
@@ -785,6 +935,8 @@ def isolate_usb_rndis_adapter(
     target_iface: str | None = None,
     usb_topology: dict[str, Any] | None = None,
     include_zte_android: bool = False,
+    zte_android_only: bool = False,
+    target_pnp_id: str | None = None,
     snapshot_path: Path | None = None,
     allow_host_route_hijack: bool = False,
 ) -> dict[str, Any]:
@@ -825,6 +977,8 @@ def isolate_usb_rndis_adapter(
                     target_iface=target_iface,
                     usb_topology=usb_topology,
                     include_zte_android=include_zte_android,
+                    zte_android_only=zte_android_only,
+                    target_pnp_id=target_pnp_id,
                 )
                 if not sel["ambiguous"]:
                     for t in sel["targets"]:
@@ -855,6 +1009,8 @@ def isolate_usb_rndis_adapter(
                     target_iface=target_iface,
                     usb_topology=usb_topology,
                     include_zte_android=include_zte_android,
+                    zte_android_only=zte_android_only,
+                    target_pnp_id=target_pnp_id,
                 )
                 nmcli = shutil.which("nmcli")
                 if not sel["ambiguous"] and nmcli:
@@ -895,6 +1051,8 @@ def isolate_usb_rndis_adapter(
                     target_iface=target_iface,
                     usb_topology=usb_topology,
                     include_zte_android=include_zte_android,
+                    zte_android_only=zte_android_only,
+                    target_pnp_id=target_pnp_id,
                 )
                 if not sel["ambiguous"]:
                     for t in sel["targets"]:
@@ -932,6 +1090,8 @@ def isolate_usb_rndis_adapter(
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
             raise RuntimeError(f"Multiple correlated F50 Pro adapters found on Windows without disambiguation: {sel['targets']}")
@@ -942,12 +1102,20 @@ def isolate_usb_rndis_adapter(
         snapshots = [_snapshot_windows_adapter(t["name"]) for t in targets]
         _save_initial_snapshot(snapshot_path, static_ip, snapshots)
 
-        target_names = [t["name"] for t in targets]
-        names_ps = ",".join(_ps_quote(n) for n in target_names)
+        target_clauses: list[str] = []
+        for t in targets:
+            parts = [f"$_.Name -eq {_ps_quote(t['name'])}"]
+            if t.get("ifIndex") is not None:
+                parts.append(f"[int]$_.ifIndex -eq {int(t['ifIndex'])}")
+            if t.get("pnp_id"):
+                parts.append(f"$_.PnpDeviceID -eq {_ps_quote(t['pnp_id'])}")
+            target_clauses.append("(" + " -and ".join(parts) + ")")
+        filter_expr = " -or ".join(target_clauses)
         q_ip = _ps_quote(static_ip)
         ps_script = f"""
 $ErrorActionPreference = 'Stop'
-$ads = @(Get-NetAdapter -ErrorAction Stop | Where-Object {{ $_.Name -in @({names_ps}) }})
+$ads = @(Get-NetAdapter -ErrorAction Stop | Where-Object {{ {filter_expr} }})
+if ($ads.Count -ne {len(targets)}) {{ throw ('Target adapter count mismatch before isolation: expected {len(targets)}, got ' + $ads.Count) }}
 $updated = @()
 $applyErrs = @()
 foreach ($ad in $ads) {{
@@ -1009,6 +1177,8 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
             raise RuntimeError(f"Windows default gateway leak or incomplete route audit after isolation: {audit}")
@@ -1023,6 +1193,8 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
             raise RuntimeError(f"Multiple correlated F50 Pro USB interfaces on Linux without disambiguation: {sel['targets']}")
@@ -1069,7 +1241,13 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             _run_priv_posix(["ip", "-6", "route", "del", "default", "dev", ifname], check=False)
             updated.append({"name": ifname, "method": "iproute2", "ip": static_ip})
 
-        audit = audit_default_routes(target_iface=target_iface, usb_topology=usb_topology, include_zte_android=include_zte_android)
+        audit = audit_default_routes(
+            target_iface=target_iface,
+            usb_topology=usb_topology,
+            include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
+        )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
             raise RuntimeError(f"Linux default gateway leak or incomplete route audit after isolation: {audit}")
         return {"host_platform": plat, "mode": mode, "isolated": updated, "ignored": sel["ignored"], "audit": audit}
@@ -1081,6 +1259,8 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         if sel["ambiguous"]:
             raise RuntimeError(f"Multiple correlated F50 Pro USB services on macOS without disambiguation: {sel['targets']}")
@@ -1100,7 +1280,13 @@ $routes = @($allRoutes | Where-Object {{ ($_.DestinationPrefix -eq '0.0.0.0/0' -
             _run_priv_posix(["networksetup", "-setv6off", svc], check=False)
             _run_priv_posix(["route", "-n", "delete", "default", "-ifscope", dev], check=False)
             updated.append({"network_service": svc, "hardware_port": item.get("hardware_port"), "device": dev, "ip": static_ip})
-        audit = audit_default_routes(target_iface=target_iface, usb_topology=usb_topology, include_zte_android=include_zte_android)
+        audit = audit_default_routes(
+            target_iface=target_iface,
+            usb_topology=usb_topology,
+            include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
+        )
         if audit.get("usb_default_route_leak") or audit.get("audit_incomplete"):
             raise RuntimeError(f"macOS default gateway leak or incomplete route audit after isolation: {audit}")
         return {"host_platform": "macos", "mode": mode, "isolated": updated, "ignored": sel["ignored"], "audit": audit}
@@ -1117,10 +1303,16 @@ def audit_default_routes(
     target_iface: str | None = None,
     usb_topology: dict[str, Any] | None = None,
     include_zte_android: bool = False,
+    zte_android_only: bool = False,
+    target_pnp_id: str | None = None,
 ) -> dict[str, Any]:
     """Read-only verification that 0.0.0.0/0 and ::/0 do not route via correlated F50 Pro USB interface(s)."""
     if sys.platform == "win32":
-        pnp_regex = "VID_1D6B&PID_0104|VID_19D2" if include_zte_android else "VID_1D6B&PID_0104"
+        pnp_regex = (
+            "VID_19D2&PID_024"
+            if zte_android_only
+            else ("VID_1D6B&PID_0104|VID_19D2&PID_024" if include_zte_android else "VID_1D6B&PID_0104")
+        )
         raw = _ps(
             "$qErrs = @();"
             "$allRoutes = @(); try { $allRoutes = @(Get-NetRoute -ErrorAction Stop | Select-Object DestinationPrefix,ifIndex,InterfaceAlias,NextHop,RouteMetric) } catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { $qErrs += ('routes:' + $_.Exception.Message) } };"
@@ -1131,11 +1323,20 @@ def audit_default_routes(
         )
         info = json.loads(raw)
         all_cands = info.get("rndis_adapters", [])
-        cands = [a for a in all_cands if a.get("Name") == target_iface] if target_iface else list(all_cands)
-        if target_iface and not cands and all_cands:
-            # Stale/renamed --target-iface must NEVER mask an active default-route leak on a live F50 Pro adapter.
-            cands = list(all_cands)
-            info["target_iface_not_found"] = target_iface
+        cands = list(all_cands)
+        if target_iface:
+            by_iface = [a for a in cands if a.get("Name") == target_iface]
+            if by_iface:
+                cands = by_iface
+            elif all_cands:
+                # Stale/renamed --target-iface must NEVER mask an active default-route leak on a live F50 Pro adapter.
+                info["target_iface_not_found"] = target_iface
+        if target_pnp_id:
+            by_pnp = [a for a in cands if str(a.get("PnpDeviceID") or "").upper() == target_pnp_id.strip().upper()]
+            if by_pnp:
+                cands = by_pnp
+            elif all_cands:
+                info["target_pnp_id_not_found"] = target_pnp_id
         usb_indices = {a["ifIndex"] for a in cands}
         # Only count default routes actually egressing an identified F50 Pro interface (NOT normal Wi-Fi on 192.168.0.1!)
         leaks = [
@@ -1160,6 +1361,8 @@ def audit_default_routes(
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         target_names = {x["name"] for x in sel["targets"]}
         stale_target_iface: str | None = None
@@ -1168,6 +1371,8 @@ def audit_default_routes(
                 cands,
                 usb_topology=usb_topology,
                 include_zte_android=include_zte_android,
+                zte_android_only=zte_android_only,
+                target_pnp_id=target_pnp_id,
             )
             if fallback_sel["targets"]:
                 target_names = {x["name"] for x in fallback_sel["targets"]}
@@ -1217,6 +1422,8 @@ def audit_default_routes(
             target_iface=target_iface,
             usb_topology=usb_topology,
             include_zte_android=include_zte_android,
+            zte_android_only=zte_android_only,
+            target_pnp_id=target_pnp_id,
         )
         target_devs = {x["device"] for x in sel["targets"] if x.get("device")}
         stale_mac_iface: str | None = None
@@ -1225,6 +1432,8 @@ def audit_default_routes(
                 cands,
                 usb_topology=usb_topology,
                 include_zte_android=include_zte_android,
+                zte_android_only=zte_android_only,
+                target_pnp_id=target_pnp_id,
             )
             fb_devs = {x["device"] for x in fallback_mac["targets"] if x.get("device")}
             if fb_devs:
@@ -1255,13 +1464,18 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_aud = sub.add_parser("audit", help="Verify host default gateway does not traverse correlated F50 Pro USB interface")
     p_aud.add_argument("--target-iface")
+    p_aud.add_argument("--target-pnp-id")
     p_aud.add_argument("--include-zte-android", action="store_true", help="Also inspect stock ZTE Android 19D2:024* adapters")
+    p_aud.add_argument("--zte-android-only", action="store_true", help="Inspect ONLY stock ZTE Android 19D2:024* adapters")
     sub.add_parser("bind-rndis", help="Bind Windows RNDIS6 driver (no-op on POSIX)")
     p_iso = sub.add_parser("isolate", help="Isolate correlated F50 Pro USB adapter to static management IP only")
     p_iso.add_argument("--ip", default="192.168.77.12")
     p_iso.add_argument("--mode", default="management", choices=["management", "internet-exit"])
     p_iso.add_argument("--allow-host-route-hijack", action="store_true", help="Explicit override required to use internet-exit on Windows")
     p_iso.add_argument("--target-iface")
+    p_iso.add_argument("--target-pnp-id")
+    p_iso.add_argument("--include-zte-android", action="store_true", help="Also isolate stock ZTE Android 19D2:024* adapter")
+    p_iso.add_argument("--zte-android-only", action="store_true", help="Isolate ONLY stock ZTE Android 19D2:024* adapters (never OpenWrt 1D6B:0104)")
     p_iso.add_argument("--snapshot", type=Path)
     p_res = sub.add_parser("restore", help="Restore saved network snapshot after unplugging F50 Pro USB")
     p_res.add_argument("--snapshot", type=Path, required=True)
@@ -1269,7 +1483,12 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.cmd == "audit":
-        res = audit_default_routes(target_iface=args.target_iface, include_zte_android=args.include_zte_android)
+        res = audit_default_routes(
+            target_iface=args.target_iface,
+            include_zte_android=args.include_zte_android,
+            zte_android_only=bool(getattr(args, "zte_android_only", False)),
+            target_pnp_id=getattr(args, "target_pnp_id", None),
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 1 if (res.get("usb_default_route_leak") or res.get("audit_incomplete")) else 0
     if args.cmd == "bind-rndis":
@@ -1291,6 +1510,9 @@ def main() -> int:
         static_ip=args.ip,
         mode=args.mode,
         target_iface=args.target_iface,
+        include_zte_android=bool(getattr(args, "include_zte_android", False)),
+        zte_android_only=bool(getattr(args, "zte_android_only", False)),
+        target_pnp_id=getattr(args, "target_pnp_id", None),
         snapshot_path=args.snapshot,
         allow_host_route_hijack=bool(args.allow_host_route_hijack),
     )

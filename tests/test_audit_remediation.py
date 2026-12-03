@@ -26,11 +26,22 @@ from build_images import build_profile
 from common import (
     ASSETS_DIR,
     REPO_ROOT,
+    build_slot_bcab_block,
+    build_trial_bcab,
     decompress_lz4_legacy,
     parse_newc_cpio,
     repack_vendor_boot_v4,
     sha256_bytes,
 )
+
+
+def _fake_misc_probe_output(openwrt_slot: str = "b") -> str:
+    and_slot = "a" if openwrt_slot == "b" else "b"
+    bcab = build_trial_bcab(build_slot_bcab_block(and_slot, trial=False), openwrt_slot, tries=6)
+    return (
+        f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+        f"MISC_HEAD={'0' * 64}\nMISC_BCAB={bcab.hex()}\nMISC_TAIL={'f' * 64}\n"
+    )
 from fetch_assets import _safe_extract_tar, fetch_and_extract
 from flash_images import execute_flash, validate_plan_safety
 from host_network import (
@@ -1475,14 +1486,14 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", side_effect=lambda _h, *, passwords=(), **k: seen_order.append(tuple(passwords)) or MagicMock()),
-        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
+        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc", "linux_slot": "b"}),
         patch("provision_openwrt.open_remote_fs", return_value=MagicMock()),
         patch("provision_openwrt._ensure_rootfs_grown", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
-        patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
+        patch("provision_openwrt.ssh_run", side_effect=lambda _s, c, **_k: (0, _fake_misc_probe_output("b"), "") if "MISC_BCAB=" in c else (0, "", "")),
         patch("provision_openwrt._set_root_password_ssh") as mock_set_pw,
         patch("provision_openwrt.sftp_get_bytes", return_value=b_bcab),
     ):
@@ -1494,6 +1505,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
             out_dir=out_rot,
             isolate_host=False,
             reboot_after=False,
+            allow_planless_dev=True,
         )
     assert seen_order[0][:2] == ("BrandNewRotatedPassword!", "PriorRotatedPassword!")
     assert seen_order[0].index("PriorRotatedPassword!") < seen_order[0].index("")
@@ -1591,14 +1603,14 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=MagicMock()),
-        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
+        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc", "linux_slot": "b"}),
         patch("provision_openwrt.open_remote_fs", return_value=MagicMock()),
         patch("provision_openwrt._ensure_rootfs_grown", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
-        patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
+        patch("provision_openwrt.ssh_run", side_effect=lambda _s, c, **_k: (0, _fake_misc_probe_output("b"), "") if "MISC_BCAB=" in c else (0, "", "")),
         patch("provision_openwrt._set_root_password_ssh", side_effect=RuntimeError("router rejected passwd")),
     ):
         with pytest.raises(RuntimeError, match="router rejected passwd"):
@@ -1608,6 +1620,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
                 out_dir=keep_cred_dir,
                 isolate_host=False,
                 reboot_after=False,
+                allow_planless_dev=True,
             )
     assert json.loads(keep_cred_f.read_text(encoding="utf-8"))["password"] == "WorkingOldPassword!"
 
@@ -1712,14 +1725,14 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch.dict("os.environ", {"F50PRO_PATCH_PUBKEY_HEX": "11" * 32}),
         patch("provision_openwrt.detect_host_platform", return_value="linux-x64"),
         patch("provision_openwrt.wait_for_openwrt_ssh", return_value=authed_ssh),
-        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc"}),
+        patch("provision_openwrt._probe_remote_identity_and_usb_mode", return_value={"board_id": "6", "usb_mode": "ncm", "host_hash": "abc", "linux_slot": "b"}),
         patch("provision_openwrt.open_remote_fs", return_value=MagicMock()),
         patch("provision_openwrt._ensure_rootfs_grown", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_board6_card_patch", return_value="sha"),
         patch("provision_openwrt._ensure_capacity_ui", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_5s_buttons", return_value={"status": "ok"}),
         patch("provision_openwrt._ensure_openwrt_updater", return_value={"installed": True, "pubkey_installed": True}),
-        patch("provision_openwrt.ssh_run", return_value=(0, "", "")),
+        patch("provision_openwrt.ssh_run", side_effect=lambda _s, c, **_k: (0, _fake_misc_probe_output("b"), "") if "MISC_BCAB=" in c else (0, "", "")),
         patch("provision_openwrt._set_root_password_ssh", side_effect=RuntimeError("second rotation failed")),
     ):
         with pytest.raises(RuntimeError, match="second rotation failed"):
@@ -1729,6 +1742,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
                 out_dir=pend_dir,
                 isolate_host=False,
                 reboot_after=False,
+                allow_planless_dev=True,
             )
     assert json.loads(main_cf.read_text(encoding="utf-8"))["password"] == "LivePendingPassword!"
 

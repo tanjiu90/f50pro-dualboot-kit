@@ -24,6 +24,7 @@ from common import (  # noqa: E402
     TRUSTOS_AVB_SIG_ORIG,
     VENDOR_BOOT_MAGIC,
     align_up,
+    build_slot_bcab_block,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
     zlib,
@@ -231,7 +232,9 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
 
     ow_dir = tools_dir / "openwrt-base"
     ow_dir.mkdir(parents=True)
-    (ow_dir / "Image-6.12.94-u30pro-p1.wrapped").write_bytes(b"LNX612" * 512)
+    (ow_dir / "Image-6.12.94-u30pro-p1.wrapped").write_bytes(
+        b"Linux version 6.12.94-u30pro-p1 (openwrt@builder)\x00".ljust(3072, b"\x00")
+    )
     synth_init = (
         b"#!/bin/sh\nrescue() {\n"
         b"    log \"stage=rescue reason=$*\"\n"
@@ -246,6 +249,7 @@ def synthetic_env(tmp_path: Path) -> dict[str, Path]:
                     {"name": "init", "mode": 0o100755, "data": synth_init},
                     {"name": "etc", "mode": 0o040755, "data": b""},
                     {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+                    {"name": "etc/misc-bc-slot-a.bin", "mode": 0o100644, "data": build_slot_bcab_block("a", trial=False)},
                 ]
             )
         )

@@ -38,6 +38,7 @@ from common import (
     parse_boot_control,
     resolve_auth_context,
     resolve_tool,
+    sha256_bytes,
     sha256_file,
     win_no_window_kwargs,
     windows_system_exe,
@@ -250,6 +251,8 @@ def _append_adapter_candidates(
     adapter_id: str,
     gateways: list[str],
     addr_prefixes: list[tuple[str, int | None]],
+    adapter_name: str | None = None,
+    adapter_pnp_id: str | None = None,
 ) -> None:
     """Append gateway & subnet .1 candidates for one VID_19D2 adapter without collapsing distinct same-IP adapters."""
     local_nets: list[tuple[str, ipaddress.IPv4Network]] = []
@@ -271,6 +274,8 @@ def _append_adapter_candidates(
             found.append(
                 {
                     "adapter_id": adapter_id,
+                    "adapter_name": adapter_name,
+                    "adapter_pnp_id": adapter_pnp_id,
                     "gateway_ip": gws,
                     "source": "vid_19d2_gateway",
                     "local_ip": _pick_local_ip_for_gateway(gws, local_nets),
@@ -285,6 +290,8 @@ def _append_adapter_candidates(
             found.append(
                 {
                     "adapter_id": adapter_id,
+                    "adapter_name": adapter_name,
+                    "adapter_pnp_id": adapter_pnp_id,
                     "gateway_ip": inferred,
                     "source": "vid_19d2_subnet",
                     "local_ip": _pick_local_ip_for_gateway(inferred, local_nets),
@@ -314,7 +321,7 @@ def _discover_zte_adapter_records_windows_ex(*, timeout_sec: float = 4.0) -> tup
         "        if ($ip.IPAddress) { $ips += [pscustomobject]@{ip=[string]$ip.IPAddress; prefix=[int]$ip.PrefixLength} } "
         "      } "
         "    } catch { $errCount++ }; "
-        "    $out += [pscustomobject]@{id=[string]$a.ifIndex; pnp=[string]$a.PnPDeviceID; gws=$gws; ips=$ips} "
+        "    $out += [pscustomobject]@{id=[string]$a.ifIndex; name=[string]$a.Name; pnp=[string]$a.PnPDeviceID; gws=$gws; ips=$ips} "
         "  } catch { $errCount++ } "
         "}; "
         "[pscustomobject]@{rows=$out; incomplete=($errCount -gt 0)} | ConvertTo-Json -Compress -Depth 4"
@@ -351,12 +358,22 @@ def _discover_zte_adapter_records_windows_ex(*, timeout_sec: float = 4.0) -> tup
         if not isinstance(row, dict):
             continue
         adapter_id = str(row.get("id") or row.get("pnp") or f"win_{idx}")
+        adapter_name = str(row.get("name") or "").strip() or None
+        adapter_pnp = str(row.get("pnp") or "").strip().upper() or None
         gws = [str(g).strip() for g in (row.get("gws") or []) if str(g).strip()]
         addr_prefixes: list[tuple[str, int | None]] = []
         for ip_rec in row.get("ips") or []:
             if isinstance(ip_rec, dict) and ip_rec.get("ip"):
                 addr_prefixes.append((str(ip_rec["ip"]).strip(), ip_rec.get("prefix")))
-        _append_adapter_candidates(found, seen_keys, adapter_id=adapter_id, gateways=gws, addr_prefixes=addr_prefixes)
+        _append_adapter_candidates(
+            found,
+            seen_keys,
+            adapter_id=adapter_id,
+            gateways=gws,
+            addr_prefixes=addr_prefixes,
+            adapter_name=adapter_name,
+            adapter_pnp_id=adapter_pnp,
+        )
     return found, enum_incomplete
 
 
@@ -545,30 +562,56 @@ def _discover_zte_adapter_records(*, timeout_sec: float = 4.0) -> list[dict[str,
 _ORIG_DISCOVER_ADAPTER_RECORDS = _discover_zte_adapter_records
 
 
-def _lookup_vid19d2_source_ip(target_ip: str, *, timeout_sec: float = 2.0) -> str | None:
-    """Return the local IPv4 address of the single correlated VID_19D2 USB adapter owning target_ip's route, if any."""
+def _lookup_vid19d2_adapter_for_ip(target_ip: str, *, timeout_sec: float = 2.0) -> dict[str, Any] | None:
+    """Return single correlated VID_19D2 USB adapter metadata owning target_ip's route, if unambiguous."""
     try:
         t_addr = ipaddress.IPv4Address(target_ip)
     except ValueError:
         return None
-    snap = _discover_zte_adapter_records(timeout_sec=timeout_sec)
-    direct = [str(r["local_ip"]) for r in snap if r.get("gateway_ip") == target_ip and r.get("local_ip")]
-    uniq_direct = list(dict.fromkeys(direct))
-    if len(uniq_direct) == 1:
-        return uniq_direct[0]
-    if len(uniq_direct) > 1:
+    if _discover_zte_adapter_records is not _ORIG_DISCOVER_ADAPTER_RECORDS:
+        snap = _discover_zte_adapter_records(timeout_sec=timeout_sec)
+        enum_incomplete = False
+    else:
+        snap, enum_incomplete = _discover_zte_adapter_records_ex(timeout_sec=timeout_sec)
+    if enum_incomplete:
         return None
-    subnet_lips: list[str] = []
-    for rec in snap:
-        lip = rec.get("local_ip")
-        if not lip:
-            continue
-        for net in rec.get("networks") or []:
+
+    def _meta_from_rec(r: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "adapter_id": r.get("adapter_id"),
+            "source_ip": str(r["local_ip"]) if r.get("local_ip") else None,
+            "adapter_name": r.get("adapter_name"),
+            "adapter_pnp_id": r.get("adapter_pnp_id"),
+        }
+
+    direct_by_id: dict[str, dict[str, Any]] = {}
+    for idx_d, r in enumerate(snap):
+        if r.get("gateway_ip") == target_ip:
+            aid = str(r.get("adapter_id") or r.get("local_ip") or f"d_{idx_d}")
+            prev = direct_by_id.get(aid)
+            if prev is None or (not prev.get("source_ip") and r.get("local_ip")):
+                direct_by_id[aid] = _meta_from_rec(r)
+    if len(direct_by_id) == 1:
+        return next(iter(direct_by_id.values()))
+    if len(direct_by_id) > 1:
+        return None
+
+    sub_by_id: dict[str, dict[str, Any]] = {}
+    for idx_s, r in enumerate(snap):
+        for net in r.get("networks") or []:
             if t_addr in net:
-                subnet_lips.append(str(lip))
+                aid = str(r.get("adapter_id") or r.get("local_ip") or f"s_{idx_s}")
+                prev = sub_by_id.get(aid)
+                if prev is None or (not prev.get("source_ip") and r.get("local_ip")):
+                    sub_by_id[aid] = _meta_from_rec(r)
                 break
-    uniq_sub = list(dict.fromkeys(subnet_lips))
-    return uniq_sub[0] if len(uniq_sub) == 1 else None
+    return next(iter(sub_by_id.values())) if len(sub_by_id) == 1 else None
+
+
+def _lookup_vid19d2_source_ip(target_ip: str, *, timeout_sec: float = 2.0) -> str | None:
+    """Return the local IPv4 address of the single correlated VID_19D2 USB adapter owning target_ip's route, if any."""
+    matched = _lookup_vid19d2_adapter_for_ip(target_ip, timeout_sec=timeout_sec)
+    return str(matched["source_ip"]) if matched and matched.get("source_ip") else None
 
 
 def discover_zte_webui_candidates() -> list[tuple[str, str]]:
@@ -688,6 +731,8 @@ def discover_zte_webui_host(
                             "source": source,
                             "source_ip": src_ip,
                             "adapter_id": rec.get("adapter_id"),
+                            "adapter_name": rec.get("adapter_name"),
+                            "adapter_pnp_id": rec.get("adapter_pnp_id"),
                             "probe_info": info,
                             "candidates_tried": list(tried),
                         }
@@ -1037,7 +1082,10 @@ def _try_openwrt_ssh_reboot_once(
         from provision_openwrt import connect_ssh, ssh_run
 
         ctx = auth_context or resolve_auth_context(host=openwrt_host)
-        ssh = connect_ssh(openwrt_host, passwords=ctx.candidate_passwords(), timeout=2.5)
+        ssh_kw: dict[str, Any] = {"passwords": ctx.candidate_passwords(), "timeout": 2.5}
+        if ctx.ssh_host_key_sha256:
+            ssh_kw["pinned_host_key"] = ctx.ssh_host_key_sha256
+        ssh = connect_ssh(openwrt_host, **ssh_kw)
         try:
             rc, model_out, _ = ssh_run(ssh, "cat /etc/mu300/model 2>/dev/null", check=False, timeout=3.0)
             if rc != 0 or model_out.strip() != "f50pro":
@@ -1054,34 +1102,109 @@ def _try_adb_reboot_once(
     *,
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     adb_serial: str | None = None,
+    timeout_budget: float | None = None,
 ) -> dict[str, Any] | None:
-    """Trigger reboot via ADB when target is in Android with USB/TCP ADB already authorized."""
+    """Trigger reboot via ADB only after confirming a single F50 Pro (MU3356/UMS9632) target and exit code 0."""
+    deadline = (time.monotonic() + max(0.1, float(timeout_budget))) if timeout_budget is not None else None
+
+    def _rem(cap: float) -> float | None:
+        if deadline is None:
+            return cap
+        left = deadline - time.monotonic()
+        return None if left <= 0.05 else min(cap, left)
+
     try:
         adb_exe = resolve_tool("adb", tools_dir)
     except FileNotFoundError:
         return None
     if not adb_exe.is_file():
         return None
-    base = [str(adb_exe)] + (["-s", adb_serial] if adb_serial else [])
+
+    target_serial = adb_serial
     try:
+        if not target_serial:
+            to_dev = _rem(2.0)
+            if to_dev is None:
+                return None
+            devs = subprocess.run(
+                [str(adb_exe), "devices", "-l"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=to_dev,
+                **win_no_window_kwargs(),
+            )
+            if devs.returncode != 0:
+                return None
+            online: list[tuple[str, str]] = []
+            for raw_ln in devs.stdout.splitlines()[1:]:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                cols = ln.split()
+                if len(cols) >= 2 and cols[1] == "device":
+                    online.append((cols[0], ln.upper()))
+            if len(online) != 1:
+                return None
+            target_serial = online[0][0]
+
+        to_prop = _rem(2.0)
+        if to_prop is None:
+            return None
+        pr = subprocess.run(
+            [
+                str(adb_exe),
+                "-s",
+                target_serial,
+                "shell",
+                "printf '%s|%s\\n' \"$(getprop ro.product.model)\" \"$(getprop ro.hardware)\"",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=to_prop,
+            **win_no_window_kwargs(),
+        )
+        if pr.returncode != 0 or "|" not in (pr.stdout or ""):
+            return None
+        model_val, hw_val = (pr.stdout or "").strip().split("|", 1)
+        if model_val.strip().upper() != "MU3356" or not hw_val.strip().lower().startswith("ums9632"):
+            return None
+
+        base = [str(adb_exe), "-s", target_serial]
+        to_st = _rem(2.0)
+        if to_st is None:
+            return None
         st = subprocess.run(
             [*base, "get-state"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=2.0,
+            timeout=to_st,
             **win_no_window_kwargs(),
         )
         if st.returncode == 0 and st.stdout.strip() == "device":
-            subprocess.run(
+            to_rb = _rem(5.0)
+            if to_rb is None:
+                return None
+            rb = subprocess.run(
                 [*base, "reboot"],
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                encoding="utf-8",
+                errors="replace",
+                timeout=to_rb,
                 **win_no_window_kwargs(),
             )
-            return {"method": "adb_reboot", "serial": adb_serial}
+            if rb.returncode != 0:
+                return None
+            return {
+                "method": "adb_reboot",
+                "serial_sha256": f"sha256:{sha256_bytes(target_serial.encode('utf-8'))[:12]}",
+            }
     except Exception:
         return None
     return None
@@ -1099,6 +1222,7 @@ def trigger_online_reboot_once(
     timeout_budget: float | None = None,
 ) -> dict[str, Any] | None:
     """Attempt one non-blocking software reboot into SPRD4:AutoD via WebUI, OpenWrt SSH, or ADB."""
+    started = time.monotonic()
     if webui_password:
         fn = webui_trigger_fn if webui_trigger_fn is not None else trigger_zte_webui_reboot
         if fn is not _REAL_WEBUI_REBOOT_FN:
@@ -1119,7 +1243,10 @@ def trigger_online_reboot_once(
     if ssh_res is not None:
         return ssh_res
 
-    return _try_adb_reboot_once(tools_dir=tools_dir, adb_serial=adb_serial)
+    rem_budget = None if timeout_budget is None else max(0.0, float(timeout_budget) - (time.monotonic() - started))
+    if rem_budget is not None and rem_budget <= 0.05:
+        return None
+    return _try_adb_reboot_once(tools_dir=tools_dir, adb_serial=adb_serial, timeout_budget=rem_budget)
 
 
 def parse_partition_xml(xml_path: Path) -> dict[str, int]:
@@ -1600,6 +1727,7 @@ class SpdSession:
         self.tail: list[str] = []
         self.handshake_seen = False
         self._reset_written = False
+        self.on_reset_written: Callable[[], None] | None = None
         self._reader_thread = threading.Thread(target=self._reader, daemon=True)
         self._reader_thread.start()
 
@@ -1772,6 +1900,12 @@ class SpdSession:
                         self.proc.stdin.write('"reset"\n')
                         self.proc.stdin.flush()
                         self._reset_written = True
+                        cb = getattr(self, "on_reset_written", None)
+                        if callable(cb):
+                            try:
+                                cb()
+                            except Exception:
+                                pass
                     except OSError:
                         pass
                     try:

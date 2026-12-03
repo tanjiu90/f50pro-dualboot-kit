@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import shutil
+import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -134,7 +135,7 @@ def run_preflight(
         "tools": tools,
         "adb_pubkey_present": key_path.is_file(),
         "adb_pubkey_path": str(key_path),
-        "host_routes": audit_default_routes(),
+        "host_routes": audit_default_routes(include_zte_android=True),
         "profiles": list(PROFILES.keys()),
     }
     if plat in ("linux-x64", "linux-arm64"):
@@ -403,18 +404,28 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     cred_file = out_dir / "openwrt-credentials.json"
+    hk_file = out_dir / "openwrt-host-key.json"
+    cli_hk_pin = getattr(args, "ssh_host_key_sha256", None)
+    if not cli_hk_pin and hk_file.is_file():
+        try:
+            hk_rec = read_json(hk_file)
+            if isinstance(hk_rec, dict) and hk_rec.get("ssh_host_key_sha256"):
+                cli_hk_pin = str(hk_rec["ssh_host_key_sha256"])
+        except Exception:
+            pass
     pre_auth_ctx = resolve_auth_context(
         explicit_password=args.root_password,
         credentials_file=cred_file if cred_file.is_file() else None,
         host=args.openwrt_host,
+        ssh_host_key_sha256=cli_hk_pin,
     )
+    expected_plan_sha = getattr(args, "expected_plan_sha256", None)
 
     if args.reuse_backup:
         steps["brom_session_mode"] = "reused_backup"
         steps["backup"] = verify_backup_dir(backup_dir, require_complete_table=True, require_existing_manifest=True)
         steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
         plan_path = out_dir / "flash_plan.json"
-        expected_plan_sha = getattr(args, "expected_plan_sha256", None)
         approved_rollback_token: str | None = None
         if expected_plan_sha:
             from common import sha256_file as _sha256_plan_pre
@@ -481,8 +492,6 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     and isinstance(prev_state, dict)
                     and prev_res.get("status") == "FLASH_AND_READBACK_VERIFIED"
                     and prev_state.get("status") == "FLASH_AND_READBACK_VERIFIED"
-                    and prev_res.get("reset_sent") is True
-                    and prev_state.get("reset_sent") is True
                     and prev_res.get("profile") == plan["profile"]
                     and prev_state.get("profile") == plan["profile"]
                     and prev_res.get("backup_sha256sums_sha256") == plan.get("backup_sha256sums_sha256")
@@ -490,7 +499,30 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                     and prev_res.get("plan_sha256") == cur_plan_sha
                     and prev_state.get("plan_sha256") == cur_plan_sha
                 ):
-                    resumed_flash = {**prev_res, "resumed_from_verified_flash": True}
+                    reset_confirmed = prev_res.get("reset_sent") is True and prev_state.get("reset_sent") is True
+                    pending_live_booted = False
+                    if (
+                        not reset_confirmed
+                        and prev_res.get("reset_stage") == "pending_reset"
+                        and prev_state.get("reset_stage") == "pending_reset"
+                        and not prev_res.get("close_warning")
+                        and not prev_state.get("close_warning")
+                        and PROFILES[args.profile]["openwrt"]
+                    ):
+                        try:
+                            with socket.create_connection((args.openwrt_host, 22), timeout=1.5):
+                                pending_live_booted = True
+                        except OSError:
+                            pending_live_booted = False
+                    if reset_confirmed:
+                        resumed_flash = {**prev_res, "resumed_from_verified_flash": True}
+                    elif pending_live_booted:
+                        resumed_flash = {
+                            **prev_res,
+                            "reset_sent": True,
+                            "reset_stage": "confirmed_live_boot",
+                            "resumed_from_verified_flash": True,
+                        }
             except Exception:
                 resumed_flash = None
 
@@ -597,14 +629,24 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             credentials_file=cred_file,
             plan_path=out_dir / "flash_plan.json",
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
+            ssh_host_key_sha256=pre_auth_ctx.ssh_host_key_sha256,
         )
         steps["device_mutations"].append("provision_openwrt_ssh")
         if not args.no_host_isolate:
             steps["host_network_mutated"] = True
+    eff_hk_pin = getattr(args, "ssh_host_key_sha256", None) or pre_auth_ctx.ssh_host_key_sha256
+    if not eff_hk_pin and hk_file.is_file():
+        try:
+            hk_rec2 = read_json(hk_file)
+            if isinstance(hk_rec2, dict) and hk_rec2.get("ssh_host_key_sha256"):
+                eff_hk_pin = str(hk_rec2["ssh_host_key_sha256"])
+        except Exception:
+            pass
     auth_ctx: AuthContext = resolve_auth_context(
         explicit_password=args.root_password,
-        credentials_file=cred_file,
+        credentials_file=cred_file if cred_file.is_file() else None,
         host=args.openwrt_host,
+        ssh_host_key_sha256=eff_hk_pin,
     )
     steps["auth_context"] = auth_ctx.to_public_metadata()
 
@@ -619,6 +661,8 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             return_to_openwrt=not args.stay_android,
             serial=args.adb_serial,
             target_iface=getattr(args, "target_iface", None),
+            ssh_host_key_sha256=auth_ctx.ssh_host_key_sha256,
+            expected_plan_sha256=expected_plan_sha,
         )
         steps["device_mutations"].append("provision_android_adb")
         if not args.no_host_isolate:
@@ -771,6 +815,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ow.add_argument("--zonename", default="Asia/Shanghai")
     p_ow.add_argument("--timezone", default="CST-8")
     p_ow.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
+    p_ow.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_ow.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
 
     p_an = sub.add_parser("provision-android", help="Provision Magisk + UFI-TOOLS on Android _a")
@@ -782,14 +827,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--no-host-isolate", action="store_true")
     p_an.add_argument("--stay-android", action="store_true")
     p_an.add_argument("--adb-serial")
+    p_an.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
+    p_an.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
     p_an.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
 
     p_vf = sub.add_parser("verify", help="Verify host route isolation and live device services")
     p_vf.add_argument("--openwrt-host", default="192.168.77.1")
     p_vf.add_argument("--root-password")
     p_vf.add_argument("--credentials-file", type=Path)
+    p_vf.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_vf.add_argument("--profile", choices=list(PROFILES))
     p_vf.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
+    p_vf.add_argument("--expected-openwrt-slot", choices=["a", "b", "_a", "_b"])
+    p_vf.add_argument("--expected-android-slot", choices=["a", "b", "_a", "_b"])
     p_vf.add_argument("--openclash", action="store_true")
     p_vf.add_argument("--adb-serial")
     p_vf.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
@@ -829,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--local-release-dir", type=Path)
     p_au.add_argument("--offline-only", action="store_true", help="Forbid network downloads when fetching release packs")
     p_au.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
+    p_au.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_au.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_au.add_argument("--execute", action="store_true")
     p_au.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
@@ -934,13 +985,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif cmd == "flash":
         plan_p = _rel(args.plan)
-        if args.expected_plan_sha256:
+        exp_fl_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip()
+        if args.execute and not exp_fl_sha:
+            raise ValueError(
+                "`kit.py flash --execute` requires `--expected-plan-sha256` from an approved offline dry-run preview."
+            )
+        if exp_fl_sha:
             from common import sha256_file as _sha256_plan
 
             actual_sha = _sha256_plan(plan_p)
-            if actual_sha != args.expected_plan_sha256:
+            if actual_sha != exp_fl_sha:
                 raise ValueError(
-                    f"Approved flash_plan.json SHA-256 mismatch: {actual_sha} != {args.expected_plan_sha256}"
+                    f"Approved flash_plan.json SHA-256 mismatch: {actual_sha} != {exp_fl_sha}"
                 )
         if args.execute:
             assert_preflight_ready(operation="flash", tools_dir=args.tools_dir)
@@ -955,12 +1011,19 @@ def main(argv: list[str] | None = None) -> int:
             spd_mode=args.spd_mode,
             usb_dev=args.usb_dev,
             allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
-            expected_plan_sha256=args.expected_plan_sha256,
+            expected_plan_sha256=exp_fl_sha or None,
         )
         if args.execute and out.get("reset_sent") is not True:
             exit_code = 1
     elif cmd == "rollback-a":
+        exp_rb_plan_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip().lower()
+        exp_rb_sha = str(getattr(args, "expected_rollback_sha256", None) or "").strip().lower()
         if args.execute:
+            if not exp_rb_plan_sha or not exp_rb_sha:
+                raise ValueError(
+                    "`kit.py rollback-a --execute` requires both `--expected-plan-sha256` and "
+                    "`--expected-rollback-sha256` from an approved offline dry-run preview."
+                )
             assert_preflight_ready(operation="flash", tools_dir=args.tools_dir)
         out = execute_rollback_a(
             _rel(args.plan),
@@ -973,8 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
             spd_mode=args.spd_mode,
             usb_dev=args.usb_dev,
             allow_unexpected_misc=bool(getattr(args, "allow_unexpected_misc", False)),
-            expected_plan_sha256=getattr(args, "expected_plan_sha256", None),
-            expected_rollback_sha256=getattr(args, "expected_rollback_sha256", None),
+            expected_plan_sha256=exp_rb_plan_sha or None,
+            expected_rollback_sha256=exp_rb_sha or None,
         )
         if args.execute and (out.get("status") != "ROLLBACK_A_VERIFIED" or out.get("reset_sent") is not True):
             exit_code = 1
@@ -1001,8 +1064,14 @@ def main(argv: list[str] | None = None) -> int:
             plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
             credentials_file=_rel(args.credentials_file) if getattr(args, "credentials_file", None) else None,
             skip_openwrt_updater=bool(getattr(args, "skip_openwrt_updater", False)),
+            ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )
     elif cmd == "provision-android":
+        exp_pa_sha = str(getattr(args, "expected_plan_sha256", None) or "").strip()
+        if not exp_pa_sha:
+            raise ValueError(
+                "`kit.py provision-android` requires `--expected-plan-sha256` from an approved offline dry-run preview."
+            )
         plan_path = _rel(args.plan)
         plan_prof = read_json(plan_path).get("profile") if plan_path.is_file() else None
         assert_preflight_ready(operation="provision-android", tools_dir=args.tools_dir, profile=plan_prof)
@@ -1016,6 +1085,8 @@ def main(argv: list[str] | None = None) -> int:
             isolate_host=not args.no_host_isolate,
             return_to_openwrt=not args.stay_android,
             serial=args.adb_serial,
+            ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
+            expected_plan_sha256=exp_pa_sha,
         )
     elif cmd == "verify":
         assert_preflight_ready(
@@ -1027,6 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
             explicit_password=args.root_password,
             credentials_file=cred_p,
             host=args.openwrt_host,
+            ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
         )
         out = verify_environment(
             openwrt_host=args.openwrt_host,
@@ -1039,6 +1111,8 @@ def main(argv: list[str] | None = None) -> int:
             serial=args.adb_serial,
             out_path=_rel(args.out) if args.out else None,
             plan_path=_rel(args.plan) if getattr(args, "plan", None) else None,
+            expected_openwrt_slot=getattr(args, "expected_openwrt_slot", None),
+            expected_android_slot=getattr(args, "expected_android_slot", None),
         )
         if out.get("overall_status") != "PASS":
             exit_code = 1

@@ -54,7 +54,7 @@
 - `FORBIDDEN_PARTITIONS` 永久封锁 `splloader`、`prodnv`、`calinv`、NV/校准分区、`super`、`userdata`；
 - 刷写槽位 `_b` 同步 `uboot_b <- uboot_a` 时，强制在切换 `misc+2048` 活动槽位**之前**完成全量 SHA-256 读回核验。
 
-### 场景 A：卡在槽位 `_b`，想切回槽位 `_a`
+### 场景 A：卡在 OpenWrt 槽位 `<openwrt_slot>`，想切回原厂安卓槽位 `<android_slot>`
 - 方法 1：OpenWrt 正常运行时长按机身实体键 5 秒，或 SSH 执行 `/opt/mu300/bin/mu300-next-boot android && reboot`。
 - 方法 2（推荐受控回退）：在同一个 `SPRD4` 会话内自动校验本机备份、GPT、设备身份、写前槽位状态与写后读回 SHA-256，校验通过才发送重启；务必将步骤 1 干跑输出的 `plan_sha256` 和 `rollback_sha256` 传入执行命令：
   ```powershell
@@ -68,10 +68,13 @@
     --execute
   ```
 
-### 场景 B：完整还原到刷机前出厂状态（必须以已执行计划派生清单并遵循受控门禁）
-**重要说明**：完整出厂还原必须**从本次刷机的 `flash_plan.json` 派生全部已修改分区清单**——除目标槽位的 `trustos`、`init_boot`、`boot`、`vendor_boot`、`fulldumpdb` 与 `misc+2048` 外，**还包含 `bsp_sync_pairs` 同步过的全部对面槽 BSP 目标分区（`uboot`、`sml`、`teecfg`、`dtbo`、`vbmeta*`、`logo`、`fbootlogo`）以及在 post-OTA / 反槽设备上被全零清空的 `l_agdsp_<openwrt_slot>`（详见 `flash_plan.json["operations"]`）**；同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
+### 场景 B：完整还原到采集该原厂备份时的已核验快照状态（必须同时以两阶段计划派生清单并遵循受控门禁）
+**重要说明**：完整还原到本次已核验备份快照（若备份本身采集自非全新/已改装设备，还原结果即为该已核验快照状态，而非凭空虚构的另一出厂状态）必须**同时从本次刷机的 `flash_plan.json["operations"]` 与 Profile 3 专用的 `flash_plan.json["android_a_stage"]` 派生全部已修改分区清单**——其中：
+- 一阶段 BROM (`operations`) 包含：OpenWrt 槽 `<openwrt_slot>` 的 `boot_<openwrt_slot>`、`vendor_boot_<openwrt_slot>`、`init_boot_<openwrt_slot>`、`trustos_<openwrt_slot>`、`fulldumpdb`、`misc+2048`，经 `bsp_sync_pairs` 同步过的全部 `<openwrt_slot>` BSP 分区（`uboot`、`sml`、`teecfg`、`dtbo`、`vbmeta*`、`logo`、`fbootlogo`），以及在 post-OTA / 反槽设备上被全零清空的 `l_agdsp_<openwrt_slot>`；
+- 若为 Profile 1 或 Profile 3 二阶段写入：还包含安卓槽 `<android_slot>` 的 `trustos_<android_slot>` 与 `init_boot_<android_slot>`（Profile 3 在 `android_a_stage` 中记录，**仅执行 `rollback-a` 只会切换 `misc+2048`，不会还原这两个安卓启动镜像**）；
+- 同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
 
 安全执行顺序：
-1. **先切回并验证原厂安卓 `_a`**：优先使用受控命令 `kit.py rollback-a --plan ... --expected-plan-sha256 ... --expected-rollback-sha256 ... --execute`（在同一 `SPRD4` 会话内完成 GPT、本机身份、写前槽位状态与读回校验后重启，并确认原厂安卓 `19D2:0246` 与 `http://192.168.0.1:8080` 恢复在线）。
-2. **校验本地全量原厂备份完整性**：运行 `.\.venv\Scripts\python.exe scripts\kit.py backup --output-dir <你的备份目录> --verify-only`，确认 `checks_passed=true` 且 `backup_coverage.flashed_targets_and_boot_slots_covered=true`（所有修改目标分区、BSP 分区与 `fulldumpdb` 均在 `SHA256SUMS.txt` 中完好无损）。
-3. **仅在需要彻底清空 `_b` 槽 OpenWrt 与恢复原厂 BSP + `fulldumpdb` 时**：从 `flash_plan.json["operations"]` 读取实际改动过的所有目标分区清单；在同一 `SPRD4:AutoD` 交互会话内先核对 `partition_list` 与本机 `ztecfg` / `persist` 身份哈希（与 `device_identity.unit_identity_partitions` 一致），再按写前校验 -> 写回对应原厂备份（含全部 BSP `_b` 目标与 `fulldumpdb`）-> 逐分区读回比对 SHA-256 的顺序执行，全部字节一致后再执行 `reset`；任一分区读回不一致时立即中止，绝不盲目重启。
+1. **先切回并验证原厂安卓 `<android_slot>`**：优先使用受控命令 `kit.py rollback-a --plan ... --expected-plan-sha256 ... --expected-rollback-sha256 ... --execute`（在同一 `SPRD4` 会话内完成 GPT、本机身份、写前槽位状态与读回校验后重启，并确认原厂安卓 `19D2:0246` 与 `http://192.168.0.1:8080` 恢复在线）。
+2. **校验本地全量原厂备份完整性**：运行 `.\.venv\Scripts\python.exe scripts\kit.py backup --output-dir <你的备份目录> --verify-only`，确认 `checks_passed=true` 且 `backup_coverage.flashed_targets_and_boot_slots_covered=true`（所有修改目标分区、BSP 分区、安卓 `<android_slot>` 分区与 `fulldumpdb` 均在 `SHA256SUMS.txt` 中完好无损）。
+3. **仅在需要彻底恢复两阶段写过的全部分区快照时**：从 `flash_plan.json["operations"]` 合并 `flash_plan.json["android_a_stage"]`（若存在，提取 `trustos_<android_slot>` 与 `init_boot_<android_slot>`）生成完整还原目标集合；在同一 `SPRD4:AutoD` 交互会话内先核对 `partition_list` 与本机 `ztecfg` / `persist` 身份哈希（与 `device_identity.unit_identity_partitions` 一致），再按写前校验 -> 写回对应已核验备份镜像（含 `<android_slot>`、全部 `<openwrt_slot>` BSP 与 `fulldumpdb`）-> 逐分区读回比对 SHA-256 的顺序执行，全部字节一致后再执行 `reset`；任一分区读回不一致时立即中止，绝不盲目重启。

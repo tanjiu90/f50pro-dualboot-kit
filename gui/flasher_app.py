@@ -107,6 +107,14 @@ def _path_is_link_or_reparse(path: Path) -> bool:
 
 
 def _has_reparse_in_ancestry(target: Path) -> bool:
+    for mod_name in ("scripts.common", "common"):
+        try:
+            mod = __import__(mod_name, fromlist=["has_link_or_reparse_in_ancestry"])
+            fn = getattr(mod, "has_link_or_reparse_in_ancestry", None)
+            if callable(fn):
+                return bool(fn(target, check_fn=_path_is_link_or_reparse))
+        except ImportError:
+            continue
     cur = Path(os.path.abspath(str(target)))
     chain: list[Path] = []
     while True:
@@ -115,9 +123,37 @@ def _has_reparse_in_ancestry(target: Path) -> bool:
             break
         cur = cur.parent
     for comp in reversed(chain):
+        if sys.platform == "darwin" and os.fspath(comp) in ("/tmp", "/var", "/etc"):
+            try:
+                if os.path.islink(comp) and os.readlink(comp) == f"private{comp}":
+                    continue
+            except OSError:
+                pass
         if _path_is_link_or_reparse(comp):
             return True
     return False
+
+
+def _format_slot_preview_note(prof: str, android_slot: str, openwrt_slot: str, bld: dict[str, Any]) -> str:
+    """Render approved GUI slot layout and l_agdsp zero-wipe preview independently from operations."""
+    if prof == "1-android-ufi":
+        slot_note = f"仅对活动原厂安卓 _{android_slot} 槽执行 Root / UFI-TOOLS 写入（不触碰对面 _{openwrt_slot} 槽）"
+    elif prof == "3-dual-full":
+        slot_note = (
+            f"一阶段 BROM 将 OpenWrt 写入对面 _{openwrt_slot} 槽（原厂安卓 _{android_slot} 槽暂不改） -> "
+            f"二阶段待 OpenWrt 启动校验通过后再对安卓 _{android_slot} 槽写入 Root"
+        )
+    else:
+        slot_note = f"原厂安卓 _{android_slot} 槽保持原样不改 -> OpenWrt 写入对面 _{openwrt_slot} 槽"
+    has_agdsp_op = prof != "1-android-ufi" and any(
+        isinstance(o, dict) and o.get("partition") == f"l_agdsp_{openwrt_slot}"
+        for o in (bld.get("operations") or [])
+    )
+    if prof != "1-android-ufi" and openwrt_slot == "a":
+        slot_note += "\n• ℹ️ 检测到本机 OTA 后安卓位于 _b 槽：已启用对称 B→A 映射、重打包 initramfs（已在 B28 实机冷启验证通过）；请仍妥善保存原厂备份。"
+    if has_agdsp_op:
+        slot_note += f"\n• ℹ️ 检测到原厂对面槽 l_agdsp_{openwrt_slot} 非空（常见于多次 OTA）：本次将自动全零清空以防 UEFI 预启安卓音频 DSP 卡死。"
+    return slot_note
 
 
 def _abort_walk_error(exc: OSError) -> None:
@@ -2163,6 +2199,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         def _choose_session_dir(self) -> None:
             chosen = filedialog.askdirectory(initialdir=str(self.workspace_dir), title="选择备份与工作目录（建议纯英文路径且预留 >= 15 GB）")
             if chosen:
+                chosen_p = Path(chosen)
+                if _has_reparse_in_ancestry(chosen_p):
+                    messagebox.showerror("不安全的工作目录", f"拒绝使用符号链接/目录联接路径作为工作目录：\n{chosen_p}")
+                    return
                 self.session_dir_var.set(chosen)
                 self._refresh_env_cards_async()
 
@@ -3295,19 +3335,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     t_mb = round(int(a_stage.get(f"{t_part}_bytes") or a_stage.get("trustos_a_bytes") or 0) / (1024 * 1024), 2)
                     i_mb = round(int(a_stage.get(f"{i_part}_bytes") or a_stage.get("init_boot_a_bytes") or 0) / (1024 * 1024), 2)
                     a_stage_txt = f"\n• 方案 3 二阶段安卓 _{android_slot} 写入（OpenWrt 启动后经读回核验写入）：{t_part} ({t_mb} MiB)、{i_part} ({i_mb} MiB)"
-                if prof == "1-android-ufi":
-                    slot_note = f"仅对活动原厂安卓 _{android_slot} 槽执行 Root / UFI-TOOLS 写入（不触碰对面 _{openwrt_slot} 槽）"
-                elif prof == "3-dual-full":
-                    slot_note = (
-                        f"一阶段 BROM 将 OpenWrt 写入对面 _{openwrt_slot} 槽（原厂安卓 _{android_slot} 槽暂不改） -> "
-                        f"二阶段待 OpenWrt 启动校验通过后再对安卓 _{android_slot} 槽写入 Root"
-                    )
-                else:
-                    slot_note = f"原厂安卓 _{android_slot} 槽保持原样不改 -> OpenWrt 写入对面 _{openwrt_slot} 槽"
-                if prof != "1-android-ufi" and openwrt_slot == "a":
-                    slot_note += "\n• ℹ️ 检测到本机 OTA 后安卓位于 _b 槽：已启用对称 B→A 映射、重打包 initramfs，并将已填充的 l_agdsp_a 全零清空（已在 B28 实机冷启验证通过）；请仍妥善保存原厂备份。"
-                elif prof != "1-android-ufi" and bld.get("l_agdsp_zeroed_for_openwrt"):
-                    slot_note += f"\n• ℹ️ 检测到原厂对面槽 l_agdsp_{openwrt_slot} 非空（常见于多次 OTA）：本次将自动全零清空以防 UEFI 预启安卓音频 DSP 卡死。"
+                slot_note = _format_slot_preview_note(prof, android_slot, openwrt_slot, fl)
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
                 tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}

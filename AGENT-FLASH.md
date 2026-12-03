@@ -101,8 +101,9 @@ Present the dry-run JSON output to the user:
 - Active Android slot (`android_slot`) & OpenWrt target slot (`openwrt_slot`)
 - Partition write list & total MiB (`0` writes to `FORBIDDEN_PARTITIONS`, `0` writes to the active Android slot `_{android_slot}` if Profile 2)
 - Backup directory location
+- Dry-run plan digest (`plan_sha256` from the JSON output)
 
-Wait for confirmation, then proceed to Step 5.
+Wait for confirmation, then proceed to Step 5 (pass the recorded `plan_sha256` to `--expected-plan-sha256`).
 
 ---
 
@@ -111,6 +112,7 @@ Wait for confirmation, then proceed to Step 5.
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py flash `
   --plan build\device-session\build\flash_plan.json `
+  --expected-plan-sha256 "<PLAN_SHA256>" `
   --webui-password "<WEBUI_PASSWORD>" `
   --execute
 ```
@@ -151,6 +153,7 @@ Confirm:
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py provision-android `
   --plan build\device-session\build\flash_plan.json `
+  --expected-plan-sha256 "<PLAN_SHA256>" `
   --credentials-file build\device-session\build\openwrt-credentials.json
 ```
 

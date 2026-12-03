@@ -6,14 +6,16 @@ import json
 import lzma
 import os
 import platform
+import re
 import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 def _match_verified_root_rel_lexical(path: Path, root: Path) -> str:
     """Match path strictly inside root lexically (immune to post-auth symlink redirection), preserving suffix case."""
@@ -253,6 +255,32 @@ def is_link_or_reparse(path: Path) -> bool:
     return False
 
 
+def has_link_or_reparse_in_ancestry(
+    path: Path,
+    *,
+    check_fn: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Return True if path or any ancestor directory is a symlink, junction, or reparse point."""
+    fn = check_fn or is_link_or_reparse
+    cur = Path(os.path.abspath(os.fspath(path)))
+    chain: list[Path] = []
+    while True:
+        chain.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for comp in reversed(chain):
+        if sys.platform == "darwin" and os.fspath(comp) in ("/tmp", "/var", "/etc"):
+            try:
+                if os.path.islink(comp) and os.readlink(comp) == f"private{comp}":
+                    continue
+            except OSError:
+                pass
+        if fn(comp):
+            return True
+    return False
+
+
 def windows_system_dir() -> Path:
     """Resolve the genuine Windows System32 directory via kernel32!GetSystemDirectoryW without mutable PATH/env."""
     if sys.platform != "win32":
@@ -388,12 +416,17 @@ class AuthContext:
         password: str | None = None,
         source: str = "default_probe",
         credentials_file: Path | None = None,
+        ssh_host_key_sha256: str | None = None,
     ) -> None:
         self.host = host
         self.username = username
         self._password = password
         self.source = source
         self.credentials_file = str(credentials_file) if credentials_file else None
+        raw_hk = (ssh_host_key_sha256 or "").strip().lower()
+        if raw_hk and not re.fullmatch(r"[0-9a-f]{64}", raw_hk):
+            raise ValueError(f"Invalid ssh_host_key_sha256 fingerprint: {ssh_host_key_sha256!r}")
+        self.ssh_host_key_sha256: str | None = raw_hk or None
 
     @property
     def password(self) -> str | None:
@@ -409,54 +442,155 @@ class AuthContext:
             "host": self.host,
             "username": self.username,
             "password_configured": bool(self._password),
+            "host_key_pinned": bool(self.ssh_host_key_sha256),
             "source": self.source,
             "credentials_file": self.credentials_file,
         }
 
     def __repr__(self) -> str:
-        return f"AuthContext(host={self.host!r}, source={self.source!r}, password_configured={bool(self._password)})"
+        return (
+            f"AuthContext(host={self.host!r}, source={self.source!r}, "
+            f"password_configured={bool(self._password)}, host_key_pinned={bool(self.ssh_host_key_sha256)})"
+        )
+
+
+def _normalize_pin_sha256(val: object) -> str | None:
+    if val is None:
+        return None
+    raw = str(val).strip().lower()
+    if not raw:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", raw):
+        raise ValueError(f"Invalid ssh_host_key_sha256 fingerprint: {val!r}")
+    return raw
 
 
 def resolve_auth_context(
     *,
     explicit_password: str | None = None,
-    credentials_file: Path | None = None,
+    credentials_file: Path | str | None = None,
     host: str = "192.168.77.1",
     username: str = "root",
+    ssh_host_key_sha256: str | None = None,
 ) -> AuthContext:
-    """Build unified AuthContext preferring explicit password, then generated credentials file."""
+    """Build unified AuthContext preferring explicit password, then generated credentials file, carrying pinned host key."""
+    if isinstance(credentials_file, Path):
+        cred_p: Path | None = credentials_file
+    elif isinstance(credentials_file, str):
+        stripped = credentials_file.strip()
+        cred_p = Path(stripped) if stripped else None
+    else:
+        cred_p = None
+    cred_data: dict[str, Any] = {}
+    if cred_p is not None and cred_p.is_file():
+        loaded = read_json(cred_p)
+        if isinstance(loaded, dict):
+            cred_data = loaded
+    saved_pin = _normalize_pin_sha256(ssh_host_key_sha256)
+    if saved_pin is None:
+        saved_pin = _normalize_pin_sha256(cred_data.get("ssh_host_key_sha256"))
+    if saved_pin is None and cred_p is not None:
+        hk_file = cred_p.parent / "openwrt-host-key.json"
+        if hk_file.is_file():
+            hk_loaded = read_json(hk_file)
+            if isinstance(hk_loaded, dict):
+                saved_pin = _normalize_pin_sha256(hk_loaded.get("ssh_host_key_sha256"))
+
     if explicit_password:
         return AuthContext(
             host=host,
             username=username,
             password=explicit_password,
             source="explicit_password",
-            credentials_file=credentials_file,
+            credentials_file=cred_p,
+            ssh_host_key_sha256=saved_pin,
         )
-    if credentials_file is not None and credentials_file.is_file():
-        data = read_json(credentials_file)
-        pw = data.get("password")
-        if pw:
-            return AuthContext(
-                host=data.get("host", host),
-                username=data.get("username", username),
-                password=pw,
-                source="credentials_file",
-                credentials_file=credentials_file,
-            )
-    return AuthContext(host=host, username=username, password=None, source="default_probe", credentials_file=credentials_file)
+    pw = cred_data.get("password")
+    if pw:
+        return AuthContext(
+            host=cred_data.get("host", host),
+            username=cred_data.get("username", username),
+            password=pw,
+            source="credentials_file",
+            credentials_file=cred_p,
+            ssh_host_key_sha256=saved_pin,
+        )
+    return AuthContext(
+        host=host,
+        username=username,
+        password=None,
+        source="default_probe",
+        credentials_file=cred_p,
+        ssh_host_key_sha256=saved_pin,
+    )
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def scan_file_digest_and_zero(
+    path: Path,
+    *,
+    compute_sha256: bool = True,
+    check_zero: bool = True,
+    max_scan_bytes: int | None = None,
+    stop_on_nonzero: bool = False,
+    chunk_size: int = 1 << 20,
+) -> tuple[str | None, int, bool]:
+    """Stream-scan a file once for optional SHA-256 digest, scanned byte count, and all-zero status."""
+    h = hashlib.sha256() if compute_sha256 else None
+    zero_blk = (b"\x00" * chunk_size) if check_zero else b""
+    remaining = max_scan_bytes
+    total = 0
+    all_zero = True
+    with path.open("rb") as fh:
+        while remaining is None or remaining > 0:
+            to_read = chunk_size if remaining is None else min(chunk_size, remaining)
+            chunk = fh.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+            if h is not None:
+                h.update(chunk)
+            if check_zero and all_zero:
+                if len(chunk) == len(zero_blk):
+                    if chunk != zero_blk:
+                        all_zero = False
+                elif any(chunk):
+                    all_zero = False
+                if not all_zero and stop_on_nonzero and h is None:
+                    break
+    return (h.hexdigest() if h is not None else None), total, all_zero
+
+
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+    return str(scan_file_digest_and_zero(path, compute_sha256=True, check_zero=False)[0])
+
+
+def file_has_nonzero_bytes(path: Path, chunk_size: int = 262144) -> bool:
+    """Stream-scan an entire partition dump, returning True as soon as any non-zero byte appears."""
+    return not scan_file_digest_and_zero(
+        path,
+        compute_sha256=False,
+        check_zero=True,
+        stop_on_nonzero=True,
+        chunk_size=chunk_size,
+    )[2]
+
+
+def file_is_all_zero(path: Path, *, max_scan_bytes: int | None = None, chunk_size: int = 1 << 20) -> bool:
+    """Return True if file (or its initial max_scan_bytes prefix) contains only 0x00 bytes."""
+    return scan_file_digest_and_zero(
+        path,
+        compute_sha256=False,
+        check_zero=True,
+        max_scan_bytes=max_scan_bytes,
+        stop_on_nonzero=True,
+        chunk_size=chunk_size,
+    )[2]
 
 
 def _match_verified_root_rel(path: Path, root: Path, *, allow_disk_resolve: bool = True) -> str:
@@ -521,8 +655,37 @@ def read_json(path: Path) -> Any:
 
 
 def write_json(path: Path, obj: Any) -> None:
+    """Atomically write UTF-8 JSON to disk via temp file + fsync + os.replace, refusing link/reparse targets."""
+    if is_link_or_reparse(path) or is_link_or_reparse(path.parent):
+        raise ValueError(f"Refusing symlink/junction/reparse JSON target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if is_link_or_reparse(path.parent):
+        raise ValueError(f"Refusing symlink/junction/reparse JSON parent: {path.parent}")
+    payload = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if is_link_or_reparse(path):
+            raise ValueError(f"Refusing symlink/junction/reparse JSON target before replace: {path}")
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def align_up(value: int, page_size: int) -> int:
@@ -646,6 +809,22 @@ def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> by
     blk[fallback_off] = fb_succ | (fb_tries << 4) | 14
     struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
     return bytes(blk)
+
+
+def derive_expected_rollback_bcab(stock_bcab: bytes, android_slot: str) -> bytes:
+    """Preserve live Android BCAB when targeting android_slot and bootable, else canonical permanent BCAB."""
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot {android_slot!r}")
+    canonical = build_slot_bcab_block(android_slot, trial=False)
+    try:
+        info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + stock_bcab)
+    except ValueError:
+        return canonical
+    slot_meta = info["slots"][android_slot]
+    slot_bootable = bool(slot_meta["successful"] or slot_meta["tries_remaining"])
+    if info.get("suffix") == f"_{android_slot}" and slot_bootable:
+        return stock_bcab
+    return canonical
 
 
 def parse_avb_footer(image: bytes) -> dict[str, int]:

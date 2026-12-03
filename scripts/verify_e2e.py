@@ -33,6 +33,8 @@ from common import (
     PROFILES,
     REPO_ROOT,
     AuthContext,
+    opposite_slot,
+    read_json,
     resolve_auth_context,
     resolve_tool,
     win_no_window_kwargs,
@@ -60,6 +62,8 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
             "wifi_device",
             "cmdline",
             "bootargs",
+            "linux_slot",
+            "android_slot",
             "openwrt_id",
             "button_long",
             "usb_get",
@@ -71,8 +75,38 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
             df_line = line.strip()
 
     evidence_text = f"{fields.get('cmdline', '')} {fields.get('bootargs', '')}"
-    m_slot = re.search(r"(?:(?:androidboot|sprdboot)\.)?slot_suffix=(_[ab])\b", evidence_text)
-    slot_suffix = m_slot.group(1) if m_slot else "UNKNOWN"
+    kernel_linux_slots = [
+        s.lower()
+        for s in re.findall(r"(?:(?:androidboot|sprdboot)\.)?slot_suffix=_([ab])\b", evidence_text)
+    ]
+    raw_linux_slot = (fields.get("linux_slot") or "").strip().lower()
+    raw_android_slot = (fields.get("android_slot") or "").strip().lower()
+    slot_candidates: list[str] = []
+    if raw_linux_slot in ("a", "b"):
+        slot_candidates.append(raw_linux_slot)
+    slot_candidates.extend(kernel_linux_slots)
+    if raw_android_slot in ("a", "b"):
+        slot_candidates.append(opposite_slot(raw_android_slot))
+    slot_conflict = len(set(slot_candidates)) > 1
+    if slot_conflict:
+        slot_suffix = "CONFLICT"
+        linux_slot = "CONFLICT"
+        android_slot = "CONFLICT"
+        ev_src = "CONFLICT"
+    elif slot_candidates:
+        linux_slot = slot_candidates[0]
+        slot_suffix = f"_{linux_slot}"
+        android_slot = opposite_slot(linux_slot)
+        ev_src = (
+            "/run/mu300/linux-slot"
+            if raw_linux_slot in ("a", "b")
+            else ("/proc/cmdline|bootargs" if kernel_linux_slots else "/run/mu300/android-slot")
+        )
+    else:
+        slot_suffix = "UNKNOWN"
+        linux_slot = "UNKNOWN"
+        android_slot = "UNKNOWN"
+        ev_src = "UNAVAILABLE"
     board_id = fields.get("board_id") or ""
     if not board_id or board_id.upper() == "UNKNOWN":
         m_board = re.search(r"\bzteboot\.zte_boardid=(\d+)\b", evidence_text)
@@ -94,7 +128,10 @@ def _parse_openwrt_boot_evidence(out: str) -> dict[str, Any]:
         "board_id": board_id or "UNKNOWN",
         "wifi_device": fields.get("wifi_device") or "UNKNOWN",
         "slot_suffix": slot_suffix,
-        "slot_evidence_source": "/proc/cmdline|bootargs" if m_slot else "UNAVAILABLE",
+        "linux_slot": linux_slot,
+        "android_slot": android_slot,
+        "slot_evidence_source": ev_src,
+        "slot_evidence_conflict": slot_conflict,
         "active_os": active_os,
         "button_long": fields.get("button_long") or "",
         "rootfs_df": df_line,
@@ -113,8 +150,30 @@ def _probe_openwrt(
         "active_os": "UNKNOWN",
         "slot_suffix": "UNKNOWN",
     }
+    eff_pin = auth_ctx.ssh_host_key_sha256
+    if eff_pin is None and isinstance(plan, dict) and plan.get("out_dir"):
+        p_out = Path(str(plan["out_dir"]))
+        for fname in ("openwrt-credentials.json", "openwrt-host-key.json"):
+            kf = p_out / fname
+            if kf.is_file():
+                try:
+                    kdata = read_json(kf)
+                    if isinstance(kdata, dict):
+                        hk = str(kdata.get("ssh_host_key_sha256") or "").strip().lower()
+                        if re.fullmatch(r"[0-9a-f]{64}", hk):
+                            eff_pin = hk
+                            break
+                except Exception:
+                    pass
     try:
-        ssh = connect_ssh(host, username=auth_ctx.username, passwords=auth_ctx.candidate_passwords(), timeout=5.0)
+        ssh_kw: dict[str, Any] = {
+            "username": auth_ctx.username,
+            "passwords": auth_ctx.candidate_passwords(),
+            "timeout": 5.0,
+        }
+        if eff_pin is not None:
+            ssh_kw["pinned_host_key"] = eff_pin
+        ssh = connect_ssh(host, **ssh_kw)
     except Exception as exc:
         msg = _redact_secret(str(exc), auth_ctx.password)
         report["error"] = msg
@@ -132,13 +191,15 @@ def _probe_openwrt(
                 return report
         _, out, _ = ssh_run(
             ssh,
-            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\n' "
+            "printf 'model=%s\\nboard_id=%s\\nwifi_device=%s\\nopenwrt_id=%s\\ncmdline=%s\\nbootargs=%s\\nlinux_slot=%s\\nandroid_slot=%s\\nbutton_long=%s\\nusb_get=%s\\nusb_mode=%s\\n' "
             "\"$(cat /etc/mu300/model 2>/dev/null)\" "
             "\"$(cat /proc/driver/board_id 2>/dev/null)\" "
             "\"$(uci -q get unisoc_modem.main.wifi_device 2>/dev/null)\" "
             "\"$(grep -m1 '^DISTRIB_ID=' /etc/openwrt_release 2>/dev/null | cut -d= -f2 | tr -d \"'\\\"\")\" "
             "\"$(tr '\\r\\n' '  ' </proc/cmdline 2>/dev/null)\" "
             "\"$(tr '\\0\\r\\n' '   ' </proc/device-tree/chosen/bootargs 2>/dev/null)\" "
+            "\"$(cat /run/mu300/linux-slot 2>/dev/null || true)\" "
+            "\"$(cat /run/mu300/android-slot 2>/dev/null || true)\" "
             "\"$(uci -q get unisoc_modem.main.f50pro_button_long 2>/dev/null)\" "
             "\"$(/usr/libexec/unisoc-modem/device-usb get 2>/dev/null || true)\" "
             "\"$(m=$(sed -n 's/^mode=//p' /etc/unisoc-modem/usb-boot.conf 2>/dev/null | head -n 1); [ -n \"$m\" ] && printf '%s' \"$m\" || uci -q get u30pro.usb.mode || true)\" && "
@@ -436,8 +497,22 @@ def verify_environment(
     expected_android_slot: str | None = None,
 ) -> dict[str, Any]:
     """Audit host gateway isolation plus active OpenWrt and/or Android runtime health cleanly."""
-    exp_ow = expected_openwrt_slot or "_b"
-    exp_and = expected_android_slot or "_a"
+    exp_ow: str | None = (
+        f"_{expected_openwrt_slot.lstrip('_').lower()}" if expected_openwrt_slot else None
+    )
+    exp_and: str | None = (
+        f"_{expected_android_slot.lstrip('_').lower()}" if expected_android_slot else None
+    )
+    if exp_ow is not None and exp_ow not in ("_a", "_b"):
+        raise ValueError(f"Invalid expected_openwrt_slot: {expected_openwrt_slot!r}")
+    if exp_and is not None and exp_and not in ("_a", "_b"):
+        raise ValueError(f"Invalid expected_android_slot: {expected_android_slot!r}")
+    if exp_ow is not None and exp_and is not None and exp_ow == exp_and:
+        raise ValueError(f"Conflicting identical expected slots: {exp_ow!r}")
+    if exp_ow is not None and exp_and is None and exp_ow in ("_a", "_b"):
+        exp_and = f"_{opposite_slot(exp_ow[1:])}"
+    if exp_and is not None and exp_ow is None and exp_and in ("_a", "_b"):
+        exp_ow = f"_{opposite_slot(exp_and[1:])}"
     plan_obj = None
     if plan_path is not None:
         if not plan_path.is_file():
@@ -460,13 +535,17 @@ def verify_environment(
             raise ValueError(f"Invalid openwrt_slot {p_ow!r} in {plan_path}")
         if p_and is not None and p_ow is not None and p_and == p_ow:
             raise ValueError(f"Conflicting identical slots ({p_and!r}) in {plan_path}")
-        if expected_openwrt_slot is None and p_ow in ("a", "b"):
+        if exp_ow is not None and p_ow in ("a", "b") and exp_ow != f"_{p_ow}":
+            raise ValueError(f"Explicit --expected-openwrt-slot={exp_ow!r} conflicts with plan openwrt_slot '_{p_ow}'")
+        if exp_and is not None and p_and in ("a", "b") and exp_and != f"_{p_and}":
+            raise ValueError(f"Explicit --expected-android-slot={exp_and!r} conflicts with plan android_slot '_{p_and}'")
+        if exp_ow is None and p_ow in ("a", "b"):
             exp_ow = f"_{p_ow}"
-        elif expected_openwrt_slot is None and p_and in ("a", "b"):
+        elif exp_ow is None and p_and in ("a", "b"):
             exp_ow = "_b" if p_and == "a" else "_a"
-        if expected_android_slot is None and p_and in ("a", "b"):
+        if exp_and is None and p_and in ("a", "b"):
             exp_and = f"_{p_and}"
-        elif expected_android_slot is None and p_ow in ("a", "b"):
+        elif exp_and is None and p_ow in ("a", "b"):
             exp_and = "_b" if p_ow == "a" else "_a"
     ctx = auth_context or resolve_auth_context(
         explicit_password=root_password,
@@ -486,6 +565,15 @@ def verify_environment(
     include_android_usb = bool(profile and profile["android_root"])
     host_routes = audit_default_routes(include_zte_android=include_android_usb)
     ow = _probe_openwrt(openwrt_host, ctx, check_openclash, plan=plan_obj) if need_ow else {}
+    if exp_ow is None or exp_and is None:
+        live_ow = str(ow.get("linux_slot") or "").lower()
+        if live_ow in ("a", "b"):
+            exp_ow = exp_ow or f"_{live_ow}"
+            exp_and = exp_and or f"_{opposite_slot(live_ow)}"
+        elif ow.get("active_os") == "openwrt" and ow.get("slot_suffix") in ("_a", "_b"):
+            sfx = str(ow["slot_suffix"])
+            exp_ow = exp_ow or sfx
+            exp_and = exp_and or f"_{opposite_slot(sfx[1:])}"
     matched_ow = ow.get("plan_identity_verified") is True
     if need_an and not (plan_obj is not None and matched_ow and expected_active_os == "auto"):
         an = _probe_android(adb_exe, serial=serial, plan=plan_obj)
@@ -495,6 +583,9 @@ def verify_environment(
     active_os = expected_active_os
     if plan_obj is not None and expected_active_os == "auto" and matched_ow != matched_an:
         active_os = "openwrt" if matched_ow else "android"
+    roles_established = bool(exp_ow in ("_a", "_b") and exp_and in ("_a", "_b"))
+    eff_ow = exp_ow if exp_ow in ("_a", "_b") else "_b"
+    eff_and = exp_and if exp_and in ("_a", "_b") else "_a"
     usb_functions = set(str(an.get("usb_config", "")).split(","))
     active_usb_functions = set(str(an.get("usb_state", "")).split(","))
     if (matched_an and active_os == "android" and host_routes.get("usb_interface_unobserved")
@@ -508,9 +599,15 @@ def verify_environment(
         android=an,
         check_openclash=check_openclash,
         expected_active_os=active_os,
-        expected_openwrt_slot=exp_ow,
-        expected_android_slot=exp_and,
+        expected_openwrt_slot=eff_ow,
+        expected_android_slot=eff_and,
     )
+    if not roles_established:
+        verdict["checks"]["slot_role_binding"] = {
+            "status": "FAIL",
+            "detail": "Cannot establish Android/OpenWrt A/B slot roles without --plan, explicit --expected-*-slot, or live OpenWrt /run/mu300/linux-slot evidence",
+        }
+        verdict["overall_status"] = "FAIL"
     if plan_obj is not None:
         matched = (matched_ow if active_os == "openwrt" else matched_an if active_os == "android" else matched_ow != matched_an)
         verdict["checks"]["plan_device_identity"] = {
@@ -539,8 +636,11 @@ def main() -> int:
     parser.add_argument("--openwrt-host", default="192.168.77.1")
     parser.add_argument("--root-password")
     parser.add_argument("--credentials-file", type=Path)
+    parser.add_argument("--ssh-host-key-sha256")
     parser.add_argument("--profile", choices=list(PROFILES))
     parser.add_argument("--expected-active-os", default="auto", choices=["auto", "openwrt", "android"])
+    parser.add_argument("--expected-openwrt-slot", choices=["a", "b", "_a", "_b"])
+    parser.add_argument("--expected-android-slot", choices=["a", "b", "_a", "_b"])
     parser.add_argument("--openclash", action="store_true")
     parser.add_argument("--adb-serial")
     parser.add_argument("--plan", type=Path, help="Optional flash_plan.json to bind expected Android/OpenWrt A/B slot layout")
@@ -555,9 +655,20 @@ def main() -> int:
         if args.credentials_file is None or args.credentials_file.is_absolute()
         else (REPO_ROOT / args.credentials_file)
     )
+    auth_ctx = (
+        resolve_auth_context(
+            explicit_password=args.root_password,
+            credentials_file=cred,
+            host=args.openwrt_host,
+            ssh_host_key_sha256=args.ssh_host_key_sha256,
+        )
+        if args.ssh_host_key_sha256
+        else None
+    )
     rep = verify_environment(
         openwrt_host=args.openwrt_host,
         root_password=args.root_password,
+        auth_context=auth_ctx,
         credentials_file=cred,
         profile_id=args.profile,
         expected_active_os=args.expected_active_os,
@@ -566,6 +677,8 @@ def main() -> int:
         serial=args.adb_serial,
         out_path=out,
         plan_path=plan_p,
+        expected_openwrt_slot=args.expected_openwrt_slot,
+        expected_android_slot=args.expected_android_slot,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep["overall_status"] == "PASS" else 1
