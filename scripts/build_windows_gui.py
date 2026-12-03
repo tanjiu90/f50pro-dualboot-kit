@@ -131,6 +131,13 @@ QUICKSTART_TXT = """============================================================
 
 如遇报错，底部会自动弹出「自动排查诊断」与「一键修复」按钮，也可点击
 「导出脱敏诊断报告」发群排查（仅导出白名单字段与结构化事件，自动隐藏密码、设备标识与路径）。
+
+【开源协议与严禁商用声明】
+本工具包原创代码与图形助手采用 PolyForm Noncommercial License 1.0.0（详见同目录
+LICENSE 与 NOTICE），仅限个人自用、学习研究及保留署名的非商业分享；未经原作者
+tanjiu90 事先书面授权，严禁用于闲鱼/淘宝/拼多多售卖预刷设备、收费代刷、付费转售
+整合包或任何商业盈利用途。所含第三方上游开源组件仍遵循各自原协议（见
+THIRD_PARTY_NOTICES.md）。
 """
 
 
@@ -470,6 +477,19 @@ def build_portable_gui(
         raise RuntimeError(f"Expected built executable missing: {exe_path}")
 
     (app_dir / "使用说明-请先解压再双击运行.txt").write_text(QUICKSTART_TXT, encoding="utf-8")
+    for doc_name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+        if not use_working_tree:
+            doc_blob = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", f"{commit_sha}:{doc_name}"],
+                capture_output=True,
+                check=True,
+            ).stdout
+        else:
+            doc_blob = (REPO_ROOT / doc_name).read_bytes()
+        doc_viols = _scan_bytes_sanitization(doc_name, doc_blob)
+        if doc_viols:
+            raise RuntimeError(f"Refusing to package {doc_name} due to sanitization violations: {doc_viols}")
+        (app_dir / doc_name).write_bytes(doc_blob)
 
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     if output_zip.exists():

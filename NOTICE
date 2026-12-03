@@ -1,0 +1,21 @@
+Required Notice: Copyright (c) 2026 tanjiu90 (https://github.com/tanjiu90/f50pro-dualboot-kit). Licensed under PolyForm Noncommercial License 1.0.0. Unauthorized commercial use is strictly prohibited.
+
+# 开源与非商业使用声明 / License & Noncommercial Notice
+
+本项目（`f50pro-dualboot-kit`）原创代码、刷机与校验脚本、Windows 图形助手、离线补丁与扩展引擎、界面定制及文档均采用 **PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`)** 授权（完整英文法律条款见同目录 `LICENSE` 文件）。
+
+## 1. 允许的使用方式（免费）/ Permitted Uses (Free)
+- **个人自用、学习研究、技术实验与非商业分享**（包括研究 `UMS9632` / `MU3356` 双系统启动流程、自刷自用设备、提交 Issue / PR 改进）。
+- 在遵守 `LICENSE` 条款的前提下进行非商业二次分发时，**必须完整保留**根目录 `LICENSE`、本 `NOTICE` 文件、所有 `Required Notice:` 版权声明及原作者 `tanjiu90` 署名。
+
+## 2. 严格禁止的未经授权商业行为 / Strictly Prohibited Commercial Uses
+未经原作者 **`tanjiu90`** 事先**书面授权**，严禁以任何直接或间接方式将本软件（含修改版、二次打包版、镜像整合包或衍生固件）用于商业用途，包括但不限于：
+- 在闲鱼、淘宝、拼多多、拼店、跨境电商、微商或线下渠道销售预刷/集成有本软件、固件包或补丁的设备；
+- 提供收费代刷、远程有偿刷机、付费解锁/调试或付费技术支持服务；
+- 通过收费社群、付费网盘、付费下载站、引流返利或会员积分墙转售、分发本工具包或固件整合包；
+- 去除、篡改版权声明或伪冒原创后用于商业硬件、商业软件或商业服务盈利。
+
+> 如需商业合作或商业授权，请通过 GitHub 仓库（`https://github.com/tanjiu90/f50pro-dualboot-kit`）联系作者 **`tanjiu90`** 获取正式书面授权。
+
+## 3. 第三方开源组件授权边界 / Third-Party Open-Source Boundaries
+上述 `PolyForm-Noncommercial-1.0.0` 非商业限制**仅适用于本项目原创成果**。本仓库或发布资产中所引用、调用或打包的第三方上游开源组件与工具（例如 OpenWrt、Linux Kernel、Magisk、OpenClash、Mihomo、`spd_dump` / `spreadtrum_flash`、Android SDK Platform Tools、`u30pro_openwrt` 等）仍继续严格遵循各自原有的上游开源协议（GPL-2.0 / GPL-3.0 / Apache-2.0 等）；其对应源码链接与许可归属详见 `THIRD_PARTY_NOTICES.md`。

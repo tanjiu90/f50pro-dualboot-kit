@@ -4,6 +4,8 @@ Turnkey, sanitized, **pure-Python (zero-WSL)** toolkit for backing up, building,
 
 Designed for **one-click per-OS selective download & deployment** and **autonomous AI Agent flashing** (`AGENT-FLASH.md`).
 
+> **开源与授权协议 (`PolyForm-Noncommercial-1.0.0`)**：本项目原创代码与工具包仅供个人自用、学习与非商业研究，**严禁未经作者书面授权用于任何商业用途**（包括但不限于闲鱼/淘宝/拼多多等平台售卖预刷设备、收费代刷、付费倒卖整合包或去署名二次打包盈利）。第三方上游开源组件仍按各自原协议授权，详见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 > **新手入门 / 零基础用户**：
 > - **Windows 图形一键助手（最推荐，免装 Python / Git）**：在 [Releases 页面](https://github.com/tanjiu90/f50pro-dualboot-kit/releases/latest)下载 **`F50Pro-Flasher-win64.zip`**，完整解压后双击 **`F50Pro-Flasher.exe`**（自动拉取 GitHub 最新版 + 国内镜像加速 + 实时 USB 设备雷达 + 自动预装 `--force --all` 展锐驱动 + 报错自动排查一键修复）。
 > - **详细图文/命令行指南**：[docs/beginner-guide.md](docs/beginner-guide.md)（手把手教你备份原厂分区、一键双系统及回退）。
@@ -173,4 +175,16 @@ Run preflight + bootstrap + full BROM backup + inspect first, then build Profile
 - [docs/architecture.md](docs/architecture.md) — Unisoc `MU3356` A/B layout, `DHTB`/`AVB0` internals, `BCAB` control
 - [docs/recovery-and-safety.md](docs/recovery-and-safety.md) — BROM entry, WinUSB driver setup, rollback & recovery
 - [docs/openclash-template-guide.md](docs/openclash-template-guide.md) — Offline OpenClash deployment & adding custom subscriptions
+- [LICENSE](LICENSE) — PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`)
+- [NOTICE](NOTICE) — 原创非商业授权范围、禁商说明与第三方组件边界声明
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream attributions & licenses
+
+---
+
+## License / 开源与授权协议
+
+- **Original Work (`PolyForm-Noncommercial-1.0.0`)**: Copyright (c) 2026 `tanjiu90`. All original scripts, Python/Tkinter GUI helper, firmware/rootfs assembly & update orchestration, custom OpenWrt addons/patches, UI customizations, and documentation in this repository are licensed under **[PolyForm Noncommercial License 1.0.0](LICENSE)** (see also [NOTICE](NOTICE)).
+  - **允许（免费）**：个人自用、技术学习、非商业实验与研究，以及保留完整版权、`LICENSE`、`NOTICE` 与原作者署名的非商业分享。
+  - **严禁未授权商用**：未经作者 **`tanjiu90`** 事先**书面授权**，严格禁止任何直接或间接的商业用途，包括但不限于：在闲鱼/淘宝/拼多多或线下销售预刷本固件或工具包的设备、提供有偿代刷/解锁服务、在收费群/付费网盘/积分下载站转售分发本工具包或整合包、或去除署名集成至商业产品中盈利。
+  - **商业授权联系**：如需商业合作或书面商业授权，请通过 GitHub 仓库（`https://github.com/tanjiu90/f50pro-dualboot-kit`）联系作者 **`tanjiu90`**。
+- **Third-Party Components**: All third-party upstream open-source tools and components (`OpenWrt`, `Linux`, `Magisk`, `OpenClash`, `Mihomo`, `spd_dump`, `Android SDK Platform Tools`, `u30pro_openwrt`, etc.) remain governed by their own respective open-source licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

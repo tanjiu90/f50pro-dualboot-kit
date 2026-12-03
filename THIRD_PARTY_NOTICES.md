@@ -1,6 +1,6 @@
 # Third-Party Components & Licenses
 
-This repository provides original orchestration scripts, offline patch builders, device hardware profiles, tests, and documentation under the MIT License. Pre-built third-party open-source/upstream tools referenced in `assets/release-manifest.json` and the `v1.0.0` Release bundle retain their respective licenses:
+This repository provides original orchestration scripts, offline patch builders, device hardware profiles, tests, and documentation under the PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0` — noncommercial use only; commercial use requires prior written authorization from `tanjiu90`, see [LICENSE](LICENSE) and [NOTICE](NOTICE)). Pre-built third-party open-source/upstream tools referenced in `assets/release-manifest.json` and release bundles retain their respective licenses:
 
 1. **OpenWrt (`25.12.6` aarch64_generic) & packages (`dnsmasq-full`, `ruby`, `luci-compat`, `unzip`, etc.)** — GPL-2.0 / Apache-2.0 / respective package licenses (`https://openwrt.org/`).
 2. **`u30pro_openwrt` (`devices/f50pro` kernel/initramfs/userspace framework)** — `https://github.com/kanoqwq/u30pro_openwrt`.
