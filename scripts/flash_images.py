@@ -101,6 +101,18 @@ def _token(val: object) -> str:
     return f'"{s}"'
 
 
+def _file_is_all_zero(path: Path) -> bool:
+    """Return True if every byte in *path* is 0x00 using bounded streaming reads."""
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            if any(chunk):
+                return False
+    return True
+
+
 def validate_plan_safety(plan: dict[str, Any]) -> None:
     """Enforce profile allowlists, symmetric A/B slot bounds, forbidden partitions, and artifact digests."""
     prof_id = plan["profile"]
@@ -151,6 +163,13 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
             raise ValueError(f"Size mismatch for {part}: file={actual_sz} declared={declared_sz}")
         if spec.get("exact_size") is not None and declared_sz != spec["exact_size"]:
             raise ValueError(f"Partition '{part}' requires exact length {spec['exact_size']} B, got {declared_sz}")
+        if spec.get("must_be_all_zero"):
+            if not _file_is_all_zero(fpath):
+                raise ValueError(f"Partition '{part}' payload must contain only zero bytes")
+            if part_caps is not None and part in part_caps and part_caps[part] > 0 and declared_sz != part_caps[part]:
+                raise ValueError(
+                    f"Zero-wipe artifact for '{part}' must match full GPT capacity ({part_caps[part]} B), got {declared_sz} B"
+                )
         if part == "misc":
             artifact = fpath.read_bytes()
             boot_control = parse_boot_control(bytes(MISC_BC_OFFSET) + artifact)
@@ -180,7 +199,17 @@ def validate_plan_safety(plan: dict[str, Any]) -> None:
                     f"Write for '{part}' ({offset}+{declared_sz} B) exceeds GPT capacity ({part_caps[part]} B)"
                 )
 
-    missing = allowlist.keys() - {part for _, part, _ in seen_targets}
+    required_parts = {k for k, spec in allowlist.items() if not spec.get("optional")}
+    if prof["openwrt"]:
+        agdsp_ow = f"l_agdsp_{openwrt_slot}"
+        opp_map = plan.get("slot_opposite_coprocessor_populated") or {}
+        agdsp_bak = (Path(bdir) / agdsp_ow) if bdir else None
+        agdsp_populated = bool(opp_map.get(agdsp_ow)) or bool(
+            agdsp_bak is not None and agdsp_bak.is_file() and not _file_is_all_zero(agdsp_bak)
+        )
+        if agdsp_populated:
+            required_parts.add(agdsp_ow)
+    missing = required_parts - {part for _, part, _ in seen_targets}
     if missing:
         raise ValueError(f"Missing required flash operations: {', '.join(sorted(missing))}")
 

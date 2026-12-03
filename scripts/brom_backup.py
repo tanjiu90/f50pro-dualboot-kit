@@ -50,6 +50,8 @@ RESTORABLE_REQUIRED_PARTITIONS: frozenset[str] = frozenset(
         "misc",
         "trustos_a",
         "trustos_b",
+        "l_agdsp_a",
+        "l_agdsp_b",
         "boot_a",
         "boot_b",
         "vendor_boot_a",

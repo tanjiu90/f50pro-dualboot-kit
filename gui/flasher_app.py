@@ -3305,7 +3305,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 else:
                     slot_note = f"原厂安卓 _{android_slot} 槽保持原样不改 -> OpenWrt 写入对面 _{openwrt_slot} 槽"
                 if prof != "1-android-ufi" and openwrt_slot == "a":
-                    slot_note += "\n• ⚠️ 检测到本机 OTA 后安卓位于 _b 槽：已自动启用对称 B→A 映射并重打包 initramfs（注入 slot_b 回退与 slot_a 试启块）；该对称布局已完成离线校验但尚缺实机 B28 复测，请务必保管好原厂备份！"
+                    slot_note += "\n• ℹ️ 检测到本机 OTA 后安卓位于 _b 槽：已启用对称 B→A 映射、重打包 initramfs，并将已填充的 l_agdsp_a 全零清空（已在 B28 实机冷启验证通过）；请仍妥善保存原厂备份。"
+                elif prof != "1-android-ufi" and bld.get("l_agdsp_zeroed_for_openwrt"):
+                    slot_note += f"\n• ℹ️ 检测到原厂对面槽 l_agdsp_{openwrt_slot} 非空（常见于多次 OTA）：本次将自动全零清空以防 UEFI 预启安卓音频 DSP 卡死。"
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
                 tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}

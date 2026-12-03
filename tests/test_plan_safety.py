@@ -104,3 +104,109 @@ def test_kit_cli_preflight_and_dry_run(synthetic_env: dict[str, Path], capsys: p
     stdout = capsys.readouterr().out
     assert '"dry_run": true' in stdout
     assert '"device_mutated": false' in stdout
+
+
+def test_l_agdsp_safety_guardrails_reject_tamper_truncation_omission_and_android_slot(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify validate_plan_safety rejects non-zero, truncated, omitted, or active-slot l_agdsp ops."""
+    import copy
+    import hashlib
+    import shutil
+    from brom_backup import verify_backup_dir
+    from common import MISC_BC_OFFSET, build_slot_bcab_block, build_trial_bcab, encode_lz4_legacy_stored, encode_newc_cpio
+
+    mib = 1 << 20
+    bdir = tmp_path / "agdsp_sec_bdir"
+    tools_dir = tmp_path / "tools_sec"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    shutil.copytree(synthetic_env["tools_dir"], tools_dir)
+    for base in (
+        "boot", "vendor_boot", "init_boot", "trustos", "sml", "uboot", "teecfg", "dtbo",
+        "vbmeta", "vbmeta_system", "vbmeta_vendor", "vbmeta_system_ext", "vbmeta_product", "vbmeta_odm",
+        "logo", "fbootlogo",
+    ):
+        shutil.copy2(bdir / f"{base}_a", bdir / f"{base}_b")
+    misc_sw = bytearray((bdir / "misc").read_bytes())
+    misc_sw[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_slot_bcab_block("b", trial=False)
+    (bdir / "misc").write_bytes(bytes(misc_sw))
+    (bdir / "l_agdsp_a").write_bytes(b"\x5a" * mib)
+    (bdir / "l_agdsp_b").write_bytes(b"\xa5" * mib)
+    xml_lines = (bdir / "partition_list.xml").read_text(encoding="utf-8").splitlines()
+    (bdir / "partition_list.xml").write_text(
+        "\n".join(xml_lines[:-1] + ['  <Partition id="l_agdsp_a" size="1"/>', '  <Partition id="l_agdsp_b" size="1"/>', xml_lines[-1]]),
+        encoding="utf-8",
+    )
+    (bdir / "SHA256SUMS.txt").unlink()
+    assert verify_backup_dir(bdir, require_complete_table=True)["checks_passed"] is True
+
+    sym_init = (
+        b"#!/bin/sh\nrescue() {\n"
+        b'    log "stage=rescue reason=$*"\n'
+        b'    [ -z "$misc" ] || restore_android || log \'Android next-boot restoration failed\'\n'
+        b"    setup_usb_gadget || true\n}\n"
+    )
+    ow_initramfs = encode_newc_cpio([
+        {"name": "init", "mode": 0o100755, "data": sym_init},
+        {"name": "etc", "mode": 0o040755, "data": b""},
+        {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+        {"name": "etc/misc-bc-slot-a.bin", "mode": 0o100644, "data": build_slot_bcab_block("a", trial=False)},
+        {"name": "etc/misc-bc-slot-b-trial.bin", "mode": 0o100644, "data": build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)},
+    ])
+    (tools_dir / "openwrt-base" / "initramfs-f50pro-generic.cpio.lz4").write_bytes(encode_lz4_legacy_stored(ow_initramfs))
+
+    out_dir = tmp_path / "out_agdsp_sec"
+    plan = build_profile(
+        backup_dir=bdir,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out_dir,
+        tools_dir=tools_dir,
+    )
+    validate_plan_safety(plan)
+
+    # 1. Non-zero byte in l_agdsp_a payload MUST be rejected even with matching digest
+    bad_nonzero = copy.deepcopy(plan)
+    nz_file = tmp_path / "l_agdsp_a.nonzero.img"
+    nz_buf = bytearray(mib)
+    nz_buf[1234] = 0x01
+    nz_file.write_bytes(bytes(nz_buf))
+    for op in bad_nonzero["operations"]:
+        if op["partition"] == "l_agdsp_a":
+            op["file"] = str(nz_file)
+            op["sha256"] = hashlib.sha256(nz_buf).hexdigest()
+    with pytest.raises(ValueError, match="only zero bytes"):
+        validate_plan_safety(bad_nonzero)
+
+    # 2. Truncated zero payload smaller than full GPT capacity MUST be rejected
+    bad_short = copy.deepcopy(plan)
+    short_file = tmp_path / "l_agdsp_a.short.img"
+    short_buf = b"\x00" * 4096
+    short_file.write_bytes(short_buf)
+    for op in bad_short["operations"]:
+        if op["partition"] == "l_agdsp_a":
+            op["file"] = str(short_file)
+            op["size_bytes"] = len(short_buf)
+            op["sha256"] = hashlib.sha256(short_buf).hexdigest()
+    with pytest.raises(ValueError, match="full GPT capacity"):
+        validate_plan_safety(bad_short)
+
+    # 3. Omitting l_agdsp_a when backup holds non-zero l_agdsp_a MUST fail even if metadata is tampered
+    bad_omitted = copy.deepcopy(plan)
+    bad_omitted["operations"] = [op for op in bad_omitted["operations"] if op["partition"] != "l_agdsp_a"]
+    bad_omitted["slot_opposite_coprocessor_populated"]["l_agdsp_a"] = False
+    with pytest.raises(ValueError, match="Missing required.*l_agdsp_a"):
+        validate_plan_safety(bad_omitted)
+
+    # 4. Touching active Android slot's l_agdsp_b MUST be forbidden
+    bad_android_slot = copy.deepcopy(plan)
+    and_zero = tmp_path / "l_agdsp_b.zero.img"
+    and_zero.write_bytes(b"\x00" * mib)
+    bad_android_slot["operations"].append({
+        "op": "w",
+        "partition": "l_agdsp_b",
+        "file": str(and_zero),
+        "size_bytes": mib,
+        "sha256": hashlib.sha256(b"\x00" * mib).hexdigest(),
+    })
+    with pytest.raises(ValueError, match="forbids touching slot _b"):
+        validate_plan_safety(bad_android_slot)

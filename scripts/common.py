@@ -200,6 +200,13 @@ def allowed_brom_ops_for_slots(
     return {
         **{dst: {"op": "w", "offset": 0, "exact_size": None} for _, dst in bsp_sync_pairs(android_slot, ow_slot)},
         f"trustos_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
+        f"l_agdsp_{ow_slot}": {
+            "op": "w",
+            "offset": 0,
+            "exact_size": None,
+            "optional": True,
+            "must_be_all_zero": True,
+        },
         f"boot_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
         f"vendor_boot_{ow_slot}": {"op": "w", "offset": 0, "exact_size": None},
         "fulldumpdb": {"op": "w", "offset": 0, "exact_size": None},

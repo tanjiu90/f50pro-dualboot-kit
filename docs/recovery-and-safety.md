@@ -69,7 +69,7 @@
   ```
 
 ### 场景 B：完整还原到刷机前出厂状态（必须以已执行计划派生清单并遵循受控门禁）
-**重要说明**：完整出厂还原必须**从本次刷机的 `flash_plan.json` 派生全部已修改分区清单**——除目标槽位的 `trustos`、`init_boot`、`boot`、`vendor_boot`、`fulldumpdb` 与 `misc+2048` 外，**还包含 `bsp_sync_pairs` 同步过的全部对面槽 BSP 目标分区（`uboot`、`sml`、`teecfg`、`dtbo`、`vbmeta*`、`logo`、`fbootlogo`，详见 `flash_plan.json["operations"]`）**；同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
+**重要说明**：完整出厂还原必须**从本次刷机的 `flash_plan.json` 派生全部已修改分区清单**——除目标槽位的 `trustos`、`init_boot`、`boot`、`vendor_boot`、`fulldumpdb` 与 `misc+2048` 外，**还包含 `bsp_sync_pairs` 同步过的全部对面槽 BSP 目标分区（`uboot`、`sml`、`teecfg`、`dtbo`、`vbmeta*`、`logo`、`fbootlogo`）以及在 post-OTA / 反槽设备上被全零清空的 `l_agdsp_<openwrt_slot>`（详见 `flash_plan.json["operations"]`）**；同时严禁触碰 `FORBIDDEN_PARTITIONS` 中的 `splloader`/`prodnv`/`calinv`/`ztecfg`/`persist`/NV 校准分区。**切勿在未核验备份、GPT、本机身份（`ztecfg`/`persist` 哈希）、写前基线与逐分区读回 SHA-256 的情况下执行裸 `spd_dump w ... reset`！**
 
 安全执行顺序：
 1. **先切回并验证原厂安卓 `_a`**：优先使用受控命令 `kit.py rollback-a --plan ... --expected-plan-sha256 ... --expected-rollback-sha256 ... --execute`（在同一 `SPRD4` 会话内完成 GPT、本机身份、写前槽位状态与读回校验后重启，并确认原厂安卓 `19D2:0246` 与 `http://192.168.0.1:8080` 恢复在线）。

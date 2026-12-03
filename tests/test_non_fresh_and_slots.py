@@ -404,3 +404,212 @@ def test_openwrt_boot_tail_log_drift_guard(synthetic_env: dict[str, Path], tmp_p
     ):
         res = execute_flash(out_bl / "flash_plan.json", tools_dir=tools_dir, execute=True)
     assert res["status"] == "FLASH_AND_READBACK_VERIFIED"
+
+
+def _add_xml_partitions(bdir: Path, entries: list[tuple[str, int]]) -> None:
+    xml_p = bdir / "partition_list.xml"
+    lines = xml_p.read_text(encoding="utf-8").splitlines()
+    insert = [f'  <Partition id="{name}" size="{sz_mib}"/>' for name, sz_mib in entries]
+    out_lines = lines[:-1] + insert + [lines[-1]]
+    xml_p.write_text("\n".join(out_lines), encoding="utf-8")
+
+
+def _stage_reverse_stock_b_backup(bdir: Path, tools_dir: Path) -> None:
+    """Turn a stock slot-_a backup into a stock post-OTA slot-_b backup (Android=_b, OpenWrt target=_a)."""
+    for base in (
+        "boot",
+        "vendor_boot",
+        "init_boot",
+        "trustos",
+        "sml",
+        "uboot",
+        "teecfg",
+        "dtbo",
+        "vbmeta",
+        "vbmeta_system",
+        "vbmeta_vendor",
+        "vbmeta_system_ext",
+        "vbmeta_product",
+        "vbmeta_odm",
+        "logo",
+        "fbootlogo",
+    ):
+        shutil.copy2(bdir / f"{base}_a", bdir / f"{base}_b")
+    misc_sw = bytearray((bdir / "misc").read_bytes())
+    misc_sw[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = build_slot_bcab_block("b", trial=False)
+    (bdir / "misc").write_bytes(bytes(misc_sw))
+
+    sym_init = (
+        b"#!/bin/sh\nrescue() {\n"
+        b'    log "stage=rescue reason=$*"\n'
+        b'    [ -z "$misc" ] || restore_android || log \'Android next-boot restoration failed\'\n'
+        b"    setup_usb_gadget || true\n"
+        b"}\n"
+    )
+    ow_initramfs = encode_newc_cpio(
+        [
+            {"name": "init", "mode": 0o100755, "data": sym_init},
+            {"name": "etc", "mode": 0o040755, "data": b""},
+            {"name": "etc/mu300-android-slot", "mode": 0o100644, "data": b"a\n"},
+            {"name": "etc/misc-bc-slot-a.bin", "mode": 0o100644, "data": build_slot_bcab_block("a", trial=False)},
+            {
+                "name": "etc/misc-bc-slot-b-trial.bin",
+                "mode": 0o100644,
+                "data": build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2),
+            },
+        ]
+    )
+    (tools_dir / "openwrt-base" / "initramfs-f50pro-generic.cpio.lz4").write_bytes(
+        encode_lz4_legacy_stored(ow_initramfs)
+    )
+
+
+def test_populated_l_agdsp_auto_zeroed_on_reverse_and_ota_slots(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Populated l_agdsp_<ow_slot> is auto-zeroed (once, idempotently) while zero l_agdsp_<ow_slot> is skipped."""
+    from brom_backup import RESTORABLE_REQUIRED_PARTITIONS, verify_backup_dir
+
+    assert {"l_agdsp_a", "l_agdsp_b"}.issubset(RESTORABLE_REQUIRED_PARTITIONS)
+    mib = 1 << 20
+
+    # Case 1: Reverse-slot (_b Android, _a OpenWrt) with populated 1 MiB l_agdsp_a + l_agdsp_b
+    bdir_rev = tmp_path / "rev_agdsp_bdir"
+    tools_rev = tmp_path / "tools_rev"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_rev)
+    shutil.copytree(synthetic_env["tools_dir"], tools_rev)
+    _stage_reverse_stock_b_backup(bdir_rev, tools_rev)
+    (bdir_rev / "l_agdsp_a").write_bytes(b"\x5a" * mib)
+    (bdir_rev / "l_agdsp_b").write_bytes(b"\xa5" * mib)
+    _add_xml_partitions(bdir_rev, [("l_agdsp_a", 1), ("l_agdsp_b", 1)])
+    _rehash_backup(bdir_rev)
+    assert verify_backup_dir(bdir_rev, require_complete_table=True)["checks_passed"] is True
+
+    out_rev = tmp_path / "out_rev_agdsp"
+    plan_rev = build_profile(
+        backup_dir=bdir_rev,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out_rev,
+        tools_dir=tools_rev,
+    )
+    assert plan_rev["android_slot"] == "b" and plan_rev["openwrt_slot"] == "a"
+    assert plan_rev["l_agdsp_zeroed_for_openwrt"] is True
+    op_names = [o["partition"] for o in plan_rev["operations"]]
+    assert "l_agdsp_a" in op_names
+    assert "l_agdsp_b" not in op_names
+    assert op_names.index("l_agdsp_a") < op_names.index("misc")
+    agdsp_op = next(o for o in plan_rev["operations"] if o["partition"] == "l_agdsp_a")
+    assert agdsp_op["op"] == "w"
+    assert agdsp_op["size_bytes"] == mib
+    zero_bytes = Path(agdsp_op["file"]).read_bytes()
+    assert len(zero_bytes) == mib and not any(zero_bytes)
+    validate_plan_safety(plan_rev)
+
+    # First mocked execute_flash writes all-zero l_agdsp_a and readback-verifies it
+    xml_tbl = list(parse_partition_xml(bdir_rev / "partition_list.xml").items())
+    staged_files: dict[str, bytes] = {}
+    live_misc = bytearray((bdir_rev / "misc").read_bytes())
+
+    def _mock_read_pass1(part: str, sz: int, fname: str) -> bytes:
+        if "_rb.bin" in fname or "_after.bin" in fname:
+            return staged_files[part][:sz]
+        if part == "misc":
+            return bytes(live_misc[:sz])
+        return (bdir_rev / part).read_bytes()[:sz]
+
+    def _mock_cmd(args: list[object], _ok: str, **_kw: object) -> str:
+        if args[0] in ("w", "w_force"):
+            staged_files[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            staged = Path(str(args[3])).read_bytes()
+            live_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = staged
+            staged_files["misc"] = bytes(live_misc)
+        return "ok"
+
+    sess1 = MagicMock()
+    sess1.table.return_value = xml_tbl
+    sess1.read_part.side_effect = _mock_read_pass1
+    sess1.cmd.side_effect = _mock_cmd
+    sess1._reset_written = True
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess1),
+    ):
+        res1 = execute_flash(out_rev / "flash_plan.json", tools_dir=tools_rev, execute=True)
+    assert res1["status"] == "FLASH_AND_READBACK_VERIFIED"
+    assert staged_files["l_agdsp_a"] == b"\x00" * mib
+
+    # Second mocked execute_flash (resume/re-flash when live l_agdsp_a is already all-zero) skips write
+    staged_files2: dict[str, bytes] = {}
+    live_misc2 = bytearray((bdir_rev / "misc").read_bytes())
+
+    def _mock_read_pass2(part: str, sz: int, fname: str) -> bytes:
+        if "_rb.bin" in fname or "_after.bin" in fname:
+            return staged_files2[part][:sz]
+        if part == "l_agdsp_a" and "_pre.bin" in fname:
+            return b"\x00" * sz
+        if part == "misc":
+            return bytes(live_misc2[:sz])
+        return (bdir_rev / part).read_bytes()[:sz]
+
+    def _mock_cmd2(args: list[object], _ok: str, **_kw: object) -> str:
+        if args[0] in ("w", "w_force"):
+            staged_files2[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
+            staged = Path(str(args[3])).read_bytes()
+            live_misc2[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = staged
+            staged_files2["misc"] = bytes(live_misc2)
+        return "ok"
+
+    sess2 = MagicMock()
+    sess2.table.return_value = xml_tbl
+    sess2.read_part.side_effect = _mock_read_pass2
+    sess2.cmd.side_effect = _mock_cmd2
+    sess2._reset_written = True
+    out_rev_retry = out_rev / "retry_clean"
+    out_rev_retry.mkdir()
+    retry_plan = out_rev_retry / "flash_plan.json"
+    shutil.copy2(out_rev / "flash_plan.json", retry_plan)
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess2),
+    ):
+        res2 = execute_flash(retry_plan, tools_dir=tools_rev, execute=True)
+    assert res2["results"]["l_agdsp_a"]["method"] == "already_verified"
+    assert "l_agdsp_a" not in staged_files2
+
+    # Case 2: Even-OTA forward-slot (_a Android, _b OpenWrt) with populated l_agdsp_b
+    bdir_ota = tmp_path / "fwd_ota_agdsp_bdir"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_ota)
+    (bdir_ota / "l_agdsp_a").write_bytes(b"\x11" * mib)
+    (bdir_ota / "l_agdsp_b").write_bytes(b"\x22" * mib)
+    _add_xml_partitions(bdir_ota, [("l_agdsp_a", 1), ("l_agdsp_b", 1)])
+    _rehash_backup(bdir_ota)
+    plan_ota = build_profile(
+        backup_dir=bdir_ota,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=tmp_path / "out_fwd_ota",
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    assert plan_ota["android_slot"] == "a" and plan_ota["openwrt_slot"] == "b"
+    assert plan_ota["l_agdsp_zeroed_for_openwrt"] is True
+    assert "l_agdsp_b" in [o["partition"] for o in plan_ota["operations"]]
+    assert "l_agdsp_a" not in [o["partition"] for o in plan_ota["operations"]]
+    validate_plan_safety(plan_ota)
+
+    # Case 3: Fresh forward-slot (_a Android, _b OpenWrt) with all-zero l_agdsp_b skips zero-wipe op
+    bdir_fresh = tmp_path / "fwd_fresh_agdsp_bdir"
+    shutil.copytree(synthetic_env["backup_dir"], bdir_fresh)
+    (bdir_fresh / "l_agdsp_a").write_bytes(b"\x11" * mib)
+    (bdir_fresh / "l_agdsp_b").write_bytes(b"\x00" * mib)
+    _add_xml_partitions(bdir_fresh, [("l_agdsp_a", 1), ("l_agdsp_b", 1)])
+    _rehash_backup(bdir_fresh)
+    plan_fresh = build_profile(
+        backup_dir=bdir_fresh,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=tmp_path / "out_fwd_fresh",
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    assert plan_fresh["l_agdsp_zeroed_for_openwrt"] is False
+    assert "l_agdsp_b" not in [o["partition"] for o in plan_fresh["operations"]]
+    validate_plan_safety(plan_fresh)

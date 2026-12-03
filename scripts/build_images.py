@@ -1612,6 +1612,9 @@ def build_profile(
 
     rollback_path: Path | None = None
     initramfs_retargeted = False
+    opp_coproc = hw.get("slot_opposite_coprocessor_populated") or {}
+    agdsp_ow_part = f"l_agdsp_{effective_openwrt_slot}"
+    l_agdsp_zeroed_for_openwrt = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
@@ -1634,6 +1637,22 @@ def build_profile(
             ops.append(_op(dst_p, sf, backup_dir=backup_dir))
 
         ops.append(_op(tos_ow_part, tos_path, backup_dir=backup_dir))
+
+        agdsp_bak = backup_dir / agdsp_ow_part
+        if opp_coproc.get(agdsp_ow_part) is True and agdsp_bak.is_file():
+            agdsp_cap = gpt_caps.get(agdsp_ow_part) or agdsp_bak.stat().st_size
+            if agdsp_cap <= 0:
+                raise ValueError(f"Invalid GPT capacity for {agdsp_ow_part}: {agdsp_cap}")
+            agdsp_zero_path = stage3 / f"{agdsp_ow_part}.zero.img"
+            chunk = b"\x00" * (1 << 20)
+            rem = agdsp_cap
+            with agdsp_zero_path.open("wb") as fh:
+                while rem > 0:
+                    take = min(rem, len(chunk))
+                    fh.write(chunk if take == len(chunk) else chunk[:take])
+                    rem -= take
+            ops.append(_op(agdsp_ow_part, agdsp_zero_path, backup_dir=backup_dir))
+            l_agdsp_zeroed_for_openwrt = True
 
         ram_bytes = retarget_openwrt_initramfs_for_slots(
             ram_path.read_bytes(),
@@ -1797,19 +1816,34 @@ def build_profile(
     if profile["android_root"]:
         runtime_manifest = magisk_dir / "magisk-env" / "manifest.json"
         magisk_runtime = {"manifest": str(runtime_manifest), "sha256": sha256_file(runtime_manifest)}
-    opp_coproc = hw.get("slot_opposite_coprocessor_populated") or {}
     populated_coproc_names = sorted(k for k, v in opp_coproc.items() if v)
+    other_coproc = [k for k in populated_coproc_names if k != agdsp_ow_part or not l_agdsp_zeroed_for_openwrt]
     if effective_android_slot == "a":
         slot_note = "Standard Android _a / OpenWrt _b layout."
+        if l_agdsp_zeroed_for_openwrt:
+            slot_note += (
+                f" Post-OTA populated {agdsp_ow_part} is scheduled for full zero-wipe "
+                "to prevent UEFI from pre-booting Android Audio DSP into OpenWrt."
+            )
+        if other_coproc and profile["openwrt"]:
+            slot_note += (
+                f" Remaining opposite-slot co-processor/modem partitions "
+                f"({', '.join(other_coproc)}) are left untouched by safety policy."
+            )
     else:
         slot_note = (
             "Symmetric post-OTA Android _b / OpenWrt _a layout (BSP B->A + retargeted initramfs); "
-            "offline-verified, physical B28 live hardware test pending."
+            "live-hardware verified on B28 (board_id=6)."
         )
-        if populated_coproc_names:
+        if l_agdsp_zeroed_for_openwrt:
             slot_note += (
-                f" Notice: pre-OTA opposite-slot co-processor/modem partitions are non-empty "
-                f"({', '.join(populated_coproc_names)}); left untouched by safety policy."
+                f" Populated {agdsp_ow_part} is scheduled for full zero-wipe "
+                "to prevent UEFI from pre-booting Android Audio DSP into OpenWrt."
+            )
+        if other_coproc:
+            slot_note += (
+                f" Remaining opposite-slot co-processor/modem partitions "
+                f"({', '.join(other_coproc)}) are left untouched by safety policy."
             )
     plan = {
         "plan_version": 3,
@@ -1820,6 +1854,7 @@ def build_profile(
         "expected_live_misc_suffix": str(hw.get("active_slot_from_misc") or f"_{effective_android_slot}"),
         "non_fresh_detected": hw.get("non_fresh_state"),
         "initramfs_retargeted_for_slot_a": initramfs_retargeted,
+        "l_agdsp_zeroed_for_openwrt": l_agdsp_zeroed_for_openwrt,
         "slot_opposite_coprocessor_populated": opp_coproc,
         "slot_layout_verification_note": slot_note,
         "backup_dir": str(backup_dir),

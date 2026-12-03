@@ -55,7 +55,7 @@ jobs:
           env['PATH'] = r'C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0'
           r1 = subprocess.run([exe, '--run-kit', bundled, 'fetch-assets', '--list-packs'], capture_output=True, text=True, env=env, timeout=30, check=True)
           d = json.loads(r1.stdout)
-          assert d['release_tag'] == 'v1.2.2' and len(d['packs']) >= 5
+          assert d['release_tag'] == 'v1.2.3' and len(d['packs']) >= 5
           r2 = subprocess.run([exe, '--run-host-network', bundled, 'audit'], capture_output=True, text=True, env=env, timeout=30, check=True)
           aud = json.loads(r2.stdout)
           assert 'host_platform' in aud

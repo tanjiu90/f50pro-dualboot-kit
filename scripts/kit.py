@@ -279,6 +279,7 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "android_slot": android_slot,
         "openwrt_slot": openwrt_slot,
         "initramfs_retargeted_for_slot_a": bool(plan.get("initramfs_retargeted_for_slot_a", False)),
+        "l_agdsp_zeroed_for_openwrt": bool(plan.get("l_agdsp_zeroed_for_openwrt", False)),
         "slot_layout_verification_note": plan.get("slot_layout_verification_note"),
         "total_brom_write_bytes": plan["total_brom_write_bytes"],
         "flash_plan": str(plan_file),
