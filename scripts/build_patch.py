@@ -987,7 +987,7 @@ def build_openwrt_patch(
             st_p = stage_root / target_rel
             st_p.parent.mkdir(parents=True, exist_ok=True)
             st_p.write_bytes(raw)
-            upd_mod._validate_syntax(st_p, target_rel)
+            upd_mod._validate_syntax(st_p, target_rel, require_live_tools=False)
             files_meta[target_rel] = {
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "mode": f"0{mode:03o}",

@@ -752,12 +752,16 @@ def test_v124_dsp_live_precheck_ext4_snapshot_drift_bounds_and_bcab_reconcile(
     assert snap_path.is_file() and sha256_bytes(snap_path.read_bytes()) == sha256_bytes(live_ext_same) == snap_info["sha256"]
     assert Path(snap_info["sha256_file"]).is_file()
 
-    # 4. Bounded boot-log drift rejects >256 KiB writes & BCAB drift rejects tries increase / successful flip
-    full_sz = 49 << 20
+    # 4. Bounded boot-log drift allows real-world 881 KiB early-recorder writes, rejects >8 MiB writes, & BCAB drift rejects tries increase / successful flip
+    full_sz = 58 << 20
     bak_bt = make_synthetic_boot_v4(encode_lz4_legacy_stored(encode_newc_cpio([])), kernel=b"KERN" * 256, total_size=full_sz)
+    real_world_881k = bytearray(bak_bt)
+    real_world_881k[0x3000000 : 0x3000013] = b"MU300-PERSIST-BEGIN"
+    real_world_881k[0x3000000 + 902187] = 0x55
+    assert _is_expected_openwrt_boot_log_drift(bytes(real_world_881k), bak_bt) is True
     bad_over_window = bytearray(bak_bt)
     bad_over_window[0x3000000 : 0x3000013] = b"MU300-PERSIST-BEGIN"
-    bad_over_window[0x3000000 + (256 * 1024) + 16] = 0x77
+    bad_over_window[0x3000000 + (8 * 1024 * 1024) + 16] = 0x77
     assert _is_expected_openwrt_boot_log_drift(bytes(bad_over_window), bak_bt) is False
 
     base_ow_bcab = build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=2)
@@ -1323,7 +1327,11 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
     anc_p = tmp_path / "anc_a" / "anc_b" / "file.bin"
     anc_p.parent.mkdir(parents=True)
     assert common.has_link_or_reparse_in_ancestry(anc_p, check_fn=lambda p: p == tmp_path / "anc_a") is True
-    with patch("common.sys.platform", "darwin"):
+    with (
+        patch("common.sys.platform", "darwin"),
+        patch("common.os.path.islink", side_effect=lambda p: os.fspath(p) == "/tmp"),
+        patch("common.os.readlink", return_value="private/tmp"),
+    ):
         assert common.has_link_or_reparse_in_ancestry(Path("/tmp/work/file.bin"), check_fn=lambda p: p == Path("/tmp")) is False
 
 
@@ -1645,3 +1653,153 @@ def test_v124_round5_same_slot_clock_rollback_and_clean_backup_drift_no_skip(
         res_cl_d = execute_flash(out_cl / "flash_plan.json", tools_dir=tools_cl, execute=True)
     assert res_cl_d["reconciled_committed_bcab"] is True
     sess_cl_d.cmd.assert_not_called()
+
+
+def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Verify v1.2.5 0-write FDL2 auto-reset, post-write reboot=False preservation, and 8 MiB boot-log drift."""
+    from types import SimpleNamespace
+    import re
+    import brom_backup as bb
+    import kit
+
+    # 1. Zero-write pre_read:boot_b baseline mismatch with responsive channel -> close(reboot=True), device_mutated=False
+    bdir = tmp_path / "v125_prewrite_bdir"
+    tools = tmp_path / "v125_tools"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    shutil.copytree(synthetic_env["tools_dir"], tools)
+    shutil.copy2(synthetic_env["adb_pubkey"], tmp_path / "id_test_adb.pub")
+    _install_openwrt_slot_and_retarget_tools(bdir, tools, android_slot="a", openwrt_slot="b")
+    xml_txt = (bdir / "partition_list.xml").read_text(encoding="utf-8")
+    xml_txt = re.sub(r'(<Partition[^>]*id="boot_[ab]"[^>]*size=")[^"]+(")', r"\g<1>58\2", xml_txt)
+    (bdir / "partition_list.xml").write_text(xml_txt, encoding="utf-8")
+    big_stock = make_synthetic_boot_v4(b"STOCK_RAMDISK", kernel=b"STOCK_KERNEL", total_size=58 << 20)
+    (bdir / "boot_a").write_bytes(big_stock)
+    (bdir / "boot_b").write_bytes(
+        make_synthetic_boot_v4(
+            encode_lz4_legacy_stored(encode_newc_cpio([])),
+            kernel=b"Linux version 6.12.94-u30pro-p1 (openwrt@builder) #1 SMP\x00".ljust(1024, b"\x00"),
+            total_size=58 << 20,
+        )
+    )
+    _rehash_backup(bdir)
+
+    out1 = tmp_path / "v125_out1"
+    plan1 = build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=out1, tools_dir=tools)
+    tbl1 = list(parse_partition_xml(bdir / "partition_list.xml").items())
+    tmap1 = {o["partition"]: Path(o["file"]).read_bytes() for o in plan1["operations"] if o["op"] in ("w", "w_force")}
+    unexpected_boot = bytearray((bdir / "boot_b").read_bytes())
+    unexpected_boot[4096] ^= 0x5A
+
+    sess1 = MagicMock()
+    sess1.table.return_value = tbl1
+    sess1._reset_written = True
+    sess1.read_part.side_effect = (
+        lambda p, sz, _fn: bytes(unexpected_boot[:sz])
+        if p == "boot_b"
+        else (tmap1[p][:sz] if p in tmap1 else (bdir / p).read_bytes()[:sz])
+    )
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess1),
+        pytest.raises(RuntimeError, match="differs from verified backup baseline"),
+    ):
+        execute_flash(out1 / "flash_plan.json", tools_dir=tools, execute=True)
+    sess1.close.assert_called_once_with(reboot=True)
+    rep1 = __import__("json").loads((out1 / "flash-run" / "flash_failure_report.json").read_text(encoding="utf-8"))
+    assert rep1["device_mutated"] is False
+    assert rep1["safe_abort_reboot"] is True
+    assert rep1["reset_sent"] is True
+
+    # 2. Failure AFTER first partition write -> close(reboot=False), device_mutated=True, reset_sent=False
+    sess2 = MagicMock()
+    sess2.table.return_value = tbl1
+    sess2._reset_written = False
+    wrote_ops: list[str] = []
+
+    def _cmd_fail_second(args: list, _ok: str, **_kw) -> str:
+        wrote_ops.append(str(args[1]))
+        if len(wrote_ops) >= 2:
+            raise RuntimeError("BSL_REP_OPERATION_FAILED mid-write")
+        return "ok"
+
+    sess2.read_part.side_effect = (
+        lambda p, sz, fn: tmap1[p][:sz] if ("_rb.bin" in fn and p in tmap1) else (bdir / p).read_bytes()[:sz]
+    )
+    sess2.cmd.side_effect = _cmd_fail_second
+    with (
+        patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("flash_images._SpdSession", return_value=sess2),
+        pytest.raises(RuntimeError, match="mid-write"),
+    ):
+        execute_flash(out1 / "flash_plan.json", tools_dir=tools, execute=True)
+    sess2.close.assert_called_once_with(reboot=False)
+    rep2 = __import__("json").loads((out1 / "flash-run" / "flash_failure_report.json").read_text(encoding="utf-8"))
+    assert rep2["device_mutated"] is True
+    assert rep2["safe_abort_reboot"] is False
+    assert rep2["reset_sent"] is False
+
+    # 3. kit.run_auto single-session build_profile failure before execute_flash -> brom_sess.close(reboot=True)
+    ws_k = tmp_path / "v125_kit_ws"
+    (ws_k / "backup").mkdir(parents=True)
+    fake_brom_sess = MagicMock()
+    auto_args = SimpleNamespace(
+        execute=True,
+        work_dir=ws_k,
+        backup_dir=ws_k / "backup",
+        tools_dir=tools,
+        cache_dir=tmp_path / "v125_cache",
+        profile="2-dual-stock-openwrt",
+        host_platform="win64",
+        openclash=False,
+        local_release_dir=tmp_path,
+        offline_only=True,
+        reuse_backup=False,
+        expected_plan_sha256=None,
+        adb_pubkey=None,
+        usb_mode=None,
+        webui_password=None,
+        webui_host="auto",
+        openwrt_host="192.168.77.1",
+        wifi_ssid="F50Pro-OpenWrt",
+        wifi_password=None,
+        root_password=None,
+        generate_password=True,
+        authorize_device_reboot=True,
+        adb_serial=None,
+        spd_mode="auto",
+        usb_dev=None,
+        skip_openwrt_updater=True,
+        ssh_host_key_sha256=None,
+        allow_dirty_target=False,
+    )
+    with (
+        patch("kit.fetch_and_extract", return_value={"status": "ok", "network_downloads": []}),
+        patch("kit.assert_preflight_ready", return_value={"ready": True}),
+        patch("kit.run_brom_backup_session", return_value=({"checks_passed": True}, fake_brom_sess)),
+        patch("kit.inspect_backup_dir", return_value={"board_id": 6}),
+        patch("kit.build_profile", side_effect=RuntimeError("synthetic pre-flash build failure")),
+        pytest.raises(RuntimeError, match="synthetic pre-flash build failure"),
+    ):
+        kit.run_auto(auto_args)
+    fake_brom_sess.close.assert_called_once_with(reboot=True)
+
+    # 4. run_brom_backup_session non-transport failure -> sess.close(reboot=True)
+    bak_out = tmp_path / "v125_bak_fail"
+    bak_run = tmp_path / "v125_bak_run"
+    mock_bak_sess = MagicMock()
+    mock_bak_sess.launch_meta = {"mode": "mock"}
+    with (
+        patch("brom_backup.resolve_tool", return_value=tmp_path / "spd_dump"),
+        patch("brom_backup.open_sprd4_session", return_value=(mock_bak_sess, {"method": "mock"})),
+        patch("brom_backup.verify_backup_dir", side_effect=ValueError("synthetic backup verify failure")),
+        pytest.raises(ValueError, match="synthetic backup verify failure"),
+    ):
+        bb.run_brom_backup_session(
+            bak_out,
+            bak_run,
+            tools_dir=tools,
+            authorize_device_reboot=True,
+        )
+    mock_bak_sess.close.assert_called_once_with(reboot=True)

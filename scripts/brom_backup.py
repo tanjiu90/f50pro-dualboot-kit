@@ -2066,8 +2066,17 @@ def run_brom_backup_session(
         ]
         rep["network_downloads"] = []
         return rep, sess
-    except Exception:
-        sess.close(reboot=False)
+    except Exception as exc:
+        err_txt = str(exc)
+        transport_lost = bool(
+            FATAL_SPD_RE.search(err_txt)
+            or isinstance(exc, TimeoutError)
+            or "exited early" in err_txt.lower()
+        )
+        try:
+            sess.close(reboot=not transport_lost)
+        except Exception:
+            pass
         raise
 
 

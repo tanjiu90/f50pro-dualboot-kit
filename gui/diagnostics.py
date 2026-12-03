@@ -1697,6 +1697,31 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键生成 ADB 密钥",
         }
 
+    if isinstance(failure_report, dict) and failure_report.get("device_mutated") is False:
+        if failure_report.get("reset_sent") is True:
+            return {
+                "code": "FLASH_PREWRITE_ABORT_REBOOTED",
+                "title": "写前安全拦截（0 写入，设备已自动重启回原系统）",
+                "cause": "写前安全校验未通过，未对设备闪存写入任何字节；工具已主动发送 FDL2 reset 让设备重启回原系统，通常无需拔插 USB 线。",
+                "steps": [
+                    "等待约 15 秒待设备重启回到原系统，点击下方按钮刷新设备状态（无需拔插 USB 线）。",
+                    "展开下方失败详情或导出脱敏诊断报告排查写前拦截原因（如需要可点击「重新备份」后再重试）。",
+                ],
+                "fix_action": "refresh_radar",
+                "fix_label": "刷新设备状态",
+            }
+        return {
+            "code": "FLASH_PREWRITE_STUCK_FDL2",
+            "title": "写前安全拦截（0 写入，原系统完整），但设备仍停留在 FDL2",
+            "cause": "写前安全校验未通过，未写入任何字节，原系统完全无损；但 FDL2 重启指令未能确认送达，F50 Pro 持续通电时会停留在 FDL2 状态。",
+            "steps": [
+                "彻底拔掉 F50 Pro USB 数据线，完全断电等待 5 秒以上后重新插回电脑主板后置口。",
+                "等待约 20 秒待顶部雷达识别回设备后，再根据失败原因处理或重试。",
+            ],
+            "fix_action": "refresh_radar",
+            "fix_label": "断电重插后刷新设备状态",
+        }
+
     if failure_report or "flash_failure_report.json" in low or "rollback_failure_report.json" in low or ("readback" in low and "mismatch" in low):
         return {
             "code": "FLASH_SAFE_STOP",

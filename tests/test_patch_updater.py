@@ -3086,9 +3086,9 @@ echo "WSL_ENABLEMENT_ROLLBACK_OK"
 
     t0 = time.monotonic()
     with (
-        patch("gui.diagnostics.is_windows_admin", return_value=True),
-        patch("gui.diagnostics.check_native_tool_path_compat", return_value={"ok": True}),
-        patch("gui.diagnostics.subprocess.Popen", side_effect=_spawn_grandchild_popen),
+        patch.object(diag_mod, "is_windows_admin", return_value=True),
+        patch.object(diag_mod, "check_native_tool_path_compat", return_value={"ok": True}),
+        patch.object(diag_mod.subprocess, "Popen", side_effect=_spawn_grandchild_popen),
     ):
         r_tree = diag_mod.install_unisoc_winusb_drivers(tools_d, timeout_sec=0.35)
     elapsed_tree = time.monotonic() - t0

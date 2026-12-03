@@ -1097,14 +1097,15 @@ def _decompress_gzip_bounded(gz_bytes: bytes, *, max_uncompressed_bytes: int = M
     return bytes(out)
 
 
-def _validate_syntax(staged_path: Path, rel_path: str) -> None:
+def _validate_syntax(staged_path: Path, rel_path: str, *, require_live_tools: bool | None = None) -> None:
+    need_live = _is_live_system() if require_live_tools is None else bool(require_live_tools)
     if rel_path.endswith(".sh") or rel_path.startswith("etc/init.d/") or rel_path.startswith("etc/hotplug.d/"):
         sh_bin = shutil.which("sh")
         if sh_bin:
             r = subprocess.run([sh_bin, "-n", str(staged_path)], capture_output=True, text=True, timeout=10)
             if r.returncode != 0:
                 raise ValueError(f"Shell syntax error in {rel_path}: {r.stderr.strip()}")
-        elif _is_live_system():
+        elif need_live:
             raise RuntimeError(f"Missing 'sh' binary for live shell syntax check: {rel_path}")
     elif rel_path.endswith(".uc") or rel_path.startswith("usr/libexec/rpcd/"):
         uc_bin = shutil.which("ucode")
@@ -1112,7 +1113,7 @@ def _validate_syntax(staged_path: Path, rel_path: str) -> None:
             r = subprocess.run([uc_bin, "-c", "-o", "/dev/null", str(staged_path)], capture_output=True, text=True, timeout=10)
             if r.returncode != 0:
                 raise ValueError(f"ucode syntax error in {rel_path}: {r.stderr.strip()}")
-        elif _is_live_system():
+        elif need_live:
             raise RuntimeError(f"Missing 'ucode' binary for live ucode syntax check: {rel_path}")
     elif rel_path.endswith(".js"):
         node_bin = shutil.which("node")

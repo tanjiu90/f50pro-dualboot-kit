@@ -104,10 +104,10 @@ def test_p0_1_flash_failure_never_reboots_or_switches_slot(
     ):
         with pytest.raises(RuntimeError, match="Live GPT partition table differs"):
             execute_flash(out2 / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
-    sess2.close.assert_called_once_with(reboot=False)
+    sess2.close.assert_called_once_with(reboot=True)
     sess2.cmd.assert_not_called()
     state2 = json.loads((out2 / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
-    assert state2["reset_sent"] is False and state2["failed_stage"] == "precheck_gpt"
+    assert state2["device_mutated"] is False and state2["safe_abort_reboot"] is True and state2["reset_sent"] is True and state2["failed_stage"] == "precheck_gpt"
 
     # Scenario 3: USB disconnect mid-write (LIBUSB_ERROR_NO_DEVICE) -> stops writes, skips diagnostic probe, no reset
     out3 = synthetic_env["out_dir"] / "p0_1_usb"
@@ -210,10 +210,12 @@ def test_p0_2_swapped_identical_model_device_rejected(
             execute_flash(out_a / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
 
     sess_b.cmd.assert_not_called()
-    sess_b.close.assert_called_once_with(reboot=False)
+    sess_b.close.assert_called_once_with(reboot=True)
     state = json.loads((out_a / "flash-run" / "flash_state.json").read_text(encoding="utf-8"))
     assert state["failed_stage"] == "precheck_identity"
-    assert state["reset_sent"] is False
+    assert state["device_mutated"] is False
+    assert state["safe_abort_reboot"] is True
+    assert state["reset_sent"] is True
 
     # Same Device A hardware, but board_id or USB topology mismatch must ALSO abort before writes
     sess_a = MagicMock()
@@ -1163,7 +1165,7 @@ def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
     assert report["brom_session_mode"] == "single_session_no_mid_reboot"
     assert report["flash"]["reused_brom_session"] is True
 
-    # Failure during build mid-session must close without reset
+    # Zero-write failure during build mid-session closes with safe FDL2 reset (never leaves untouched device stranded)
     work_fail = tmp_path / "single_sess_fail"
     sess_fail = _SingleSessDouble(work_fail / "backup", work_fail / "build" / "flash-run")
     with (
@@ -1185,8 +1187,8 @@ def test_single_session_auto_execute_no_mid_reboot_and_fail_close(
                 str(tools),
                 "--execute",
             ])
-    assert sess_fail.closed_calls == [False]
-    assert ["reset"] not in sess_fail.commands
+    assert sess_fail.closed_calls == [True]
+    assert ["reset"] in sess_fail.commands
 
 
 def test_multi_transport_reboot_and_delayed_webui_retry(

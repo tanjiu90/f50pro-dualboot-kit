@@ -105,9 +105,9 @@ def _is_expected_openwrt_ext4_drift(live_buf: bytes, bak_hdr: bytes) -> bool:
 
 
 def _is_expected_openwrt_boot_log_drift(live_boot: bytes, bak_boot: bytes) -> bool:
-    """Allow OpenWrt early-recorder boot log updates inside boot_<ow>+0x3000000 (max 256 KiB) with all other bytes identical."""
+    """Allow OpenWrt early-recorder boot log updates inside boot_<ow>+0x3000000 (max 8 MiB) with all other bytes identical."""
     log_off = 0x3000000
-    log_max_bytes = 256 * 1024
+    log_max_bytes = 8 * 1024 * 1024
     if len(live_boot) != len(bak_boot) or len(live_boot) < log_off + 0x1000:
         return False
     log_end = min(len(live_boot) - 64, log_off + log_max_bytes)
@@ -1263,6 +1263,7 @@ def execute_flash(
         pre_overwrite_snapshots: dict[str, dict[str, Any]] = {}
         pre_read_cache: dict[tuple[str, str, int], bytes] = {}
         reconciling_committed_bcab = False
+        any_write_attempted = False
         failed_stage = "precheck_gpt"
 
         def _op_key(o: dict[str, Any]) -> tuple[str, str, int]:
@@ -1602,6 +1603,7 @@ def execute_flash(
                             pass
 
                     failed_stage = f"write:{part}"
+                    any_write_attempted = True
                     if op["op"] == "w_force":
                         sess.cmd(["w_force", part, str(staged_img)], f"Force Write {part} Done", timeout=300)
                         failed_stage = f"gpt_recheck_after_force:{part}"
@@ -1714,6 +1716,7 @@ def execute_flash(
                         except OSError:
                             pass
                     failed_stage = f"offset_write:{part}+{offset}"
+                    any_write_attempted = True
                     sess.cmd(["wof", part, offset, str(staged_wof)], "w_mem_to_part_offset: wrote to", timeout=60)
                     failed_stage = f"offset_readback:{part}+{offset}"
                     after_full = sess.read_part(part, len(before_full), f"{part}_after.bin")
@@ -1743,10 +1746,27 @@ def execute_flash(
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             session_closed = True
+            safe_abort_reboot = bool(
+                not any_write_attempted
+                and diag.get("responsive") is True
+                and diag.get("transport_lost") is False
+            )
+            close_err: str | None = None
             try:
-                sess.close(reboot=False)
+                sess.close(reboot=safe_abort_reboot)
             except Exception as close_exc:
-                diag["close_error"] = str(close_exc)
+                close_err = str(close_exc)
+                diag["close_error"] = close_err
+            if safe_abort_reboot:
+                raw_rst = getattr(sess, "_reset_written", None)
+                abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
+                diag["note"] = (
+                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
+                    if abort_reset_sent
+                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
+                )
+            else:
+                abort_reset_sent = False
             pending = [
                 {
                     "op": o["op"],
@@ -1762,7 +1782,9 @@ def execute_flash(
                 "profile": plan["profile"],
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "reset_sent": False,
+                "device_mutated": bool(any_write_attempted),
+                "safe_abort_reboot": bool(safe_abort_reboot),
+                "reset_sent": bool(abort_reset_sent),
                 "slot_switched": None if failed_stage.startswith(("offset_write:", "offset_readback:")) else False,
                 "auto_rollback_attempted": False,
                 "verified_partitions": verified_partitions,
@@ -1996,6 +2018,7 @@ def execute_rollback_a(
                 webui_trigger_fn=trigger_zte_webui_reboot,
             )
 
+        any_write_attempted = False
         failed_stage = "precheck_gpt"
         try:
             before_tbl = sess.table("before.xml")
@@ -2050,6 +2073,7 @@ def execute_rollback_a(
                         except OSError:
                             pass
                     failed_stage = "offset_write:misc+2048"
+                    any_write_attempted = True
                     sess.cmd(["wof", "misc", 2048, str(staged)], "w_mem_to_part_offset: wrote to", timeout=60)
                     failed_stage = "offset_readback:misc+2048"
                     after_full = sess.read_part("misc", len(before_full), "misc_after.bin")
@@ -2063,15 +2087,34 @@ def execute_rollback_a(
         except Exception as exc:
             diag = _probe_failure_diag(sess, exc)
             rb_session_closed = True
+            safe_abort_reboot = bool(
+                not any_write_attempted
+                and diag.get("responsive") is True
+                and diag.get("transport_lost") is False
+            )
+            close_err: str | None = None
             try:
-                sess.close(reboot=False)
+                sess.close(reboot=safe_abort_reboot)
             except Exception as close_exc:
-                diag["close_error"] = str(close_exc)
+                close_err = str(close_exc)
+                diag["close_error"] = close_err
+            if safe_abort_reboot:
+                raw_rst = getattr(sess, "_reset_written", None)
+                abort_reset_sent = raw_rst if isinstance(raw_rst, bool) else (close_err is None)
+                diag["note"] = (
+                    "Zero flash writes attempted; sent FDL2 reset to return device cleanly to its untouched OS."
+                    if abort_reset_sent
+                    else "Zero flash writes attempted, but FDL2 reset was not confirmed; power-cycle USB before retrying."
+                )
+            else:
+                abort_reset_sent = False
             fail_state = {
                 "status": "ROLLBACK_FAILED",
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "reset_sent": False,
+                "device_mutated": bool(any_write_attempted),
+                "safe_abort_reboot": bool(safe_abort_reboot),
+                "reset_sent": bool(abort_reset_sent),
                 "diagnostic_channel": diag,
             }
             write_json(run_dir / "rollback_state.json", fail_state)

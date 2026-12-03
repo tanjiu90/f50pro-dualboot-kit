@@ -81,7 +81,7 @@ def _build_compat_kit_tar_bytes(
     ).encode("utf-8")
     build_body = f'ROOTFS = "{rootfs_name}"\n'.encode("utf-8")
     manifest_body = json.dumps(
-        {"release_tag": "v1.2.4", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
+        {"release_tag": "v1.2.5", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
     flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -313,6 +313,9 @@ def test_parse_pnp_usb_devices_nested_json_openwrt_repair_and_stock_validation()
 def test_diagnose_failure_and_strict_typed_pii_sanitization(tmp_path: Path) -> None:
     """Export scrubs JSON-escaped USB serials, non-86 IMEIs, private drive paths, SSIDs, creds, and unvalidated WebUI values."""
     assert diagnose_failure("readback SHA-256 mismatch; wrote flash_failure_report.json")["code"] == "FLASH_SAFE_STOP"
+    assert diagnose_failure("boot_b mismatch", failure_report={"device_mutated": False, "reset_sent": True})["code"] == "FLASH_PREWRITE_ABORT_REBOOTED"
+    assert diagnose_failure("boot_b mismatch", failure_report={"device_mutated": False, "reset_sent": False})["code"] == "FLASH_PREWRITE_STUCK_FDL2"
+    assert diagnose_failure("write timeout", failure_report={"device_mutated": True, "reset_sent": False})["code"] == "FLASH_SAFE_STOP"
     assert diagnose_failure("Unisoc BROM\nNo matching device found")["code"] == "DRIVER_MISSING_ALL_FLAG"
 
     fake_imei_non86 = "35" + "9876543210987"
@@ -641,7 +644,7 @@ def test_controlled_rollback_a_write_before_guard_digest_binding_and_unconfirmed
             execute=True,
             active_session=weird_sess,
         )
-    assert weird_sess.wrote is False and weird_sess.closed_reboot is False
+    assert weird_sess.wrote is False and weird_sess.closed_reboot is True
 
     # 1b. Real live _b BCAB whose tries_remaining decremented (e.g. tries=2) MUST be accepted cleanly!
     dec_b = bytearray((out_dir / "stage3" / "misc_trial_b.bin").read_bytes())
@@ -756,7 +759,7 @@ def test_embedded_run_kit_worker_mode() -> None:
     )
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
-    assert payload["release_tag"] == "v1.2.4"
+    assert payload["release_tag"] == "v1.2.5"
     assert len(payload["packs"]) >= 5
 
 

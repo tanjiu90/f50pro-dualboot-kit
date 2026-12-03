@@ -563,6 +563,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["device_read_ops"].append("brom_r_all")
         steps["device_rebooted"] = bool(backup_rep.get("device_rebooted", False))
         steps["device_mutations"].extend(backup_rep.get("device_mutations", []))
+        entered_flash = False
         try:
             steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
             plan = build_profile(
@@ -578,6 +579,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 "total_brom_write_bytes": plan["total_brom_write_bytes"],
                 "flash_plan": str(out_dir / "flash_plan.json"),
             }
+            entered_flash = True
             steps["flash"] = execute_flash(
                 out_dir / "flash_plan.json",
                 tools_dir=tools_dir,
@@ -593,7 +595,12 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
                 allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
             )
         except Exception:
-            brom_sess.close(reboot=False)
+            if not entered_flash:
+                brom_sess.close(reboot=True)
+            else:
+                poll_fn = getattr(getattr(brom_sess, "proc", None), "poll", None)
+                if callable(poll_fn) and poll_fn() is None:
+                    brom_sess.close(reboot=False)
             raise
 
     steps["device_mutated"] = bool(steps["flash"].get("device_mutated", True))
