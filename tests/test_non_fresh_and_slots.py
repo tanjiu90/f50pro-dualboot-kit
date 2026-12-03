@@ -1329,7 +1329,7 @@ def test_v124_round3_reconcile_ext4_dirty_atomic_staging_and_resume(
     assert common.has_link_or_reparse_in_ancestry(anc_p, check_fn=lambda p: p == tmp_path / "anc_a") is True
     with (
         patch("common.sys.platform", "darwin"),
-        patch("common.os.path.islink", side_effect=lambda p: os.fspath(p) == "/tmp"),
+        patch("common.os.path.islink", side_effect=lambda p: p == Path("/tmp")),
         patch("common.os.readlink", return_value="private/tmp"),
     ):
         assert common.has_link_or_reparse_in_ancestry(Path("/tmp/work/file.bin"), check_fn=lambda p: p == Path("/tmp")) is False
