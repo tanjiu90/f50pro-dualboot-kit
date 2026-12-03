@@ -1994,7 +1994,7 @@ def open_sprd4_session(
                 reboot_info = cand_rb
             pre_race = (not cand.handshake_seen) and any(
                 tok in "\n".join(cand.tail) or tok in str(exc)
-                for tok in ("Connection failed", "libusb_open_device failed")
+                for tok in ("Connection failed", "libusb_open_device failed", "LIBUSB_ERROR_NO_DEVICE")
             )
             cand.close(reboot=False)
             if pre_race and attempt < 4:

@@ -771,6 +771,31 @@ def test_v124_round3_ssh_pin_serial_slot_conflict_verify_and_net_restore(
             expected_ow_slot="b",
             plan_obj=plan_hk,
         )
+    # First-boot OpenWrt resets misc+2048 to the Android safety-net BCAB (_a) before mu300-next-boot arms linux (_b)
+    firstboot_pre_a = common.build_slot_bcab_block("a", trial=False)
+    firstboot_post_b = common.build_slot_bcab_block("b", trial=True, tries=6)
+    fb_state = {"bcab": firstboot_pre_a}
+
+    def fake_firstboot_exec(cmd, _t):
+        if "mu300-next-boot linux" in cmd:
+            fb_state["bcab"] = firstboot_post_b
+            return 0, ""
+        if "MISC_BCAB=" in cmd:
+            return (
+                0,
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                f"MISC_HEAD={'0' * 64}\nMISC_BCAB={fb_state['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n",
+            )
+        return 0, ""
+
+    assert (
+        po._commit_openwrt_next_boot_verified(
+            fake_firstboot_exec,
+            expected_ow_slot="b",
+            plan_obj=plan_hk,
+        )
+        == firstboot_post_b
+    )
 
     class _MinSer:
         @property

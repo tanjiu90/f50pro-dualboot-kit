@@ -1803,3 +1803,70 @@ def test_v125_prewrite_safe_reboot_and_8mib_boot_log_drift(
             authorize_device_reboot=True,
         )
     mock_bak_sess.close.assert_called_once_with(reboot=True)
+
+
+def test_v126_ext4_mount_count_drift_and_firstboot_misc(tmp_path):
+    """Verify v1.2.6 ext4 mount-count drift allowance (0..32) and first-boot Android->Linux misc transition."""
+    import struct
+    import common
+    import flash_images
+    import provision_openwrt
+
+    bak = bytearray(0x600)
+    struct.pack_into("<H", bak, 0x438, 0xEF53)
+    bak[0x468:0x478] = b"\x22" * 16
+    struct.pack_into("<IH", bak, 0x430, 1700000000, 10)
+
+    live_ok = bytearray(bak)
+    struct.pack_into("<IH", live_ok, 0x430, 1700000050, 15)
+    assert flash_images._is_expected_openwrt_ext4_drift(bytes(live_ok), bytes(bak)) is True
+
+    live_limit = bytearray(bak)
+    struct.pack_into("<IH", live_limit, 0x430, 1700000050, 42)
+    assert flash_images._is_expected_openwrt_ext4_drift(bytes(live_limit), bytes(bak)) is True
+
+    live_over = bytearray(bak)
+    struct.pack_into("<IH", live_over, 0x430, 1700000050, 43)
+    assert flash_images._is_expected_openwrt_ext4_drift(bytes(live_over), bytes(bak)) is False
+
+    live_neg = bytearray(bak)
+    struct.pack_into("<IH", live_neg, 0x430, 1700000050, 9)
+    assert flash_images._is_expected_openwrt_ext4_drift(bytes(live_neg), bytes(bak)) is False
+
+    live_uuid = bytearray(live_ok)
+    live_uuid[0x468] ^= 0xFF
+    assert flash_images._is_expected_openwrt_ext4_drift(bytes(live_uuid), bytes(bak)) is False
+
+    bak_dir = tmp_path / "bak"
+    bak_dir.mkdir()
+    bak_bcab = common.build_slot_bcab_block("a", trial=False)
+    (bak_dir / "misc").write_bytes((b"\x00" * 2048) + bak_bcab + (b"\xff" * (1048576 - 2080)))
+    trial_file = tmp_path / "misc_trial.bin"
+    trial_file.write_bytes(common.build_trial_bcab(bak_bcab, "b", tries=2))
+    plan_obj = {
+        "backup_dir": str(bak_dir),
+        "operations": [{"partition": "misc", "op": "wof", "file": str(trial_file)}],
+    }
+
+    pre_a = common.build_slot_bcab_block("a", trial=False)
+    post_b = common.build_slot_bcab_block("b", trial=True, tries=6)
+    state = {"bcab": pre_a}
+
+    def fake_exec(cmd, _t):
+        if "mu300-next-boot linux" in cmd:
+            state["bcab"] = post_b
+            return 0, ""
+        if "MISC_BCAB=" in cmd:
+            return (
+                0,
+                f"MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+                f"MISC_HEAD={'0' * 64}\nMISC_BCAB={state['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n",
+            )
+        return 0, ""
+
+    res_bcab = provision_openwrt._commit_openwrt_next_boot_verified(
+        fake_exec,
+        expected_ow_slot="b",
+        plan_obj=plan_obj,
+    )
+    assert res_bcab == post_b

@@ -2194,6 +2194,8 @@ def _commit_openwrt_next_boot_verified(
     expected_ow_suffix = f"_{expected_ow_slot}"
     expected_ow_prefix = expected_ow_suffix.encode("ascii") + b"\x00\x00"
     android_slot = opposite_slot(expected_ow_slot)
+    android_suffix = f"_{android_slot}"
+    android_prefix = android_suffix.encode("ascii") + b"\x00\x00"
 
     pre = _read_remote_misc_state(exec_fn, context_label=context_label)
     pre_bcab = pre["bcab"]
@@ -2201,7 +2203,9 @@ def _commit_openwrt_next_boot_verified(
         pre_info = parse_boot_control(b"\x00" * 2048 + pre_bcab)
     except Exception as exc:
         raise RuntimeError(f"Corrupt preimage misc+2048 BCAB on {context_label}: {exc}") from exc
-    if pre_bcab[:4] != expected_ow_prefix or pre_info.get("suffix") != expected_ow_suffix:
+    pre_matches_ow = pre_bcab[:4] == expected_ow_prefix and pre_info.get("suffix") == expected_ow_suffix
+    pre_matches_and = pre_bcab[:4] == android_prefix and pre_info.get("suffix") == android_suffix
+    if not (pre_matches_ow or pre_matches_and):
         raise RuntimeError(
             f"Unexpected preimage misc+2048 slot on {context_label}: prefix={pre_bcab[:4]!r}, "
             f"suffix={pre_info.get('suffix')!r}, expected={expected_ow_suffix!r}"
@@ -2214,6 +2218,15 @@ def _commit_openwrt_next_boot_verified(
 
     bak_bcab: bytes | None = None
     planned_trial_bcab: bytes | None = None
+    if plan_obj:
+        for op_m in plan_obj.get("operations") or []:
+            if op_m.get("partition") == "misc" and op_m.get("op") == "wof":
+                mf = Path(str(op_m.get("file") or ""))
+                if mf.is_file():
+                    m_bytes = mf.read_bytes()
+                    if len(m_bytes) == 32:
+                        planned_trial_bcab = m_bytes
+                break
     if plan_obj and plan_obj.get("backup_dir"):
         bak_misc_p = Path(str(plan_obj["backup_dir"])) / "misc"
         if bak_misc_p.is_file():
@@ -2224,21 +2237,22 @@ def _commit_openwrt_next_boot_verified(
                 )
             if len(bak_raw) >= 2080:
                 bak_bcab = bak_raw[2048:2080]
-                for op_m in plan_obj.get("operations") or []:
-                    if op_m.get("partition") == "misc" and op_m.get("op") == "wof":
-                        mf = Path(str(op_m.get("file") or ""))
-                        if mf.is_file():
-                            m_bytes = mf.read_bytes()
-                            if len(m_bytes) == 32:
-                                planned_trial_bcab = m_bytes
-                        break
-                base_cands = [b for b in (bak_bcab, planned_trial_bcab) if b is not None]
-                allowed_pre = _expected_valid_bcabs(
-                    expected_ow_slot,
-                    android_slot,
-                    base_bcabs=base_cands,
-                    include_canonical_fallback=False,
-                )
+                if pre_matches_ow:
+                    base_cands = [b for b in (bak_bcab, planned_trial_bcab) if b is not None]
+                    allowed_pre = _expected_valid_bcabs(
+                        expected_ow_slot,
+                        android_slot,
+                        base_bcabs=base_cands,
+                        include_canonical_fallback=False,
+                    )
+                else:
+                    # On fresh first-boot OpenWrt, initramfs resets misc+2048 to the Android safety-net BCAB before mu300-next-boot commits linux.
+                    allowed_pre = {
+                        build_slot_bcab_block(android_slot, trial=False),
+                        derive_expected_rollback_bcab(bak_bcab, android_slot),
+                    }
+                    if bak_bcab[:4] == android_prefix:
+                        allowed_pre.add(bak_bcab)
                 if pre_bcab not in allowed_pre:
                     raise RuntimeError(
                         f"Preimage misc+2048 BCAB mismatches backup/plan-derived state on {context_label}"
@@ -2264,6 +2278,10 @@ def _commit_openwrt_next_boot_verified(
     post_bases = [pre_bcab]
     if bak_bcab is not None:
         post_bases.append(bak_bcab)
+    if target == "linux":
+        if planned_trial_bcab is not None:
+            post_bases.append(planned_trial_bcab)
+        post_bases.append(build_slot_bcab_block(expected_ow_slot, trial=True, tries=2))
     allowed_post = _expected_valid_bcabs(
         target_slot,
         other_slot,

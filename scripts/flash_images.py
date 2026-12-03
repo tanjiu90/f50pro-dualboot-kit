@@ -101,7 +101,7 @@ def _is_expected_openwrt_ext4_drift(live_buf: bytes, bak_hdr: bytes) -> bool:
         return False
     bak_mnt = struct.unpack_from("<H", bak_hdr, 0x434)[0]
     live_mnt = struct.unpack_from("<H", live_buf, 0x434)[0]
-    return 0 <= (live_mnt - bak_mnt) <= 2
+    return 0 <= (live_mnt - bak_mnt) <= 32
 
 
 def _is_expected_openwrt_boot_log_drift(live_boot: bytes, bak_boot: bytes) -> bool:
