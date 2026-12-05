@@ -1955,6 +1955,10 @@ def open_sprd4_session(
     """Connect interactive SPRD4 FDL2 session with multi-transport reboot and pre-handshake race retries."""
     reboot_info: dict[str, Any] | None = None
     last_exc: Exception | None = None
+    # After a pre-handshake race (Windows libusb "Connection failed" missing the ~1.5s SPRD4:AutoD window) the unit
+    # boots back into its OS; allow attempt >= 2 to re-trigger an online reboot (only fires once boot_diag is
+    # waiting with no port and the device answers again over WebUI/SSH/ADB) instead of idling into "find port failed".
+    retrigger_after_race = False
     for attempt in range(1, 5):
         cand = session_cls(
             spd_dump,
@@ -1976,7 +1980,7 @@ def open_sprd4_session(
                 auth_context=auth_context,
                 adb_serial=adb_serial,
                 tools_dir=tools_dir,
-                reboot_already_triggered=reboot_info is not None,
+                reboot_already_triggered=reboot_info is not None and not retrigger_after_race,
                 webui_timeout_sec=webui_timeout_sec,
                 handshake_timeout=wait_sec + 30,
                 webui_trigger_fn=webui_trigger_fn,
@@ -1998,6 +2002,7 @@ def open_sprd4_session(
             )
             cand.close(reboot=False)
             if pre_race and attempt < 4:
+                retrigger_after_race = True
                 time.sleep(0.4)
                 continue
             raise

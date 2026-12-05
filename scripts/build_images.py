@@ -1564,6 +1564,22 @@ def build_profile(
         raise ValueError(f"Invalid android_slot {android_slot!r}; expected 'auto', 'a', or 'b'")
     effective_openwrt_slot = opposite_slot(effective_android_slot)
 
+    # Never target an Android slot whose super (liblp) system/vendor logical partitions are empty (0 extents):
+    # it cannot mount system/vendor and boot-loops forever (endless USB re-enumeration).
+    super_slots = hw.get("super_slots") or {}
+    if super_slots.get("lp_parsed") and not (super_slots.get("slots") or {}).get(effective_android_slot, {}).get("bootable"):
+        s = effective_android_slot
+        slot_meta = (super_slots.get("slots") or {}).get(s) or {}
+        bootable_slots = list(super_slots.get("bootable_slots") or [])
+        raise ValueError(
+            f"Refusing build: super dynamic partition (liblp) has an empty target Android slot _{s}: "
+            f"system_{s}={int(slot_meta.get('system_bytes') or 0)} B, vendor_{s}={int(slot_meta.get('vendor_bytes') or 0)} B "
+            f"(super_bootable_slots={bootable_slots}). Flashing would make Android fail to mount system/vendor at boot "
+            f"and reboot endlessly (USB bouncing). "
+            f"拒绝构建：super 动态分区在目标安卓 _{s} 槽缺失 system_{s} / vendor_{s}（0 字节，"
+            f"可用的 super 槽位：{bootable_slots or '无'}），继续刷机必然导致安卓开机挂载失败并无限重启（疯狂跳 USB）。"
+        )
+
     stage3 = out_dir / "stage3"
     stage3.mkdir(parents=True, exist_ok=True)
     ops: list[dict[str, Any]] = []
@@ -1866,6 +1882,18 @@ def build_profile(
         "openwrt_slot": effective_openwrt_slot,
         "expected_live_misc_suffix": str(hw.get("active_slot_from_misc") or f"_{effective_android_slot}"),
         "non_fresh_detected": hw.get("non_fresh_state"),
+        "super_slots_summary": {
+            "lp_parsed": bool(super_slots.get("lp_parsed")),
+            "bootable_slots": list(super_slots.get("bootable_slots") or []),
+            "slots": {
+                s: {
+                    "system_bytes": int((meta or {}).get("system_bytes") or 0),
+                    "vendor_bytes": int((meta or {}).get("vendor_bytes") or 0),
+                    "bootable": bool((meta or {}).get("bootable")),
+                }
+                for s, meta in sorted((super_slots.get("slots") or {}).items())
+            },
+        },
         "initramfs_retargeted_for_slot_a": initramfs_retargeted,
         "l_agdsp_zeroed_for_openwrt": l_agdsp_zeroed_for_openwrt,
         "slot_opposite_coprocessor_populated": opp_coproc,

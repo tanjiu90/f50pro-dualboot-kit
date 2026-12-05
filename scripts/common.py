@@ -790,6 +790,51 @@ def build_slot_bcab_block(target_slot: str, *, trial: bool = False, tries: int =
     return bytes(blk)
 
 
+def build_android_trial_bcab_with_openwrt_fallback(android_slot: str, openwrt_slot: str, tries: int = 3) -> bytes:
+    """Build canonical 32-byte BCAB arming a U-Boot hardware trial boot of Android with OpenWrt as proven fallback.
+
+    - android_slot: (prio=15, tries=tries, successful=0) -> U-Boot decrements tries on every failed Android boot.
+    - openwrt_slot: (prio=14, tries=7, successful=1 -> 0xFE) -> U-Boot falls back here once Android tries run out,
+      instead of looping a crashing Android forever (endless USB re-enumeration).
+    """
+    if android_slot not in ("a", "b"):
+        raise ValueError(f"Invalid android_slot={android_slot!r}; expected 'a' or 'b'")
+    if openwrt_slot != opposite_slot(android_slot):
+        raise ValueError(f"Invalid openwrt_slot={openwrt_slot!r} for android_slot={android_slot!r}")
+    if isinstance(tries, bool) or not isinstance(tries, int) or not (1 <= tries <= 7):
+        raise ValueError(f"Invalid Android trial tries={tries!r}; expected 1..7")
+    blk = bytearray(32)
+    blk[0:4] = f"_{android_slot}".encode("ascii") + b"\x00\x00"
+    blk[4:8] = b"BCAB"
+    blk[8] = 1
+    blk[9] = 2
+    and_off, ow_off = (12, 14) if android_slot == "a" else (14, 12)
+    blk[and_off] = 15 | (tries << 4)
+    blk[ow_off] = 14 | (7 << 4) | 0x80
+    struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
+    return bytes(blk)
+
+
+def android_trial_fallback_bcab_variants(android_slot: str, openwrt_slot: str, *, max_tries: int = 3) -> frozenset[bytes]:
+    """Exact CRC-valid BCAB states U-Boot can leave behind from the Android trial block (tries 0..max_tries).
+
+    Android stays successful=0 with priority 15 (or 0 once U-Boot marks it unbootable); the OpenWrt fallback
+    byte stays exactly 0xFE. Both suffix fields are accepted because U-Boot may record the slot it fell back to.
+    """
+    base = build_android_trial_bcab_with_openwrt_fallback(android_slot, openwrt_slot, tries=1)
+    and_off = 12 if android_slot == "a" else 14
+    out: set[bytes] = set()
+    for suffix_slot in (android_slot, openwrt_slot):
+        for prio in (15, 0):
+            for t in range(0, max_tries + 1):
+                blk = bytearray(base)
+                blk[0:4] = f"_{suffix_slot}".encode("ascii") + b"\x00\x00"
+                blk[and_off] = prio | (t << 4)
+                struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
+                out.add(bytes(blk))
+    return frozenset(out)
+
+
 def build_trial_bcab(current_blk: bytes, target_slot: str, tries: int = 3) -> bytes:
     """Build 32-byte BCAB trial block targeting 'a' or 'b' with fallback to opposite slot."""
     if len(current_blk) != 32 or current_blk[4:8] != b"BCAB":

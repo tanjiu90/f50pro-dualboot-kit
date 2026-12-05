@@ -4233,7 +4233,8 @@ def test_pass11_remediations(tmp_path: Path, capsys) -> None:
     pa_cred.write_text(json.dumps({"password": "pw"}), encoding="utf-8")
 
     def _stop_after_push(_adb_exe, cmd_str, **_kw):
-        if "rm -f /data/local/tmp/f50pro-keep-android-test" in cmd_str:
+        # Scripts are fully pushed once the trial-BCAB re-arm misc probe (or the keep-marker removal) is reached.
+        if "rm -f /data/local/tmp/f50pro-keep-android-test" in cmd_str or "MISC_BCAB=" in cmd_str:
             raise RuntimeError("PA_PUSHED_STOP")
         return ""
 

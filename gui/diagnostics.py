@@ -1602,6 +1602,102 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
+    if "active_write_intent" in low or "未闭环写入锁" in text or "refusing to clear write locks" in low:
+        return {
+            "code": "INTERRUPTED_WRITE_LOCK",
+            "title": "存在未闭环写入锁：上一次刷写/回退/急救会话没有正常结束",
+            "cause": (
+                "上一次写入会话在中途被打断（断电、拔线或程序被关闭），工作目录里留下了 active_write_intent.json。"
+                "在核查清楚设备是否被部分写入之前，工具会拒绝新的写入。"
+            ),
+            "steps": [
+                "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」，先点「① 只读核查中断锁与写入状态」。",
+                "核查结果为「可安全解锁」时直接点「② 按核查结果安全解锁」；",
+                "若提示「检测到部分写入」，请先用「1. 疯狂跳 USB 连接（启动槽位急救）」修复启动槽位，再回来解锁。",
+            ],
+            "fix_action": "open_fault_interrupted_lock",
+            "fix_label": "打开中断核查与安全解锁",
+        }
+
+    if "rescue refused" in low or ("rescue target" in low and "no longer bootable" in low):
+        return {
+            "code": "RESCUE_TARGET_UNBOOTABLE",
+            "title": "启动槽位急救已拦截：所选槽位不可启动",
+            "cause": (
+                "只读检测发现目标槽位是空槽或启动镜像不完整（例如 super 动态分区该槽 system/vendor 为 0 字节）。"
+                "切入这样的槽位会无限重启（疯狂跳 USB 连接），因此工具拒绝写入，设备未被修改。"
+            ),
+            "steps": [
+                "回到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」，重新点「① 只读检测当前槽位」。",
+                "只从列表中选择标记为「有效」的槽位，再点「② 执行槽位修复（仅写 32 字节）」。",
+            ],
+            "fix_action": "open_fault_usb_bootloop",
+            "fix_label": "打开启动槽位急救",
+        }
+
+    if "live misc changed unexpectedly" in low or "rescue preview sha-256 mismatch" in low:
+        return {
+            "code": "RESCUE_PREVIEW_STALE",
+            "title": "启动槽位急救已拦截：设备状态与只读检测结果不一致",
+            "cause": "从只读检测到执行修复之间，设备的 misc 启动控制块或检测结果发生了非预期变化，工具拒绝按过期结果写入（0 字节写入）。",
+            "steps": [
+                "回到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」，重新点「① 只读检测当前槽位」获取最新结果。",
+                "确认列表后立即执行修复，期间不要切换设备或拔线。",
+            ],
+            "fix_action": "open_fault_usb_bootloop",
+            "fix_label": "重新只读检测当前槽位",
+        }
+
+    if "rescue readback safety check failed" in low:
+        return {
+            "code": "RESCUE_SAFE_STOP",
+            "title": "启动槽位急救读回校验未通过（未发送重启）",
+            "cause": "向 misc+2048 写入 32 字节后读回内容与预期不一致，工具已原地停止且没有重启设备，写前 misc 已保存在 rescue-run/pre_rescue_misc.bin。",
+            "steps": [
+                "不要拔线，先检查 USB 线与接口，然后彻底断电 5 秒以上重新插回。",
+                "回到「④ 故障修复与急救中心 → 1」重新只读检测后再修复；仍失败请导出脱敏诊断报告。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "super dynamic partition" in low and ("empty" in low or "0 b" in low or "super_bootable_slots" in low):
+        return {
+            "code": "SUPER_SLOT_EMPTY",
+            "title": "安全拦截：super 动态分区的目标安卓槽位为空（0 字节），已拒绝刷入",
+            "cause": (
+                "本机 super（liblp 动态分区）只有一个槽位带有 system/vendor 数据（常见于从未做过 OTA 的出厂机，"
+                "只有 _a 槽有数据、_b 槽为 0 字节）。如果把安卓切到空槽启动，开机必然挂载失败并无限重启（疯狂跳 USB），"
+                "因此工具在离线构建阶段就主动拒绝，设备未写入任何字节。"
+            ),
+            "steps": [
+                "无需拔线或救砖：本次拦截发生在离线构建阶段，设备闪存未被修改。",
+                "查看日志中的 super_bootable_slots（可用槽位），确认当前原厂安卓实际运行在哪个槽。",
+                "若刚换过槽或备份不是最新状态，请先让设备回到原厂安卓正常开机，重新执行「原厂全量备份」后再干跑预览。",
+                "仍被拦截时请导出脱敏诊断报告反馈，切勿手动修改 misc 或强行刷入空槽。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "fell back to openwrt" in low or ("android_trial_with_openwrt_fallback" in low and "fail" in low):
+        return {
+            "code": "ANDROID_TRIAL_FELL_BACK_TO_OPENWRT",
+            "title": "安卓试启动失败，U-Boot 已自动安全回退到 OpenWrt",
+            "cause": (
+                "方案 3 以「硬件试启动」方式进入新写入的安卓（安卓 successful=0、tries=3，OpenWrt successful=1 兜底）。"
+                "安卓在开机早期连续启动失败，U-Boot 用完试启动次数后已自动切回 OpenWrt，避免了无限重启（疯狂跳 USB）。"
+            ),
+            "steps": [
+                "设备当前已在 OpenWrt 正常运行，无需拔线断电或救砖；可直接用 SSH / LuCI 管理。",
+                "导出脱敏诊断报告，检查安卓侧 Root / init_boot 写入记录与 USB 模式设置。",
+                "排查后可重新执行方案 3 的安卓阶段（会重新核验 misc 并再次以试启动方式进入安卓）；"
+                "如需恢复原厂安卓，请到「④ 故障修复与急救中心 → 5. 受控切回原厂安卓」执行受控回退。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     if "no matching device found" in low:
         return {
             "code": "DRIVER_MISSING_ALL_FLAG",
@@ -1659,6 +1755,29 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             ],
             "fix_action": "refresh_radar",
             "fix_label": "断电重插后刷新设备状态",
+        }
+
+    usb_bounce_hits = sum(
+        low.count(tok) for tok in ("connection failed", "libusb_error_no_device", "libusb_open_device failed")
+    )
+    brom_context = any(k in low for k in ("spd_dump", "sprd4", "boot_diag", "find port failed", "libusb"))
+    if usb_bounce_hits >= 2 and brom_context and not failure_report:
+        return {
+            "code": "USB_BOUNCE_BROM_RECOVERY",
+            "title": "USB 反复断连（疯狂跳 USB）：BROM 自动抢握与恢复引导",
+            "cause": (
+                "设备在反复重启或 USB 反复重新枚举，Windows libusb 多次 Connection failed，错过了约 1.5 秒的 "
+                "SPRD4:AutoD 下载口窗口。工具会在端口未出现且设备重新联网时自动再次触发在线重启并重新抢握 BROM。"
+            ),
+            "steps": [
+                "保持 USB 线插在电脑主板后置口，不要在重试过程中拔线；工具会自动重新抢握下载口。",
+                "如设备处于开机无限重启循环：到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」先只读检测槽位，"
+                "下一次重启经过 BROM 时会被自动抓住；修复只改写 misc+2048 的 32 字节启动控制块并读回核验，无需原厂备份。",
+                "仍然抓不到时先点下方「一键安装/修复展锐驱动」确认 1782:4D00 / 1782:4D03 为 WinUSB，"
+                "并更换数据线 / USB 口；必要时彻底断电 5 秒以上后再插回重试。",
+            ],
+            "fix_action": "install_drivers",
+            "fix_label": "一键安装/修复展锐驱动",
         }
 
     if any(k in low for k in ("waiting for boot_diag", "find port failed", "libusb_error_access", "libusb_error_not_found", "timed out waiting for sprd4")):
@@ -1729,7 +1848,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "cause": "写入或读回 SHA-256 核验时出现传输中断；工具已原地止损，你的原厂安卓活动槽位通常完好无损！",
             "steps": [
                 "切勿慌张反复插拔断电！先检查 USB 线是否松动并更换主板后置口。",
-                "排查完线材后可先重新核对干跑预览再重试，或到「④ 刷后体检与受控回退」执行受控切回原厂安卓。",
+                "排查完线材后可先重新核对干跑预览再重试，或到「④ 故障修复与急救中心」用「1. 启动槽位急救」或「5. 受控切回原厂安卓」恢复。",
             ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",

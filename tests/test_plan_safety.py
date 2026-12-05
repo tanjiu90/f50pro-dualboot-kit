@@ -723,13 +723,19 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
     new_tos_sha = plan3["android_a_stage"]["trustos_a"]["sha256"]
     new_ib_sha = plan3["android_a_stage"]["init_boot_a"]["sha256"]
     stock_misc_bc = (bdir_p3 / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+    from common import build_android_trial_bcab_with_openwrt_fallback
+
     pre_b_bc = build_trial_bcab(stock_misc_bc, "b", tries=6)
-    post_a_bc = derive_expected_rollback_bcab(stock_misc_bc, "a")
+    post_a_bc = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
+    assert post_a_bc[12] == 0x3F and post_a_bc[14] == 0xFE
+    assert post_a_bc != derive_expected_rollback_bcab(stock_misc_bc, "a")
 
     seen_pins: list[str | None] = []
     written_parts: set[str] = set()
     nextboot_state = {"done": False}
     seen_targets: list[str] = []
+    # Android-side misc after the first trial boot consumed one try (3 -> 2); provisioning must re-arm tries=3.
+    android_misc = {"bcab": build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=2), "staged": b""}
 
     def _fake_wait(host, **kw):
         seen_pins.append(kw.get("pinned_host_key"))
@@ -762,21 +768,25 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         if "dd if=/tmp/init_boot_a.new.img" in cmd:
             written_parts.add("init_boot_a")
             return (0, "", "")
-        if "mu300-next-boot android" in cmd:
+        if "mu300-next-boot android" in cmd or "default-boot" in cmd:
+            raise AssertionError(f"Android stage must not commit a permanent Android boot: {cmd}")
+        if "seek=2048" in cmd and "conv=notrunc" in cmd and "of=\"$M\"" in cmd:
             nextboot_state["done"] = True
             return (0, "", "")
         return (0, "", "")
 
     boot_ids = iter(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"])
-    orig_commit = pa._commit_openwrt_next_boot_verified
+    orig_commit = pa._commit_android_trial_boot_verified
 
     def _spy_commit(*a, **kw):
-        seen_targets.append(str(kw.get("target")))
+        seen_targets.append(f"{kw.get('android_slot')}:{kw.get('openwrt_slot')}:{kw.get('tries')}")
         return orig_commit(*a, **kw)
 
     def _fake_adb(_exe, args_l, **_k):
         if args_l == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
             return next(boot_ids)
+        if args_l[:1] == ["push"] and args_l[2] == "/data/local/tmp/f50pro-bcab.bin":
+            android_misc["staged"] = Path(args_l[1]).read_bytes()
         if len(args_l) >= 3 and args_l[1] == "pm":
             return "package:com.minikano.f50_sms uid:10123\n"
         if "persist.sys.usb.config" in args_l:
@@ -793,6 +803,13 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
     def _fake_su(_exe, scmd: str, **_k):
         if scmd.startswith("id -u"):
             return "0"
+        if "MISC_BCAB=" in scmd:
+            return (
+                f"MISC_SIZE=1048576\nMISC_HEAD={'0' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'f' * 64}\n"
+            )
+        if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
+            android_misc["bcab"] = android_misc["staged"]
+            return ""
         if "ss -tlnp" in scmd:
             return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
         if "ps -ef" in scmd:
@@ -807,7 +824,7 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
         patch("provision_android.verify_openwrt_target_identity", return_value={"verified": True}),
         patch("provision_android.open_remote_fs", return_value=MagicMock()),
         patch("provision_android.sftp_put_bytes"),
-        patch("provision_android._commit_openwrt_next_boot_verified", side_effect=_spy_commit),
+        patch("provision_android._commit_android_trial_boot_verified", side_effect=_spy_commit),
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb.exe"),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
         patch("provision_android._adb", side_effect=_fake_adb),
@@ -823,8 +840,14 @@ def test_v124_round3_plan_provenance_rollback_and_android_stage(
     assert pa_res["status"] == "ANDROID_PROVISIONED" and pa_res["returned_to_openwrt"] is True
     assert val_calls["n"] >= 2
     assert seen_pins == [hk_hex, hk_hex]
-    assert seen_targets == ["android"]
+    assert seen_targets == ["a:b:3"]
     assert "trustos_a" in written_parts and "init_boot_a" in written_parts
+    trial_res = pa_res["from_openwrt_flash"]["android_trial_boot"]
+    assert trial_res["next_boot_mode"] == "android_trial_with_openwrt_fallback"
+    assert trial_res["trial_bcab_sha256"] == sha256_bytes(post_a_bc)
+    assert android_misc["bcab"] == post_a_bc
+    assert pa_res["android_trial_rearm"]["bcab_sha256"] == sha256_bytes(post_a_bc)
+    assert pa_res["android_permanent_bcab"] is None
 
 
 def test_v124_round4_provenance_stock_bytes_pin_and_cli_gate(

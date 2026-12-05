@@ -247,6 +247,103 @@ def inspect_boot_banner(boot_bytes: bytes) -> dict[str, Any]:
 
 _file_has_nonzero_bytes = file_has_nonzero_bytes
 
+LP_GEOMETRY_MAGIC = 0x616C4467
+LP_HEADER_MAGIC = 0x414C5030
+LP_GEOMETRY_OFFSETS = (4096, 8192)
+LP_PRIMARY_METADATA_OFFSET = 12288
+LP_MIN_SUPER_BYTES = 16384
+LP_MAX_METADATA_BYTES = 16 << 20
+LP_PARTITION_ENTRY_SIZE = 52
+LP_EXTENT_ENTRY_SIZE = 24
+LP_TARGET_TYPE_LINEAR = 0
+
+
+def inspect_super_slots(super_path: Path) -> dict[str, Any]:
+    """Parse Android liblp super metadata (pure stdlib) and report per-slot system/vendor byte counts.
+
+    Factory units that never took an OTA only populate *_a; *_b logical partitions exist with num_extents=0.
+    Booting Android from such an empty slot fails to mount system/vendor and loops forever (endless USB bounce).
+    Missing, undersized, or non-liblp files degrade safely to lp_parsed=False.
+    """
+    present = super_path.is_file()
+    unparsed: dict[str, Any] = {"present": present, "lp_parsed": False, "slots": {}, "bootable_slots": []}
+    if not present:
+        return unparsed
+    try:
+        file_size = super_path.stat().st_size
+        if file_size < LP_MIN_SUPER_BYTES:
+            return unparsed
+        with super_path.open("rb") as fh:
+            geo: tuple[int, int, int] | None = None
+            for geo_off in LP_GEOMETRY_OFFSETS:
+                fh.seek(geo_off)
+                raw_geo = fh.read(52)
+                if len(raw_geo) == 52 and struct.unpack_from("<I", raw_geo, 0)[0] == LP_GEOMETRY_MAGIC:
+                    geo = struct.unpack_from("<III", raw_geo, 40)
+                    break
+            if geo is None:
+                return unparsed
+            metadata_max_size, metadata_slot_count, logical_block_size = geo
+            if not (128 <= metadata_max_size <= LP_MAX_METADATA_BYTES) or metadata_slot_count < 1 or logical_block_size == 0:
+                return unparsed
+            if LP_PRIMARY_METADATA_OFFSET + metadata_max_size > file_size:
+                return unparsed
+            fh.seek(LP_PRIMARY_METADATA_OFFSET)
+            meta = fh.read(metadata_max_size)
+        if len(meta) != metadata_max_size or struct.unpack_from("<I", meta, 0)[0] != LP_HEADER_MAGIC:
+            return unparsed
+        header_size = struct.unpack_from("<I", meta, 8)[0]
+        tables_size = struct.unpack_from("<I", meta, 44)[0]
+        if header_size < 104 or header_size + tables_size > len(meta):
+            return unparsed
+        tables = meta[header_size : header_size + tables_size]
+        p_off, p_num, p_esz = struct.unpack_from("<III", meta, 80)
+        e_off, e_num, e_esz = struct.unpack_from("<III", meta, 92)
+        if p_esz < LP_PARTITION_ENTRY_SIZE or e_esz < LP_EXTENT_ENTRY_SIZE:
+            return unparsed
+        if p_off + p_num * p_esz > len(tables) or e_off + e_num * e_esz > len(tables):
+            return unparsed
+
+        extent_bytes: list[int] = []
+        for i in range(e_num):
+            num_sectors, target_type = struct.unpack_from("<QI", tables, e_off + i * e_esz)
+            extent_bytes.append(num_sectors * 512 if target_type == LP_TARGET_TYPE_LINEAR else 0)
+
+        per_slot: dict[str, dict[str, int]] = {"a": {}, "b": {}}
+        for i in range(p_num):
+            ent = p_off + i * p_esz
+            name = tables[ent : ent + 36].split(b"\x00", 1)[0].decode("ascii", "replace")
+            first_extent, num_extents = struct.unpack_from("<II", tables, ent + 40)
+            if first_extent + num_extents > e_num:
+                return unparsed
+            if len(name) < 3 or name[-2:] not in ("_a", "_b"):
+                continue
+            slot = name[-1]
+            per_slot[slot][name[:-2]] = per_slot[slot].get(name[:-2], 0) + sum(
+                extent_bytes[first_extent : first_extent + num_extents]
+            )
+    except (OSError, struct.error):
+        return unparsed
+
+    slots: dict[str, Any] = {}
+    for slot in ("a", "b"):
+        parts = per_slot[slot]
+        system_bytes = int(parts.get("system", 0))
+        vendor_bytes = int(parts.get("vendor", 0))
+        slots[slot] = {
+            "partitions": {f"{base}_{slot}": nbytes for base, nbytes in sorted(parts.items())},
+            "system_bytes": system_bytes,
+            "vendor_bytes": vendor_bytes,
+            "total_bytes": int(sum(parts.values())),
+            "bootable": bool(system_bytes > 0 and vendor_bytes > 0),
+        }
+    return {
+        "present": True,
+        "lp_parsed": True,
+        "slots": slots,
+        "bootable_slots": [s for s in ("a", "b") if slots[s]["bootable"]],
+    }
+
 
 def _probe_slot_os(backup_dir: Path, slot: str) -> dict[str, Any]:
     """Probe one physical slot (_a or _b) to determine whether it holds Android or OpenWrt."""
@@ -359,6 +456,7 @@ def inspect_backup_dir(
     )
 
     ow_present = bool(opp_probe.get("is_openwrt_kernel"))
+    super_slots = inspect_super_slots(backup_dir / "super")
     report = {
         "device_family": "ZTE F50 Pro (MU3356 / UMS9632)",
         "supported": True,
@@ -372,7 +470,13 @@ def inspect_backup_dir(
             "trustos_already_patched": bool(tos_info.get("already_patched")),
             "trustos_already_sml_wrapped": bool(tos_info.get("already_sml_wrapped")),
             "init_boot_already_magisk": bool(ib_info.get("already_magisk")),
+            "super_bootable_slots": list(super_slots.get("bootable_slots") or []),
+            "android_super_slot_empty": bool(
+                super_slots.get("lp_parsed")
+                and not (super_slots.get("slots") or {}).get(android_slot, {}).get("bootable")
+            ),
         },
+        "super_slots": super_slots,
         "device_identity": identity,
         "boot_active": boot_info,
         "vendor_boot_active": vb_info,

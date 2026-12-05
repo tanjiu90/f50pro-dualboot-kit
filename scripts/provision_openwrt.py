@@ -30,6 +30,7 @@ from common import (
     PROFILES,
     REPO_ROOT,
     AuthContext,
+    android_trial_fallback_bcab_variants,
     build_slot_bcab_block,
     build_trial_bcab,
     compute_unit_identity_digest,
@@ -1675,11 +1676,36 @@ def _install_openclash_offline(
     apply_sh = read_verified_asset_bytes(tpl_dir / "openclash-uci-apply.sh").replace(b"\r\n", b"\n")
     sftp_put_bytes(sftp, apply_sh, "/tmp/openclash-uci-apply.sh", mode=0o755)
     ssh_run(ssh, "/bin/sh /tmp/openclash-uci-apply.sh && rm -rf /tmp/oc-pkgs /tmp/openclash-uci-apply.sh", timeout=120)
+
+    oc_addons_cmd = (
+        "if [ -x /mnt/mu300-disk/addons/bin/f50pro-addon ] && [ -d /mnt/mu300-disk/addons/packs ]; then\n"
+        "/usr/bin/python3 - <<'__F50_OC_ADDONS_EOF__'\n"
+        "import glob, json, os, subprocess\n"
+        "en_p = '/mnt/mu300-disk/addons/state/enabled.list'\n"
+        "enabled = set(open(en_p, encoding='utf-8').read().split()) if os.path.isfile(en_p) else set()\n"
+        "req_bin = '/etc/openclash/core/clash_meta'\n"
+        "for mp in sorted(glob.glob('/mnt/mu300-disk/addons/packs/*/manifest.json')):\n"
+        "    with open(mp, encoding='utf-8') as fh:\n"
+        "        m = json.load(fh)\n"
+        "    aid = str(m.get('addon') or os.path.basename(os.path.dirname(mp)))\n"
+        "    if aid not in enabled and req_bin in (m.get('requires_paths') or []):\n"
+        "        subprocess.run(['/mnt/mu300-disk/addons/bin/f50pro-addon', 'enable', aid], check=True)\n"
+        "        print(f'OC_ADDON_ENABLED={aid}')\n"
+        "__F50_OC_ADDONS_EOF__\n"
+        "fi"
+    )
+    _, oc_addons_out, _ = ssh_run(ssh, oc_addons_cmd, timeout=120)
+    openclash_addons_enabled = [
+        ln.split("=", 1)[1].strip()
+        for ln in (oc_addons_out or "").splitlines()
+        if ln.startswith("OC_ADDON_ENABLED=") and ln.split("=", 1)[1].strip()
+    ]
     return {
         "packages": len(pkg_paths),
         "builtin_kmod_provides": synthesized_provides,
         "core_bytes": len(core_bin),
         "template": "/etc/openclash/config/template.yaml",
+        "openclash_addons_enabled": openclash_addons_enabled,
     }
 
 
@@ -2178,17 +2204,18 @@ def _expected_valid_bcabs(
     return expected
 
 
-def _commit_openwrt_next_boot_verified(
+def _verify_misc_bcab_preimage(
     exec_fn,
     *,
     expected_ow_slot: str,
-    target: str = "linux",
     plan_obj: dict[str, Any] | None = None,
     context_label: str = "OpenWrt",
-) -> bytes:
-    """Verify misc preimage, execute mu300-next-boot linux|android, and confirm full size/SHA/BCAB readback."""
-    if target not in ("linux", "android"):
-        raise ValueError(f"Invalid mu300-next-boot target: {target!r}")
+) -> dict[str, Any]:
+    """Read live misc and require its BCAB preimage to match backup/plan-derived OpenWrt or Android states.
+
+    Also accepts the Android hardware-trial block (Android successful=0, tries 0..3; OpenWrt 0xFE) left behind
+    when U-Boot automatically fell back to OpenWrt after a failed Android trial boot.
+    """
     if expected_ow_slot not in ("a", "b"):
         raise ValueError(f"Invalid expected OpenWrt slot: {expected_ow_slot!r}")
     expected_ow_suffix = f"_{expected_ow_slot}"
@@ -2210,8 +2237,10 @@ def _commit_openwrt_next_boot_verified(
             f"Unexpected preimage misc+2048 slot on {context_label}: prefix={pre_bcab[:4]!r}, "
             f"suffix={pre_info.get('suffix')!r}, expected={expected_ow_suffix!r}"
         )
+    # Android trial (successful=0) with proven OpenWrt fallback (0xFE): OpenWrt itself is the bootable fallback.
+    pre_is_android_trial = pre_bcab in android_trial_fallback_bcab_variants(android_slot, expected_ow_slot)
     pre_and = (pre_info.get("slots") or {}).get(android_slot) or {}
-    if not (pre_and.get("successful") or pre_and.get("tries_remaining")):
+    if not (pre_and.get("successful") or pre_and.get("tries_remaining")) and not pre_is_android_trial:
         raise RuntimeError(
             f"Preimage misc+2048 lacks bootable Android fallback slot _{android_slot} on {context_label}"
         )
@@ -2253,12 +2282,45 @@ def _commit_openwrt_next_boot_verified(
                     }
                     if bak_bcab[:4] == android_prefix:
                         allowed_pre.add(bak_bcab)
-                if pre_bcab not in allowed_pre:
+                if pre_bcab not in allowed_pre and not pre_is_android_trial:
                     raise RuntimeError(
                         f"Preimage misc+2048 BCAB mismatches backup/plan-derived state on {context_label}"
                     )
+    return {
+        "pre": pre,
+        "pre_bcab": pre_bcab,
+        "backup_bcab": bak_bcab,
+        "planned_trial_bcab": planned_trial_bcab,
+        "pre_is_android_trial": pre_is_android_trial,
+    }
 
-    nb_cmd = "/opt/mu300/bin/mu300-next-boot linux" if target == "linux" else "/opt/mu300/bin/mu300-next-boot android && sync"
+
+def _commit_openwrt_next_boot_verified(
+    exec_fn,
+    *,
+    expected_ow_slot: str,
+    target: str = "linux",
+    plan_obj: dict[str, Any] | None = None,
+    context_label: str = "OpenWrt",
+) -> bytes:
+    """Verify misc preimage, execute mu300-next-boot linux|android, and confirm full size/SHA/BCAB readback."""
+    if target not in ("linux", "android"):
+        raise ValueError(f"Invalid mu300-next-boot target: {target!r}")
+    if expected_ow_slot not in ("a", "b"):
+        raise ValueError(f"Invalid expected OpenWrt slot: {expected_ow_slot!r}")
+    android_slot = opposite_slot(expected_ow_slot)
+    pre_chk = _verify_misc_bcab_preimage(
+        exec_fn,
+        expected_ow_slot=expected_ow_slot,
+        plan_obj=plan_obj,
+        context_label=context_label,
+    )
+    pre = pre_chk["pre"]
+    pre_bcab = pre_chk["pre_bcab"]
+    bak_bcab = pre_chk["backup_bcab"]
+    planned_trial_bcab = pre_chk["planned_trial_bcab"]
+
+    nb_cmd ="/opt/mu300/bin/mu300-next-boot linux" if target == "linux" else "/opt/mu300/bin/mu300-next-boot android && sync"
     rc_boot, boot_out = exec_fn(nb_cmd, 20.0 if target == "android" else 10.0)
     if rc_boot not in (0, None):
         raise RuntimeError(f"mu300-next-boot {target} failed on {context_label} rc={rc_boot}: {boot_out!r}")

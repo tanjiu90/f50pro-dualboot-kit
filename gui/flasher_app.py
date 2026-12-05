@@ -156,6 +156,112 @@ def _format_slot_preview_note(prof: str, android_slot: str, openwrt_slot: str, b
     return slot_note
 
 
+def _format_super_slot_note(super_slots: dict[str, Any] | None, android_slot: str) -> str:
+    """Render super (liblp) dynamic-partition slot readiness for the dry-run preview (empty when unknown)."""
+    if not isinstance(super_slots, dict) or not super_slots.get("present"):
+        return ""
+    if not super_slots.get("lp_parsed"):
+        return "\n• ℹ️ super 动态分区：备份中的 super 未能解析为 liblp 元数据，已跳过空槽位检测。"
+    slots = super_slots.get("slots") or {}
+    parts: list[str] = []
+    for s in ("a", "b"):
+        meta = slots.get(s) or {}
+        sys_mb = round(int(meta.get("system_bytes") or 0) / (1024 * 1024), 1)
+        ven_mb = round(int(meta.get("vendor_bytes") or 0) / (1024 * 1024), 1)
+        parts.append(f"_{s} system {sys_mb} MiB / vendor {ven_mb} MiB（{'可启动' if meta.get('bootable') else '空槽'}）")
+    target_ok = bool((slots.get(android_slot) or {}).get("bootable"))
+    verdict = (
+        f"✅ 目标安卓 _{android_slot} 槽数据完整"
+        if target_ok
+        else f"⛔ 目标安卓 _{android_slot} 槽为空（0 字节），已拒绝刷入以防开机无限重启（疯狂跳 USB）"
+    )
+    return f"\n• super 动态分区：{'；'.join(parts)} -> {verdict}"
+
+
+# Tab ④ fault repair center: (scenario key, user-facing symptom label). Order = display order.
+FAULT_SCENARIOS: tuple[tuple[str, str], ...] = (
+    ("usb_bootloop", "1. 疯狂跳 USB 连接 / 无限重启进不去系统（启动槽位急救 · 不重刷数据）"),
+    ("usb_net", "2. 插上设备电脑断网 / 打不开 192.168.77.1（USB 网卡与防断网隔离修复）"),
+    ("brom_driver", "3. BROM 等不到设备 / 设备管理器显示串口或感叹号（展锐 WinUSB 驱动修复）"),
+    ("interrupted_lock", "4. 刷到一半断电或断线 / 提示“存在未完成写入锁”（中断核查与安全解锁）"),
+    ("controlled_rollback", "5. 保留了原厂备份，做最严格校验回退（受控切回原厂安卓）"),
+    ("health_probe", "6. 能进系统但不确定哪项异常（一键只读体检 + 导出脱敏诊断报告）"),
+)
+
+_RESCUE_OS_LABELS: dict[str, str] = {
+    "openwrt": "OpenWrt",
+    "android": "原厂安卓",
+    "android_empty_super": "安卓（super 空槽）",
+    "empty_or_unbootable": "空槽/不可启动",
+}
+
+
+def _rescue_target_choices(preview: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Turn a `rescue-slot` preview into GUI radio choices; unbootable slots are present but never selectable."""
+    if not isinstance(preview, dict):
+        return []
+    choices: list[dict[str, Any]] = []
+    for t in preview.get("targets") or []:
+        if not isinstance(t, dict) or t.get("slot") not in ("a", "b") or len(str(t.get("bcab_sha256") or "")) != 64:
+            continue
+        choices.append(
+            {
+                "key": f"{t['slot']}:{t.get('mode')}:{str(t['bcab_sha256'])[:12]}",
+                "label": str(t.get("label_zh") or f"槽位 _{t['slot']} · {_RESCUE_OS_LABELS.get(str(t.get('os')), t.get('os'))}（有效）"),
+                "enabled": True,
+                "recommended": bool(t.get("recommended")),
+                "target": t,
+            }
+        )
+    for u in preview.get("unbootable_slots") or []:
+        if not isinstance(u, dict) or u.get("slot") not in ("a", "b"):
+            continue
+        choices.append(
+            {
+                "key": f"blocked:{u['slot']}",
+                "label": f"槽位 _{u['slot']} · {_RESCUE_OS_LABELS.get(str(u.get('os')), u.get('os'))}（不可启动，已禁止选择）",
+                "enabled": False,
+                "recommended": False,
+                "reason": str(u.get("reason") or ""),
+                "target": None,
+            }
+        )
+    return choices
+
+
+def _format_rescue_slot_status(preview: dict[str, Any] | None) -> str:
+    """Human-readable per-slot verdict for the read-only rescue preview."""
+    if not isinstance(preview, dict):
+        return "尚未检测：请先点击「① 只读检测当前槽位（不改数据）」。"
+    slots = preview.get("slots") or {}
+    misc = preview.get("misc") or {}
+    if misc.get("bcab_valid"):
+        cur = f"当前启动控制块指向 {misc.get('active_suffix') or '?'}"
+    else:
+        cur = "当前启动控制块已损坏（CRC/魔数无效），修复会写入全新的有效控制块"
+    lines = [cur]
+    for s in ("a", "b"):
+        info = slots.get(s) or {}
+        mark = "✅" if info.get("bootable") else "⛔"
+        os_lbl = _RESCUE_OS_LABELS.get(str(info.get("os")), str(info.get("os")))
+        lines.append(f"{mark} 槽位 _{s}：{os_lbl} —— {info.get('reason') or ''}")
+    if not (preview.get("targets") or []):
+        lines.append("⛔ 没有任何可安全切入的槽位，已禁止修复；请导出脱敏诊断报告求助。")
+    return "\n".join(lines)
+
+
+def _format_reconcile_summary(report: dict[str, Any] | None) -> str:
+    if not isinstance(report, dict):
+        return "尚未核查：请先点击「① 只读核查中断锁与写入状态」。"
+    verdict = {
+        "clean": "✅ 状态干净",
+        "safe_to_clear": "🟡 可安全解锁",
+        "partial_write_detected": "⛔ 检测到部分写入",
+    }.get(str(report.get("status")), str(report.get("status")))
+    sha = str(report.get("report_sha256") or "")
+    return f"{verdict}：{report.get('summary_zh') or ''}\n建议：{report.get('recommended_action') or ''}\n核查摘要：{sha[:16]}..."
+
+
 def _abort_walk_error(exc: OSError) -> None:
     raise exc
 
@@ -696,6 +802,7 @@ _WORKER_KIT_SCRIPT_MODULES = frozenset(
         "kit",
         "provision_android",
         "provision_openwrt",
+        "rescue_tools",
         "verify_e2e",
     }
 )
@@ -1195,7 +1302,8 @@ class _DiagnosedTaskError(RuntimeError):
         self.diag = diag
 
 
-def launch_gui(*, smoke_test: bool = False) -> int:
+def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | None = None) -> int:
+    """Run the Tk GUI. ``_test_hook`` (smoke mode only) receives the constructed app for in-process UI tests."""
     _enable_windows_dpi_awareness()
 
     import tkinter as tk
@@ -1653,7 +1761,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             self.nb.add(self.tab_env, text=" ① 环境体检与自动拉取 ")
             self.nb.add(self.tab_cfg, text=" ② 方案与密码设置 ")
             self.nb.add(self.tab_run, text=" ③ 备份、预览与一键刷机 ")
-            self.nb.add(self.tab_tools, text=" ④ 刷后体检与受控回退 ")
+            self.nb.add(self.tab_tools, text=" ④ 故障修复与急救中心 ")
 
             self._build_tab_env()
             self._build_tab_cfg()
@@ -1966,50 +2074,208 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             ttk.Button(r4, text="查看本机凭据文件", command=self._action_show_credentials).pack(side="left", padx=(0, 6))
             ttk.Button(r4, text="打开工作目录", command=lambda: self._open_folder(Path(self.session_dir_var.get()))).pack(side="left")
 
-        def _build_tab_tools(self) -> None:
-            pad = self.tab_tools.body
-
-            c1 = self._make_card(pad)
-            c1.pack(fill="x", pady=(0, 10))
-            ttk.Label(c1.inner, text="1. 刷后只读巡检 & 电脑防断网隔离管理（绝不在线解除隔离）", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
-            row1 = tk.Frame(c1.inner, bg=PALETTE["card"])
-            row1.pack(fill="x")
-            degraded_state = "normal" if self._trusted_runtime_available else "disabled"
-            self.btn_probe = ttk.Button(row1, text="一键只读体检 (probe)", style="Action.TButton", command=self._action_probe, state=degraded_state)
-            self.btn_probe.pack(side="left", padx=(0, 8))
-            self.btn_repair_usb_net = ttk.Button(
-                row1, text="修复 USB 网卡 + 防断网隔离", style="Action.TButton", command=self._action_repair_usb_net, state=degraded_state
-            )
-            self.btn_repair_usb_net.pack(side="left", padx=(0, 8))
-            self.btn_restore_host_net = ttk.Button(
-                row1, text="拔线后恢复原网卡快照", command=self._action_restore_host_net, state=degraded_state
-            )
-            self.btn_restore_host_net.pack(side="left")
-
-            c2 = self._make_card(pad)
-            c2.pack(fill="x", pady=(0, 10))
-            ttk.Label(c2.inner, text="2. 受控切回原厂安卓槽位 / 排障工具", style="Title.TLabel").pack(anchor="w", pady=(0, 6))
-            d2 = tk.Label(
-                c2.inner,
-                text="平时切回原厂安卓只需长按机身按键 5 秒；若进不去系统，「受控切回原厂安卓」会按本机备份槽位（_a 或 OTA 后的 _b）绑定预览哈希，在同一 SPRD4 会话内校验备份、GPT、设备身份、写前槽位与读回 SHA-256 后再重启。",
+        def _fault_desc(self, parent: tk.Widget, text: str, *, fg: str | None = None, margin: int = 110) -> tk.Label:
+            lbl = tk.Label(
+                parent,
+                text=text,
                 bg=PALETTE["card"],
-                fg=PALETTE["muted"],
+                fg=fg or PALETTE["muted"],
                 font=("Microsoft YaHei UI", 9),
                 anchor="w",
                 justify="left",
-                wraplength=760,
+                wraplength=740,
             )
-            d2.pack(anchor="w", fill="x", pady=(0, 8))
-            self._dynamic_wrap_labels.append((d2, 90))
-            row2 = tk.Frame(c2.inner, bg=PALETTE["card"])
-            row2.pack(fill="x")
-            self.btn_rollback_a = ttk.Button(row2, text="受控切回原厂安卓", style="Action.TButton", command=self._action_rollback_a, state=degraded_state)
-            self.btn_rollback_a.pack(side="left", padx=(0, 8))
+            lbl.pack(anchor="w", fill="x", pady=(0, 6))
+            self._dynamic_wrap_labels.append((lbl, margin))
+            return lbl
+
+        def _build_tab_tools(self) -> None:
+            """Tab ④: pick the observed symptom (card 1), then follow the matching guided repair (card 2)."""
+            pad = self.tab_tools.body
+            degraded_state = "normal" if self._trusted_runtime_available else "disabled"
+            self._rescue_preview: dict[str, Any] | None = None
+            self._reconcile_preview: dict[str, Any] | None = None
+            self._rescue_choice_map: dict[str, dict[str, Any]] = {}
+            self._rescue_target_widgets: list[tuple[Any, dict[str, Any]]] = []
+            self.fault_scenario_var = tk.StringVar(value="usb_bootloop")
+            self.rescue_target_var = tk.StringVar(value="")
+
+            if not self._trusted_runtime_available:
+                warn = tk.Frame(pad, bg=PALETTE["warn_bg"], highlightbackground="#FCD34D", highlightthickness=1, padx=12, pady=8)
+                warn.pack(fill="x", pady=(0, 10))
+                tk.Label(
+                    warn,
+                    text="受限只读模式：受保护运行目录校验未通过，修复类按钮已禁用，仅保留「导出脱敏诊断报告」。",
+                    bg=PALETTE["warn_bg"],
+                    fg=PALETTE["warn_fg"],
+                    font=("Microsoft YaHei UI", 9, "bold"),
+                    anchor="w",
+                    justify="left",
+                ).pack(fill="x")
+
+            # --- Card 1: symptom selector ---
+            c1 = self._make_card(pad)
+            c1.pack(fill="x", pady=(0, 10))
+            ttk.Label(
+                c1.inner, text="选择遇到的问题（点击对应故障现象，只做必要修复，尽量不动数据）", style="Title.TLabel"
+            ).pack(anchor="w", pady=(0, 6))
+            self.fault_radio_buttons: dict[str, Any] = {}
+            for key, label in FAULT_SCENARIOS:
+                rb = ttk.Radiobutton(
+                    c1.inner,
+                    text=label,
+                    value=key,
+                    variable=self.fault_scenario_var,
+                    command=self._on_fault_scenario_changed,
+                    style="Card.TRadiobutton",
+                )
+                rb.pack(anchor="w", pady=1)
+                self.fault_radio_buttons[key] = rb
+
+            # --- Card 2: dynamic guided repair ---
+            c2 = self._make_card(pad)
+            c2.pack(fill="x", pady=(0, 10))
+            ttk.Label(c2.inner, text="修复向导", style="Title.TLabel").pack(anchor="w", pady=(0, 6))
+            self.fault_detail_container = tk.Frame(c2.inner, bg=PALETTE["card"])
+            self.fault_detail_container.pack(fill="x")
+            self.fault_frames: dict[str, tk.Frame] = {}
+            for key, _label in FAULT_SCENARIOS:
+                self.fault_frames[key] = tk.Frame(self.fault_detail_container, bg=PALETTE["card"])
+
+            # 1. USB bootloop -> backup-less boot slot rescue
+            f1 = self.fault_frames["usb_bootloop"]
+            self._fault_desc(
+                f1,
+                "适用：刷机后或切换系统后设备反复重启、电脑上 USB 设备不停地出现又消失。\n"
+                "无需原厂备份或 flash_plan.json，不重刷 system / boot / rootfs 和用户数据，只改 misc+2048 共 32 字节的启动控制块。\n"
+                "步骤：① 只读检测 —— 设备会在下一次重启经过下载口时被自动抓住，读取约 1 MiB 分区头判断 _a / _b 哪个能启动；"
+                "② 从列表中选择标记为「有效」的槽位再执行修复（空槽/不可启动的槽位无法选择）。",
+            )
+            r1 = tk.Frame(f1, bg=PALETTE["card"])
+            r1.pack(fill="x", pady=(0, 6))
+            self.btn_rescue_probe = ttk.Button(
+                r1, text="① 只读检测当前槽位（不改数据）", style="Action.TButton", command=self._action_rescue_probe, state=degraded_state
+            )
+            self.btn_rescue_probe.pack(side="left", padx=(0, 8))
+            self.btn_rescue_execute = ttk.Button(
+                r1, text="② 执行槽位修复（仅写 32 字节）", style="Primary.TButton", command=self._action_rescue_execute, state="disabled"
+            )
+            self.btn_rescue_execute.pack(side="left")
+            self.rescue_status_lbl = self._fault_desc(f1, _format_rescue_slot_status(None), fg=PALETTE["text"])
+            self.rescue_targets_frame = tk.Frame(f1, bg=PALETTE["card"])
+            self.rescue_targets_frame.pack(fill="x")
+
+            # 2. Host lost network / cannot open 192.168.77.1
+            f2 = self.fault_frames["usb_net"]
+            self._fault_desc(
+                f2,
+                "适用：插上 F50 Pro 后电脑整体断网，或浏览器打不开 192.168.77.1 / 原厂后台。\n"
+                "修复会把设备 USB 网卡改成静态管理地址（不抢电脑默认路由），并核验路由与连通性；拔掉设备后可一键恢复原网卡快照。",
+            )
+            r2 = tk.Frame(f2, bg=PALETTE["card"])
+            r2.pack(fill="x")
+            self.btn_repair_usb_net = ttk.Button(
+                r2, text="修复 USB 网卡 + 防断网隔离", style="Action.TButton", command=self._action_repair_usb_net, state=degraded_state
+            )
+            self.btn_repair_usb_net.pack(side="left", padx=(0, 8))
+            self.btn_restore_host_net = ttk.Button(
+                r2, text="拔线后恢复原网卡快照", command=self._action_restore_host_net, state=degraded_state
+            )
+            self.btn_restore_host_net.pack(side="left")
+
+            # 3. BROM never shows up / serial driver
+            f3 = self.fault_frames["brom_driver"]
+            self._fault_desc(
+                f3,
+                "适用：一直停在 Waiting for boot_diag、提示 find port failed，或设备管理器里出现 SPRD U2S Diag 串口 / 黄色感叹号。\n"
+                "修复会校验驱动安装包后以 --force --all 预装 1782:4D00 与 1782:4D03 的 WinUSB 驱动并核验入库。",
+            )
+            r3 = tk.Frame(f3, bg=PALETTE["card"])
+            r3.pack(fill="x")
             self.btn_install_drivers = ttk.Button(
-                row2, text="重装展锐 WinUSB 驱动 (--force --all)", command=self._action_install_drivers, state=degraded_state
+                r3, text="重装展锐 WinUSB 驱动 (--force --all)", style="Action.TButton", command=self._action_install_drivers, state=degraded_state
             )
-            self.btn_install_drivers.pack(side="left", padx=(0, 8))
-            ttk.Button(row2, text="导出脱敏诊断报告 (.txt)", command=self._action_export_diag).pack(side="left")
+            self.btn_install_drivers.pack(side="left")
+
+            # 4. Interrupted write / leftover lock
+            f4 = self.fault_frames["interrupted_lock"]
+            self._fault_desc(
+                f4,
+                "适用：刷机、回退或急救途中断电/拔线/关闭了程序，再次操作时提示存在未闭环写入锁。\n"
+                "① 只读核查会检查 flash-run / rollback-run / rescue-run 中的写入锁与状态记录，判断设备是否可能被部分写入；"
+                "② 只有核查结果一致时才允许解锁（检测到部分写入时会建议先做「1. 启动槽位急救」）。",
+            )
+            r4 = tk.Frame(f4, bg=PALETTE["card"])
+            r4.pack(fill="x", pady=(0, 6))
+            self.btn_reconcile_check = ttk.Button(
+                r4, text="① 只读核查中断锁与写入状态", style="Action.TButton", command=self._action_reconcile_check, state=degraded_state
+            )
+            self.btn_reconcile_check.pack(side="left", padx=(0, 8))
+            self.btn_reconcile_clear = ttk.Button(
+                r4, text="② 按核查结果安全解锁", command=self._action_reconcile_clear, state="disabled"
+            )
+            self.btn_reconcile_clear.pack(side="left")
+            self.reconcile_status_lbl = self._fault_desc(f4, _format_reconcile_summary(None), fg=PALETTE["text"])
+
+            # 5. Strict controlled rollback with stock backup
+            f5 = self.fault_frames["controlled_rollback"]
+            self._fault_desc(
+                f5,
+                "适用：保留了本工具做的原厂全量备份与 flash_plan.json，希望以最严格的校验切回原厂安卓。\n"
+                "平时切回原厂安卓只需长按机身按键 5 秒；若进不去系统，「受控切回原厂安卓」会按本机备份槽位（_a 或 OTA 后的 _b）绑定预览哈希，"
+                "在同一 SPRD4 会话内校验备份、GPT、设备身份、写前槽位与读回 SHA-256 后再重启。",
+            )
+            r5 = tk.Frame(f5, bg=PALETTE["card"])
+            r5.pack(fill="x")
+            self.btn_rollback_a = ttk.Button(
+                r5, text="受控切回原厂安卓", style="Action.TButton", command=self._action_rollback_a, state=degraded_state
+            )
+            self.btn_rollback_a.pack(side="left")
+
+            # 6. Health probe + sanitized report
+            f6 = self.fault_frames["health_probe"]
+            self._fault_desc(
+                f6,
+                "适用：能进系统，但不确定双系统、电脑隔离或网络哪一项有问题。\n"
+                "一键只读体检不会修改设备；需要求助时导出脱敏诊断报告（自动隐藏密码、设备标识与隐私路径）。",
+            )
+            r6 = tk.Frame(f6, bg=PALETTE["card"])
+            r6.pack(fill="x")
+            self.btn_probe = ttk.Button(
+                r6, text="一键只读体检 (probe)", style="Action.TButton", command=self._action_probe, state=degraded_state
+            )
+            self.btn_probe.pack(side="left", padx=(0, 8))
+            self.btn_export_diag_tools = ttk.Button(r6, text="导出脱敏诊断报告 (.txt)", command=self._action_export_diag)
+            self.btn_export_diag_tools.pack(side="left")
+
+            # Always-available sanitized export (also works in degraded read-only mode)
+            c3 = self._make_card(pad, padding=10)
+            c3.pack(fill="x")
+            r7 = tk.Frame(c3.inner, bg=PALETTE["card"])
+            r7.pack(fill="x")
+            ttk.Label(r7, text="任何问题都可以：", style="Title.TLabel").pack(side="left", padx=(0, 10))
+            ttk.Button(r7, text="导出脱敏诊断报告 (.txt)", command=self._action_export_diag).pack(side="left")
+
+            self._on_fault_scenario_changed()
+
+        def _on_fault_scenario_changed(self) -> None:
+            key = self.fault_scenario_var.get()
+            if key not in self.fault_frames:
+                key = FAULT_SCENARIOS[0][0]
+                self.fault_scenario_var.set(key)
+            for k, frame in self.fault_frames.items():
+                if k != key:
+                    frame.pack_forget()
+            if not self.fault_frames[key].winfo_manager():
+                self.fault_frames[key].pack(fill="x")
+
+        def _open_fault_center(self, scenario: str) -> None:
+            """Jump to Tab ④ and show the guided repair for one symptom scenario."""
+            if scenario not in self.fault_frames:
+                scenario = FAULT_SCENARIOS[0][0]
+            self.nb.select(self.tab_tools)
+            self.fault_scenario_var.set(scenario)
+            self._on_fault_scenario_changed()
 
         # ------------------------------------------------------------------
         # Thread-safe UI Queue & Logging
@@ -2099,6 +2365,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
         def _invalidate_approved_plan(self) -> None:
             self._approved_plan = None
+            if hasattr(self, "rescue_targets_frame"):
+                self._apply_rescue_preview(None)
+            if hasattr(self, "reconcile_status_lbl"):
+                self._apply_reconcile_preview(None)
             if hasattr(self, "plan_badge_lbl"):
                 self.plan_badge_lbl.configure(
                     text="参数已变更：请重新运行「② 生成并核对干跑预览」以绑定新计划摘要",
@@ -2162,6 +2432,10 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 self.nb.select(self.tab_env)
                 self.log_ui(f"[INFO] 已自动切换大包下载加速镜像为：{self.mirror_choice_var.get()}，准备重试。", "INFO")
                 self._action_full_prepare()
+            elif action == "open_fault_interrupted_lock":
+                self._open_fault_center("interrupted_lock")
+            elif action == "open_fault_usb_bootloop":
+                self._open_fault_center("usb_bootloop")
             elif action == "new_workdir":
                 base = Path(self.session_dir_var.get())
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2278,7 +2552,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
             elif state == "stock_android":
                 self.radar_hint_lbl.configure(text="原厂后台在线（仅作状态提示；实际身份由备份与刷写前 GPT/指纹双重核验锁定）。", bg=bg, fg=PALETTE["text"])
             elif state == "openwrt":
-                self.radar_hint_lbl.configure(text="OpenWrt 在线，可打开 http://192.168.77.1 或在「刷后体检」中一键检测。", bg=bg, fg=PALETTE["text"])
+                self.radar_hint_lbl.configure(text="OpenWrt 在线，可打开 http://192.168.77.1 或在「④ 故障修复与急救中心」中一键只读体检。", bg=bg, fg=PALETTE["text"])
             elif state == "brom":
                 self.radar_hint_lbl.configure(text="已处于展锐刷机口且全部接口均绑定 WinUSB，可执行受控操作。", bg=bg, fg=PALETTE["text"])
 
@@ -3336,6 +3610,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                     i_mb = round(int(a_stage.get(f"{i_part}_bytes") or a_stage.get("init_boot_a_bytes") or 0) / (1024 * 1024), 2)
                     a_stage_txt = f"\n• 方案 3 二阶段安卓 _{android_slot} 写入（OpenWrt 启动后经读回核验写入）：{t_part} ({t_mb} MiB)、{i_part} ({i_mb} MiB)"
                 slot_note = _format_slot_preview_note(prof, android_slot, openwrt_slot, fl)
+                slot_note += _format_super_slot_note(ins.get("super_slots"), android_slot)
                 board_note = str(bld.get("board_id") or "离线阶段未读取（OpenWrt 连机后实时核验：实机已验证 B28=6 / B15=1；B16 (部分已知 board_id=1) 及其他变体请以连机核验为准）")
                 write_mb = round(int(bld.get("total_brom_write_bytes") or 0) / (1024 * 1024), 2)
                 tos_active = ins.get("trustos_active") or ins.get("trustos_a") or {}
@@ -3383,7 +3658,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
 
         def _check_reconcile_write_intent(self, session_dir: Path) -> bool:
             """Block new flash/rollback attempts if a previous write intent did not finish cleanly until operator reconciles."""
-            for sub in ("flash-run", "rollback-run"):
+            for sub in ("flash-run", "rollback-run", "rescue-run"):
                 ip = session_dir / "build" / sub / "active_write_intent.json"
                 if not ip.is_file():
                     continue
@@ -3392,11 +3667,11 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 except Exception:
                     rec = {"state": "unknown"}
                 msg = (
-                    f"安全拦截：检测到上一次写入/回退会话尚未闭环（{sub}/active_write_intent.json）：\n"
+                    f"安全拦截：检测到上一次写入/回退/急救会话尚未闭环（{sub}/active_write_intent.json）：\n"
                     f"• 操作：{rec.get('operation', sub)}\n"
                     f"• 状态：{rec.get('state', 'unknown')}\n"
                     f"• 会话编号：{rec.get('attempt_id', '')}\n\n"
-                    f"请先核查对应目录下的 flash_state.json / rollback_state.json 与设备当前供电/连接状态。\n"
+                    f"建议先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，确认设备没有被部分写入。\n"
                     f"确认设备状态已核查完毕、允许清除未闭环锁并继续新的写入吗？"
                 )
                 if not messagebox.askyesno("未闭环写入状态核查", msg, icon="warning"):
@@ -3500,8 +3775,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         fr_path.unlink(missing_ok=True)
                 intent_path = run_dir / "active_write_intent.json"
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
+                started_epoch = time.time()
                 intent_path.write_text(
-                    json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "plan_sha256": approved_sha, "state": "in_progress"}, indent=2) + "\n",
+                    json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "plan_sha256": approved_sha, "state": "in_progress", "started_epoch": started_epoch}, indent=2) + "\n",
                     encoding="utf-8",
                 )
 
@@ -3525,7 +3801,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         except Exception:
                             pass
                     intent_path.write_text(
-                        json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "state": "failed_reconcile_required", "rc": rc, "has_failure_report": fail_rep is not None}, indent=2) + "\n",
+                        json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "state": "failed_reconcile_required", "rc": rc, "has_failure_report": fail_rep is not None, "started_epoch": started_epoch}, indent=2) + "\n",
                         encoding="utf-8",
                     )
                     diag = diagnose_failure(out, failure_report=fail_rep)
@@ -3752,8 +4028,9 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         fr.unlink(missing_ok=True)
                 intent_path = rb_run_dir / "active_write_intent.json"
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
+                started_epoch = time.time()
                 intent_path.write_text(
-                    json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "plan_sha256": expected_plan_sha, "rollback_sha256": expected_rollback_sha, "state": "in_progress"}, indent=2) + "\n",
+                    json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "plan_sha256": expected_plan_sha, "rollback_sha256": expected_rollback_sha, "state": "in_progress", "started_epoch": started_epoch}, indent=2) + "\n",
                     encoding="utf-8",
                 )
 
@@ -3773,7 +4050,7 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                         except Exception:
                             pass
                     intent_path.write_text(
-                        json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "state": "failed_reconcile_required", "rc": rc, "status": parsed.get("status"), "reset_sent": parsed.get("reset_sent")}, indent=2) + "\n",
+                        json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "state": "failed_reconcile_required", "rc": rc, "status": parsed.get("status"), "reset_sent": parsed.get("reset_sent"), "started_epoch": started_epoch}, indent=2) + "\n",
                         encoding="utf-8",
                     )
                     diag = diagnose_failure(out, failure_report=fail_rep)
@@ -3793,6 +4070,360 @@ def launch_gui(*, smoke_test: bool = False) -> int:
                 )
 
             self._launch_bg_task("正在执行受控切回原厂安卓（窗口已锁定，切勿拔线）...", task, is_flash=True)
+
+        # ------------------------------------------------------------------
+        # Tab ④ Fault Repair & Rescue Center
+        # ------------------------------------------------------------------
+        def _validate_device_and_runtime(self) -> bool:
+            """Device/runtime gates shared by rescue actions (no Wi-Fi / root-password requirements)."""
+            if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
+                messagebox.showerror("危险拦截", "检测到非 F50 Pro (MU3356) 机型，已禁止操作！")
+                return False
+            if not self._trusted_runtime_available or self.tools_dir is None:
+                messagebox.showerror(
+                    "受限只读模式",
+                    f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行修复类工作进程。",
+                )
+                return False
+            for p in (self.tools_dir, Path(self.session_dir_var.get())):
+                compat = check_native_tool_path_compat(p)
+                if not compat["ok"]:
+                    messagebox.showerror("路径兼容性问题", compat["reason"])
+                    return False
+            return True
+
+        def _apply_rescue_preview(self, result: dict[str, Any] | None) -> None:
+            """Render the read-only slot verdicts and (re)build the target radio list; unbootable slots stay disabled."""
+            self._rescue_preview = result if isinstance(result, dict) else None
+            for child in list(self.rescue_targets_frame.winfo_children()):
+                child.destroy()
+            self._rescue_target_widgets = []
+            self._rescue_choice_map = {}
+            self.rescue_status_lbl.configure(text=_format_rescue_slot_status(self._rescue_preview))
+            choices = _rescue_target_choices(self._rescue_preview)
+            default_key = ""
+            for ch in choices:
+                rb = ttk.Radiobutton(
+                    self.rescue_targets_frame,
+                    text=ch["label"],
+                    value=ch["key"],
+                    variable=self.rescue_target_var,
+                    style="Card.TRadiobutton",
+                    state="normal" if ch["enabled"] else "disabled",
+                )
+                rb.pack(anchor="w", pady=1)
+                self._rescue_target_widgets.append((rb, ch))
+                if ch["enabled"]:
+                    self._rescue_choice_map[ch["key"]] = ch
+                    desc = str((ch.get("target") or {}).get("description_zh") or "")
+                    if desc:
+                        tk.Label(
+                            self.rescue_targets_frame,
+                            text=f"      {desc}",
+                            bg=PALETTE["card"],
+                            fg=PALETTE["muted"],
+                            font=("Microsoft YaHei UI", 8),
+                            anchor="w",
+                            justify="left",
+                            wraplength=700,
+                        ).pack(anchor="w", fill="x")
+                    if ch.get("recommended") or not default_key:
+                        default_key = ch["key"]
+                else:
+                    tk.Label(
+                        self.rescue_targets_frame,
+                        text=f"      ⛔ {ch.get('reason') or '不可启动'}",
+                        bg=PALETTE["card"],
+                        fg=PALETTE["err_fg"],
+                        font=("Microsoft YaHei UI", 8),
+                        anchor="w",
+                        justify="left",
+                        wraplength=700,
+                    ).pack(anchor="w", fill="x")
+            self.rescue_target_var.set(default_key)
+            can_execute = bool(self._rescue_choice_map) and self._trusted_runtime_available
+            self.btn_rescue_execute.configure(state="normal" if can_execute else "disabled")
+
+        def _action_rescue_probe(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行槽位检测。")
+                return
+            if not self._validate_device_and_runtime():
+                return
+            self._apply_rescue_preview(None)
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                work = cfg["session_dir"] / "build"
+                args = [
+                    "rescue-slot",
+                    "--work-dir",
+                    str(work),
+                    "--tools-dir",
+                    str(cfg["tools_dir"]),
+                    "--webui-host",
+                    cfg["webui_host"],
+                ]
+                cred = work / "openwrt-credentials.json"
+                if cred.is_file():
+                    args += ["--credentials-file", str(cred)]
+                secrets_payload: dict[str, str] | None = None
+                if cfg["webui_pw"] != "":
+                    args.append("--secrets-stdin")
+                    secrets_payload = {"webui_password": cfg["webui_pw"]}
+                self.log_from_worker(
+                    "开始只读检测启动槽位（仅读取约 1 MiB 分区头，不写任何数据）；设备在下一次重启经过下载口时会被自动抓住，请勿拔线...",
+                    "INFO",
+                )
+                rc, out = self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], args),
+                    cfg=cfg,
+                    stdin_secrets=secrets_payload,
+                    timeout_sec=900.0,
+                )
+                parsed = extract_last_json_object(out) or {}
+                if rc != 0 or parsed.get("status") != "RESCUE_PREVIEW_READY":
+                    raise RuntimeError(f"只读槽位检测未完成（exit={rc}）：\n{out[-1500:]}")
+                if len(str(parsed.get("preview_sha256") or "")) != 64:
+                    raise RuntimeError("只读槽位检测结果缺少有效 preview_sha256 摘要，无法授权修复。")
+                n_ok = len(parsed.get("targets") or [])
+                self.log_from_worker(
+                    f"[OK] 只读槽位检测完成：可安全切入的方案 {n_ok} 个（preview_sha256={str(parsed['preview_sha256'])[:12]}...）。",
+                    "OK" if n_ok else "WARN",
+                )
+                return parsed
+
+            self._launch_bg_task("正在只读检测启动槽位（不改数据）...", task, on_success=self._apply_rescue_preview)
+
+        def _action_rescue_execute(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行槽位修复。")
+                return
+            prev = self._rescue_preview
+            if not prev or len(str(prev.get("preview_sha256") or "")) != 64:
+                messagebox.showwarning("请先只读检测", "请先点击「① 只读检测当前槽位（不改数据）」，再从列表中选择有效槽位。")
+                return
+            choice = self._rescue_choice_map.get(self.rescue_target_var.get())
+            if not choice or not choice.get("enabled") or not isinstance(choice.get("target"), dict):
+                messagebox.showwarning("请选择有效槽位", "请从列表中选择一个标记为「有效」的槽位（空槽/不可启动的槽位禁止切入）。")
+                return
+            if not self._validate_device_and_runtime():
+                return
+            session_dir = Path(self.session_dir_var.get())
+            if not self._check_reconcile_write_intent(session_dir):
+                return
+            tgt = dict(choice["target"])
+            slot = str(tgt["slot"])
+            mode = str(tgt.get("mode") or "auto")
+            bcab_sha = str(tgt["bcab_sha256"])
+            preview_sha = str(prev["preview_sha256"])
+            os_lbl = _RESCUE_OS_LABELS.get(str(tgt.get("os")), str(tgt.get("os")))
+            ok = messagebox.askyesno(
+                f"确认执行启动槽位修复（_{slot} · {os_lbl}）",
+                f"即将修复启动槽位：\n\n"
+                f"• 目标：槽位 _{slot} · {os_lbl}\n"
+                f"• 方式：{tgt.get('description_zh') or tgt.get('effective_mode')}\n"
+                f"• 仅修改 misc+2048 共 32 字节，不动任何系统分区与用户数据\n"
+                f"• 检测摘要 (preview_sha256)：{preview_sha[:16]}...\n"
+                f"• 控制块摘要 (bcab_sha256)：{bcab_sha[:16]}...\n\n"
+                f"执行时会在同一下载口会话内重新检测槽位、核对写前 misc 状态，写入后读回校验通过才发送重启。\n"
+                f"期间窗口将锁定，切勿拔线。确认执行吗？",
+                icon="warning",
+            )
+            if not ok:
+                return
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                work = cfg["session_dir"] / "build"
+                args = [
+                    "rescue-slot",
+                    "--work-dir",
+                    str(work),
+                    "--tools-dir",
+                    str(cfg["tools_dir"]),
+                    "--webui-host",
+                    cfg["webui_host"],
+                    "--target",
+                    slot,
+                    "--mode",
+                    mode,
+                    "--expected-preview-sha256",
+                    preview_sha,
+                    "--expected-bcab-sha256",
+                    bcab_sha,
+                    "--secrets-stdin",
+                    "--execute",
+                ]
+                cred = work / "openwrt-credentials.json"
+                if cred.is_file():
+                    args += ["--credentials-file", str(cred)]
+                secrets_payload: dict[str, str] = {}
+                if cfg["webui_pw"] != "":
+                    secrets_payload["webui_password"] = cfg["webui_pw"]
+
+                run_dir = work / "rescue-run"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                fr = run_dir / "rescue_failure_report.json"
+                if fr.is_file():
+                    try:
+                        fr.replace(run_dir / "rescue_failure_report.prev.json")
+                    except OSError:
+                        fr.unlink(missing_ok=True)
+                intent_path = run_dir / "active_write_intent.json"
+                attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
+                started_epoch = time.time()
+                intent_path.write_text(
+                    json.dumps(
+                        {
+                            "attempt_id": attempt_id,
+                            "operation": "rescue_slot",
+                            "target_slot": slot,
+                            "preview_sha256": preview_sha,
+                            "bcab_sha256": bcab_sha,
+                            "state": "in_progress",
+                            "started_epoch": started_epoch,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                # NEVER attach a blind GUI kill-timer to an active write!
+                rc, out = self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], args),
+                    cfg=cfg,
+                    stdin_secrets=secrets_payload,
+                    timeout_sec=None,
+                )
+                parsed = extract_last_json_object(out) or {}
+                if rc != 0 or parsed.get("status") != "RESCUE_SLOT_VERIFIED" or parsed.get("reset_sent") is not True:
+                    fail_rep = None
+                    if fr.is_file():
+                        try:
+                            fail_rep = json.loads(fr.read_text(encoding="utf-8"))
+                        except Exception:
+                            pass
+                    intent_path.write_text(
+                        json.dumps(
+                            {
+                                "attempt_id": attempt_id,
+                                "operation": "rescue_slot",
+                                "state": "failed_reconcile_required",
+                                "rc": rc,
+                                "status": parsed.get("status"),
+                                "reset_sent": parsed.get("reset_sent"),
+                                "started_epoch": started_epoch,
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    diag = diagnose_failure(out, failure_report=fail_rep)
+                    raise _DiagnosedTaskError(
+                        f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
+                        diag,
+                    )
+                intent_path.unlink(missing_ok=True)
+                self.log_from_worker(
+                    f"[OK] 槽位 _{slot} 修复完成（{parsed.get('method')}，仅 misc+2048 共 32 字节），已发送重启指令，请等待约 30 秒观察顶部雷达。",
+                    "OK",
+                )
+                return parsed
+
+            def on_done(res: dict[str, Any]) -> None:
+                self._apply_rescue_preview(None)
+                self.rescue_status_lbl.configure(
+                    text=f"✅ 已切换到槽位 _{res.get('target_slot')}（{res.get('mode')}），设备正在重启；如仍异常请重新只读检测。"
+                )
+                messagebox.showinfo(
+                    "启动槽位修复完成",
+                    f"已通过写前核对与读回校验，并确认发送重启指令（reset_sent=true）。\n"
+                    f"• 目标槽位：_{res.get('target_slot')} · {_RESCUE_OS_LABELS.get(str(res.get('target_os')), res.get('target_os'))}\n"
+                    f"• 写入方式：{res.get('method')}（仅 misc+2048 共 32 字节）\n"
+                    f"写前的 misc 已保存在 rescue-run/pre_rescue_misc.bin。请等待约 30 秒观察顶部 USB 雷达。",
+                )
+
+            self._launch_bg_task("正在执行启动槽位修复（仅写 32 字节，窗口已锁定，切勿拔线）...", task, is_flash=True, on_success=on_done)
+
+        def _apply_reconcile_preview(self, report: dict[str, Any] | None) -> None:
+            self._reconcile_preview = report if isinstance(report, dict) else None
+            self.reconcile_status_lbl.configure(text=_format_reconcile_summary(self._reconcile_preview))
+            st = (self._reconcile_preview or {}).get("status")
+            can_clear = (
+                self._trusted_runtime_available
+                and st in ("safe_to_clear", "partial_write_detected")
+                and len(str((self._reconcile_preview or {}).get("report_sha256") or "")) == 64
+            )
+            self.btn_reconcile_clear.configure(state="normal" if can_clear else "disabled")
+
+        def _action_reconcile_check(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止运行核查工作进程。")
+                return
+            self._apply_reconcile_preview(None)
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                rc, out = self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], ["reconcile-state", "--session-dir", str(cfg["session_dir"])]),
+                    cfg=cfg,
+                    timeout_sec=90.0,
+                )
+                parsed = extract_last_json_object(out) or {}
+                if rc != 0 or parsed.get("status") not in ("clean", "safe_to_clear", "partial_write_detected"):
+                    raise RuntimeError(f"中断锁核查失败（exit={rc}）：\n{out[-1200:]}")
+                self.log_from_worker(f"[INFO] 中断锁核查结果：{parsed.get('status')} —— {parsed.get('summary_zh')}", "INFO")
+                return parsed
+
+            self._launch_bg_task("正在只读核查中断写入锁...", task, on_success=self._apply_reconcile_preview)
+
+        def _action_reconcile_clear(self) -> None:
+            if not self._trusted_runtime_available:
+                messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止解锁操作。")
+                return
+            rep = self._reconcile_preview
+            if not rep or rep.get("status") == "clean":
+                messagebox.showinfo("无需解锁", "请先点击「① 只读核查中断锁与写入状态」；当前没有需要解锁的写入锁。")
+                return
+            report_sha = str(rep.get("report_sha256") or "")
+            if len(report_sha) != 64:
+                messagebox.showwarning("核查结果无效", "核查结果缺少有效摘要，请重新执行只读核查。")
+                return
+            partial = rep.get("status") == "partial_write_detected"
+            if partial:
+                ok = messagebox.askyesno(
+                    "⚠️ 检测到部分写入，强烈建议先修复启动槽位",
+                    f"{rep.get('summary_zh')}\n\n"
+                    "设备可能处于写了一半的状态。强烈建议先到「1. 疯狂跳 USB 连接（启动槽位急救）」只读检测并修复启动槽位，"
+                    "或在保留原厂备份时使用「5. 受控切回原厂安卓」，确认设备能正常开机后再解锁。\n\n"
+                    "仍要确认「我已知晓设备可能被部分写入」并立即解锁吗？（选「否」将打开启动槽位急救）",
+                    icon="warning",
+                    default="no",
+                )
+                if not ok:
+                    self._open_fault_center("usb_bootloop")
+                    return
+            elif not messagebox.askyesno(
+                "确认安全解锁",
+                f"{rep.get('summary_zh')}\n\n核查摘要：{report_sha[:16]}...\n确认清除这些过期写入锁吗？（锁文件会改名归档，不会删除记录）",
+            ):
+                return
+            args = ["reconcile-state", "--clear-locks", "--expected-report-sha256", report_sha]
+            if partial:
+                args.append("--acknowledge-partial-write")
+
+            def task(cfg: dict[str, Any]) -> dict[str, Any]:
+                rc, out = self._run_subprocess_streaming(
+                    build_worker_command("--run-kit", cfg["kit_root"], [args[0], "--session-dir", str(cfg["session_dir"]), *args[1:]]),
+                    cfg=cfg,
+                    timeout_sec=90.0,
+                )
+                parsed = extract_last_json_object(out) or {}
+                if rc != 0 or parsed.get("locks_cleared") is not True:
+                    raise RuntimeError(f"解锁未完成（exit={rc}）：\n{out[-1200:]}")
+                self.log_from_worker(f"[OK] 已安全解锁并归档：{', '.join(parsed.get('cleared_locks') or []) or '（无锁文件）'}", "OK")
+                return parsed
+
+            self._launch_bg_task("正在按核查结果安全解锁...", task, on_success=lambda _res: self._action_reconcile_check())
 
         def _action_export_diag(self) -> None:
             default_name = f"f50pro-diagnostic-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.txt"
@@ -3850,9 +4481,22 @@ def launch_gui(*, smoke_test: bool = False) -> int:
         root.withdraw()
     app = F50ProFlasherApp(root, smoke_test=smoke_test)
     if smoke_test:
+        if _test_hook is not None:
+            try:
+                _test_hook(app)
+            except BaseException:
+                app._closing = True
+                root.destroy()
+                raise
         for tab in (app.tab_env, app.tab_cfg, app.tab_run, app.tab_tools):
             app.nb.select(tab)
             root.update_idletasks()
+        for key, _label in FAULT_SCENARIOS:
+            app._open_fault_center(key)
+            root.update_idletasks()
+            packed = [k for k, fr in app.fault_frames.items() if fr.winfo_manager()]
+            assert packed == [key], f"fault center must show exactly one scenario frame, got {packed}"
+        app._open_fault_center("usb_bootloop")
         assert app.radar_drv_btn.winfo_manager() == "", "top-bar driver button must stay hidden when no driver error"
         app._show_update_banner(
             {

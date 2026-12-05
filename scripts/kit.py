@@ -42,6 +42,7 @@ from provision_openwrt import (
     _assert_openwrt_updater_pubkey_ready,
     provision_openwrt,
 )
+from rescue_tools import RESCUE_MODES, RESCUE_TARGETS, execute_rescue_slot, reconcile_workspace_state
 from verify_e2e import verify_environment
 
 # Worker protocol version checked by the Windows GUI updater before activating a downloaded kit.
@@ -670,6 +671,7 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
             target_iface=getattr(args, "target_iface", None),
             ssh_host_key_sha256=auth_ctx.ssh_host_key_sha256,
             expected_plan_sha256=expected_plan_sha,
+            allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
         steps["device_mutations"].append("provision_android_adb")
         if not args.no_host_isolate:
@@ -801,6 +803,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
     p_rb.add_argument("--execute", action="store_true")
 
+    p_rs = sub.add_parser(
+        "rescue-slot",
+        help="Backup-less boot-slot rescue: read-only live slot triage, then write ONLY 32 bytes at misc+2048",
+    )
+    p_rs.add_argument("--work-dir", type=Path, required=True, help="Session build directory (rescue-run/ is created inside)")
+    p_rs.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
+    p_rs.add_argument("--target", choices=list(RESCUE_TARGETS), default="auto")
+    p_rs.add_argument("--mode", choices=list(RESCUE_MODES), default="auto")
+    p_rs.add_argument("--webui-password")
+    p_rs.add_argument("--webui-host", default="auto")
+    p_rs.add_argument("--openwrt-host", default="192.168.77.1")
+    p_rs.add_argument("--root-password")
+    p_rs.add_argument(
+        "--credentials-file",
+        type=Path,
+        help="openwrt-credentials.json (defaults to <work-dir>/openwrt-credentials.json or <work-dir>/build/... when present)",
+    )
+    p_rs.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
+    p_rs.add_argument("--adb-serial")
+    p_rs.add_argument("--spd-mode", default="auto", choices=["auto", "direct", "sudo", "su", "termux-usb"])
+    p_rs.add_argument("--usb-dev")
+    p_rs.add_argument("--expected-preview-sha256", help="Require rescue_preview.json digest from the read-only preview")
+    p_rs.add_argument("--expected-bcab-sha256", help="Require the approved 32-byte target BCAB digest from the preview")
+    p_rs.add_argument("--no-reset-after-preview", action="store_true", help="Leave the unit in download mode after the read-only preview")
+    p_rs.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
+    p_rs.add_argument("--execute", action="store_true")
+
+    p_rc = sub.add_parser(
+        "reconcile-state",
+        help="Inspect (and optionally clear) interrupted flash/rollback/rescue write locks",
+    )
+    p_rc.add_argument("--session-dir", type=Path, required=True)
+    p_rc.add_argument("--clear-locks", action="store_true")
+    p_rc.add_argument("--expected-report-sha256", help="Require the report_sha256 from a prior read-only check")
+    p_rc.add_argument("--acknowledge-partial-write", action="store_true", help="Explicitly acknowledge a detected partial write")
+
     p_ow = sub.add_parser("provision-openwrt", help="Provision OpenWrt _b after flashing")
     p_ow.add_argument("--profile", required=True, choices=[k for k, v in PROFILES.items() if v["openwrt"]])
     p_ow.add_argument("--openwrt-host", default="192.168.77.1")
@@ -836,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--adb-serial")
     p_an.add_argument("--ssh-host-key-sha256", help="Pinned SSH server host key SHA-256 hex digest")
     p_an.add_argument("--expected-plan-sha256", help="Require flash_plan.json SHA-256 to match an approved dry-run digest")
+    p_an.add_argument("--allow-dirty-target", action="store_true", help="Allow overwriting Android slot partitions that differ from backup baseline after snapshotting live preimage")
     p_an.add_argument("--secrets-stdin", action="store_true", help="Read JSON credentials from stdin instead of argv")
 
     p_vf = sub.add_parser("verify", help="Verify host route isolation and live device services")
@@ -1048,6 +1087,69 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.execute and (out.get("status") != "ROLLBACK_A_VERIFIED" or out.get("reset_sent") is not True):
             exit_code = 1
+    elif cmd == "rescue-slot":
+        rs_work = _rel(args.work_dir)
+        exp_prev_sha = str(getattr(args, "expected_preview_sha256", None) or "").strip().lower()
+        exp_bcab_sha = str(getattr(args, "expected_bcab_sha256", None) or "").strip().lower()
+        if args.execute:
+            if args.target == "auto":
+                raise ValueError("`kit.py rescue-slot --execute` requires an explicit --target (a / b / android / openwrt).")
+            if not exp_prev_sha or not exp_bcab_sha:
+                raise ValueError(
+                    "`kit.py rescue-slot --execute` requires both `--expected-preview-sha256` and "
+                    "`--expected-bcab-sha256` from an approved read-only preview."
+                )
+            assert_preflight_ready(operation="flash", tools_dir=args.tools_dir)
+        else:
+            # Same host requirements as the read-only backup (spd_dump only; no ADB key needed).
+            assert_preflight_ready(operation="backup", tools_dir=args.tools_dir)
+        rs_cred = _rel(args.credentials_file) if args.credentials_file else None
+        if rs_cred is None:
+            for cand in (rs_work / "openwrt-credentials.json", rs_work / "build" / "openwrt-credentials.json"):
+                if cand.is_file():
+                    rs_cred = cand
+                    break
+        rs_auth = resolve_auth_context(
+            explicit_password=args.root_password,
+            credentials_file=rs_cred,
+            host=args.openwrt_host,
+            ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
+        )
+        out = execute_rescue_slot(
+            rs_work,
+            tools_dir=args.tools_dir,
+            target=args.target,
+            mode=args.mode,
+            webui_password=args.webui_password,
+            webui_host=args.webui_host,
+            openwrt_host=args.openwrt_host,
+            auth_context=rs_auth,
+            adb_serial=args.adb_serial,
+            spd_mode=args.spd_mode,
+            usb_dev=args.usb_dev,
+            execute=args.execute,
+            expected_preview_sha256=exp_prev_sha or None,
+            expected_bcab_sha256=exp_bcab_sha or None,
+            reset_after_preview=not args.no_reset_after_preview,
+        )
+        if args.execute and (out.get("status") != "RESCUE_SLOT_VERIFIED" or out.get("reset_sent") is not True):
+            exit_code = 1
+    elif cmd == "reconcile-state":
+        rc_dir = _rel(args.session_dir)
+        exp_rep_sha = str(getattr(args, "expected_report_sha256", None) or "").strip().lower()
+        if args.clear_locks and not exp_rep_sha:
+            preview_rep = reconcile_workspace_state(rc_dir)
+            if preview_rep.get("locks_found") or preview_rep.get("status") != "clean":
+                raise ValueError(
+                    "`kit.py reconcile-state --clear-locks` requires `--expected-report-sha256` from a prior read-only check "
+                    f"(current status={preview_rep.get('status')}, locks={preview_rep.get('locks_found')})."
+                )
+        out = reconcile_workspace_state(
+            rc_dir,
+            clear_locks=args.clear_locks,
+            expected_report_sha256=exp_rep_sha or None,
+            acknowledge_partial_write=args.acknowledge_partial_write,
+        )
     elif cmd == "provision-openwrt":
         assert_preflight_ready(operation="provision-openwrt", tools_dir=args.tools_dir, profile=args.profile)
         out = provision_openwrt(
@@ -1094,6 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
             serial=args.adb_serial,
             ssh_host_key_sha256=getattr(args, "ssh_host_key_sha256", None),
             expected_plan_sha256=exp_pa_sha,
+            allow_dirty_target=bool(getattr(args, "allow_dirty_target", False)),
         )
     elif cmd == "verify":
         assert_preflight_ready(

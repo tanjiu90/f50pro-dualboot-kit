@@ -1888,11 +1888,11 @@ def test_v127_adb_transient_transport_retry_and_postreboot_identity_recovery(tmp
     def fake_run_retry(cmd, **_kw):
         sub_calls.append(cmd)
         if len(sub_calls) == 1:
-            return SimpleNamespace(returncode=1, stdout="", stderr="error: device '324462933606' not found")
+            return SimpleNamespace(returncode=1, stdout="", stderr="error: device 'SYNTH_USB_SERIAL_01' not found")
         return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
 
     with patch("provision_android.subprocess.run", side_effect=fake_run_retry), patch("provision_android.time.sleep") as m_sleep:
-        assert pa._adb(adb_bin, ["shell", "echo ok"], serial="324462933606") == "ok"
+        assert pa._adb(adb_bin, ["shell", "echo ok"], serial="SYNTH_USB_SERIAL_01") == "ok"
     assert len(sub_calls) == 2
     assert m_sleep.call_count == 1
 
@@ -1947,3 +1947,600 @@ def test_v127_adb_transient_transport_retry_and_postreboot_identity_recovery(tmp
         assert pa._run_su_with_adb_recovery(adb_bin, "head -c 1 /dev/zero", serial="S1").strip() == "0" * 64
     assert len(wrong_calls) == 1
     m_wait_wrong.assert_not_called()
+
+
+def _make_liblp_super(
+    parts: dict[str, int | tuple[int, int]],
+    *,
+    total_size: int = 1 << 20,
+    geometry_offsets: tuple[int, ...] = (4096, 8192),
+    metadata_max_size: int = 65536,
+) -> bytes:
+    """Build a minimal Android liblp super image: LpMetadataGeometry + primary LpMetadataHeader @12288.
+
+    parts maps logical partition name -> bytes (one LINEAR extent, none when 0) or (bytes, target_type).
+    """
+    buf = bytearray(total_size)
+    geo = bytearray(52)
+    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
+    struct.pack_into("<III", geo, 40, metadata_max_size, 2, 4096)
+    for g_off in geometry_offsets:
+        buf[g_off : g_off + 52] = geo
+    part_tbl = b""
+    ext_tbl = b""
+    n_ext = 0
+    for name, spec in parts.items():
+        size, target_type = spec if isinstance(spec, tuple) else (spec, 0)
+        cnt = 1 if size > 0 else 0
+        part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
+        if cnt:
+            ext_tbl += struct.pack("<QIQI", size // 512, target_type, 2048 + n_ext * 8192, 0)
+            n_ext += 1
+    header_size = 128
+    tables = part_tbl + ext_tbl
+    hdr = bytearray(header_size)
+    struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, header_size)
+    struct.pack_into("<I", hdr, 44, len(tables))
+    struct.pack_into("<III", hdr, 80, 0, len(parts), 52)
+    struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
+    buf[12288 : 12288 + header_size] = hdr
+    buf[12288 + header_size : 12288 + header_size + len(tables)] = tables
+    return bytes(buf)
+
+
+def test_v1210_inspect_super_slots_liblp_parse_and_safe_degrade(tmp_path: Path) -> None:
+    """inspect_super_slots parses liblp per-slot system/vendor bytes and degrades safely on missing/small/corrupt super."""
+    from inspect_backup import inspect_super_slots
+
+    mib = 1 << 20
+    sp = tmp_path / "super"
+
+    # 1. Factory unit never OTA'd: only _a populated, *_b logical partitions exist with 0 extents.
+    sp.write_bytes(_make_liblp_super({"system_a": 8 * mib, "vendor_a": 4 * mib, "product_a": 2 * mib, "system_b": 0, "vendor_b": 0, "product_b": 0}))
+    r_a = inspect_super_slots(sp)
+    assert r_a["present"] is True and r_a["lp_parsed"] is True
+    assert r_a["bootable_slots"] == ["a"]
+    assert r_a["slots"]["a"]["system_bytes"] == 8 * mib and r_a["slots"]["a"]["vendor_bytes"] == 4 * mib
+    assert r_a["slots"]["a"]["total_bytes"] == 14 * mib and r_a["slots"]["a"]["bootable"] is True
+    assert r_a["slots"]["b"] == {
+        "partitions": {"product_b": 0, "system_b": 0, "vendor_b": 0},
+        "system_bytes": 0,
+        "vendor_bytes": 0,
+        "total_bytes": 0,
+        "bootable": False,
+    }
+
+    # 2. Only _b populated (post-OTA-on-_b with _a wiped); ZERO-target extents never count as data.
+    sp.write_bytes(_make_liblp_super({"system_a": (6 * mib, 1), "vendor_a": 0, "system_b": 6 * mib, "vendor_b": 3 * mib}))
+    r_b = inspect_super_slots(sp)
+    assert r_b["bootable_slots"] == ["b"]
+    assert r_b["slots"]["a"]["system_bytes"] == 0 and r_b["slots"]["a"]["bootable"] is False
+    assert r_b["slots"]["b"]["vendor_bytes"] == 3 * mib
+
+    # 3. Both slots populated; backup geometry at 8192 alone is still accepted.
+    sp.write_bytes(
+        _make_liblp_super(
+            {"system_a": 5 * mib, "vendor_a": 1 * mib, "system_b": 5 * mib, "vendor_b": 1 * mib},
+            geometry_offsets=(8192,),
+        )
+    )
+    r_ab = inspect_super_slots(sp)
+    assert r_ab["lp_parsed"] is True and r_ab["bootable_slots"] == ["a", "b"]
+
+    # 4. Safe degradation: missing, undersized, no geometry magic, corrupt header, out-of-bounds descriptors.
+    fallback_absent = {"present": False, "lp_parsed": False, "slots": {}, "bootable_slots": []}
+    fallback = {"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}
+    assert inspect_super_slots(tmp_path / "no_such_super") == fallback_absent
+    sp.write_bytes(b"\x00" * 16383)
+    assert inspect_super_slots(sp) == fallback
+    sp.write_bytes(b"\x00" * mib)
+    assert inspect_super_slots(sp) == fallback
+    good = bytearray(_make_liblp_super({"system_a": mib, "vendor_a": mib}))
+    bad_hdr = bytearray(good)
+    bad_hdr[12288:12292] = b"XXXX"
+    sp.write_bytes(bytes(bad_hdr))
+    assert inspect_super_slots(sp) == fallback
+    bad_ext = bytearray(good)
+    struct.pack_into("<I", bad_ext, 12288 + 92 + 4, 9999)  # extents.num_entries far beyond tables_size
+    sp.write_bytes(bytes(bad_ext))
+    assert inspect_super_slots(sp) == fallback
+    bad_tables = bytearray(good)
+    struct.pack_into("<I", bad_tables, 12288 + 44, 70000)  # tables_size beyond metadata_max_size
+    sp.write_bytes(bytes(bad_tables))
+    assert inspect_super_slots(sp) == fallback
+    bad_geo = bytearray(good)
+    struct.pack_into("<I", bad_geo, 4096 + 40, 1 << 30)
+    struct.pack_into("<I", bad_geo, 8192 + 40, 1 << 30)
+    sp.write_bytes(bytes(bad_geo))
+    assert inspect_super_slots(sp) == fallback
+
+
+def test_v1210_build_profile_refuses_empty_super_android_slot(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """build_profile hard-refuses when super has no system/vendor data on the target Android slot; plan records summary."""
+    mib = 1 << 20
+    bdir = tmp_path / "super_bdir"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+
+    # Android is detected on _a, but super only carries system_b / vendor_b.
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    _rehash_backup(bdir)
+    facts = inspect_backup_dir(bdir)
+    assert facts["android_slot"] == "a"
+    assert facts["super_slots"]["lp_parsed"] is True
+    assert facts["non_fresh_state"]["super_bootable_slots"] == ["b"]
+    assert facts["non_fresh_state"]["android_super_slot_empty"] is True
+    for prof in ("2-dual-stock-openwrt", "3-dual-full"):
+        with pytest.raises(ValueError, match=r"super dynamic partition.*_a.*system_a=0 B, vendor_a=0 B.*super_bootable_slots=\['b'\]") as ei:
+            build_profile(
+                backup_dir=bdir,
+                profile_id=prof,
+                out_dir=tmp_path / f"out_refuse_{prof}",
+                tools_dir=synthetic_env["tools_dir"],
+                adb_pubkey_path=synthetic_env["adb_pubkey"],
+            )
+        assert "疯狂跳 USB" in str(ei.value)
+        assert not (tmp_path / f"out_refuse_{prof}" / "flash_plan.json").exists()
+
+    # Populated target slot builds normally and records super_slots_summary in flash_plan.json.
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 4 * mib, "vendor_a": 2 * mib, "system_b": 0, "vendor_b": 0}))
+    _rehash_backup(bdir)
+    out_ok = tmp_path / "out_ok"
+    plan = build_profile(backup_dir=bdir, profile_id="2-dual-stock-openwrt", out_dir=out_ok, tools_dir=synthetic_env["tools_dir"])
+    import json
+
+    plan_disk = json.loads((out_ok / "flash_plan.json").read_text(encoding="utf-8"))
+    assert plan_disk["super_slots_summary"] == plan["super_slots_summary"] == {
+        "lp_parsed": True,
+        "bootable_slots": ["a"],
+        "slots": {
+            "a": {"system_bytes": 4 * mib, "vendor_bytes": 2 * mib, "bootable": True},
+            "b": {"system_bytes": 0, "vendor_bytes": 0, "bootable": False},
+        },
+    }
+    assert plan["non_fresh_detected"]["android_super_slot_empty"] is False
+    validate_plan_safety(plan)
+
+    # Synthetic fixture super (all zeros, not liblp) keeps building exactly as before.
+    plan_legacy = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="2-dual-stock-openwrt",
+        out_dir=tmp_path / "out_legacy",
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    assert plan_legacy["super_slots_summary"] == {"lp_parsed": False, "bootable_slots": [], "slots": {}}
+
+
+def test_v1210_android_trial_bcab_layout_crc_and_variants() -> None:
+    """build_android_trial_bcab_with_openwrt_fallback byte layout, flags/tries, CRC-32 and parse_boot_control agree."""
+    from common import android_trial_fallback_bcab_variants, build_android_trial_bcab_with_openwrt_fallback
+
+    for and_slot, ow_slot in (("a", "b"), ("b", "a")):
+        for tries in range(1, 8):
+            blk = build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot, tries=tries)
+            assert len(blk) == 32
+            assert blk[0:4] == f"_{and_slot}".encode("ascii") + b"\x00\x00"
+            assert blk[4:8] == b"BCAB" and blk[8] == 1 and blk[9] == 2
+            assert blk[16:28] == b"\x00" * 12
+            assert struct.unpack_from("<I", blk, 28)[0] == zlib.crc32(blk[:28]) & 0xFFFFFFFF
+            and_off, ow_off = (12, 14) if and_slot == "a" else (14, 12)
+            assert blk[and_off] == 15 | (tries << 4)
+            assert blk[ow_off] == 0xFE
+            info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + blk)
+            assert info["suffix"] == f"_{and_slot}"
+            assert info["slots"][and_slot] == {"priority": 15, "tries_remaining": tries, "successful": False, "raw_byte": 15 | (tries << 4)}
+            assert info["slots"][ow_slot] == {"priority": 14, "tries_remaining": 7, "successful": True, "raw_byte": 0xFE}
+        # Differs from the old permanent `mu300-next-boot android` layout (0xFF / 0x0F).
+        assert build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot) != build_slot_bcab_block(and_slot, trial=False)
+        variants = android_trial_fallback_bcab_variants(and_slot, ow_slot)
+        for t in range(1, 4):
+            assert build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot, tries=t) in variants
+        assert build_slot_bcab_block(and_slot, trial=False) not in variants
+        assert build_android_trial_bcab_with_openwrt_fallback(and_slot, ow_slot, tries=4) not in variants
+        for v in variants:
+            v_info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + v)
+            assert v_info["slots"][and_slot]["successful"] is False
+            assert v_info["slots"][and_slot]["tries_remaining"] <= 3
+            assert v_info["slots"][ow_slot]["raw_byte"] == 0xFE
+
+    for bad in (("c", "a", 3), ("a", "a", 3), ("b", "b", 3), ("a", "b", 0), ("a", "b", 8), ("a", "b", True)):
+        with pytest.raises(ValueError):
+            build_android_trial_bcab_with_openwrt_fallback(bad[0], bad[1], tries=bad[2])
+
+
+def _misc_probe_reply(state: dict[str, bytes]) -> str:
+    return (
+        "MISC_SIZE=1048576\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN=1046496\n"
+        f"MISC_HEAD={'0' * 64}\nMISC_BCAB={state['bcab'].hex()}\nMISC_TAIL={state.get('tail', b'f' * 64).decode()}\n"
+    )
+
+
+def test_v1210_apply_slot_a_arms_trial_bcab_and_adb_wait_fails_fast_on_openwrt_fallback(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """apply_slot_a_from_openwrt writes+reads back the tries=3 / OpenWrt successful=1 trial BCAB (never 0xFF/0x0F),
+    and wait_for_adb_slot_a fails fast when the OpenWrt fallback probe hits."""
+    import re
+    from types import SimpleNamespace
+
+    import provision_android as pa
+    from common import AuthContext, build_android_trial_bcab_with_openwrt_fallback, sha256_bytes
+
+    trial_a = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
+    out = tmp_path / "p3_trial"
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="3-dual-full",
+        out_dir=out,
+        tools_dir=synthetic_env["tools_dir"],
+        adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    bdir = synthetic_env["backup_dir"]
+    stage = plan["android_a_stage"]
+    bak_bcab = (bdir / "misc").read_bytes()[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+    misc_state = {"bcab": build_trial_bcab(bak_bcab, "b", tries=6)}  # committed OpenWrt _b state
+    written: set[str] = set()
+    cmds: list[str] = []
+
+    def _ssh(_client, cmd, *, check=True, timeout=60.0):
+        cmds.append(cmd)
+        if "MISC_BCAB=" in cmd:
+            return 0, _misc_probe_reply(misc_state), ""
+        if "blockdev --getsize64" in cmd:
+            return 0, str(16 << 20) + "\n", ""
+        m_head = re.search(r"head -c (\d+) /dev/block/by-name/(\w+)", cmd)
+        if m_head:
+            n, part = int(m_head.group(1)), m_head.group(2)
+            if part in written:
+                return 0, stage[part]["sha256"] + "\n", ""
+            return 0, sha256_bytes((bdir / part).read_bytes()[:n]) + "\n", ""
+        m_up = re.search(r"sha256sum /tmp/(\w+)\.new\.img", cmd)
+        if m_up:
+            return 0, stage[m_up.group(1)]["sha256"] + "\n", ""
+        m_dd = re.search(r"dd if=/tmp/(\w+)\.new\.img", cmd)
+        if m_dd:
+            written.add(m_dd.group(1))
+            return 0, "", ""
+        if "seek=2048" in cmd and "conv=notrunc" in cmd:
+            octs = re.findall(r"\\([0-7]{3})", cmd)
+            assert len(octs) == 32
+            misc_state["bcab"] = bytes(int(o, 8) for o in octs)
+            return 0, "", ""
+        return 0, "", ""
+
+    ssh_mock = MagicMock()
+    ssh_mock._f50pro_host_key = "ab" * 32
+    with (
+        patch("provision_android.wait_for_openwrt_ssh", return_value=ssh_mock),
+        patch("provision_android.ssh_run", side_effect=_ssh),
+        patch("provision_android.verify_target_identity_with_runner", return_value={"verified": True}),
+        patch("provision_android.open_remote_fs", return_value=MagicMock()),
+        patch("provision_android.sftp_put_bytes"),
+    ):
+        res = pa.apply_slot_a_from_openwrt(plan, isolate_host=False)
+
+    assert res["trustos_a"]["status"] == "written_verified" and res["init_boot_a"]["status"] == "written_verified"
+    trial_res = res["android_trial_boot"]
+    assert trial_res["next_boot_mode"] == "android_trial_with_openwrt_fallback"
+    assert trial_res["trial_bcab_sha256"] == sha256_bytes(trial_a) and trial_res["tries"] == 3
+    assert misc_state["bcab"] == trial_a
+    live_info = parse_boot_control(b"\x00" * MISC_BC_OFFSET + misc_state["bcab"])
+    assert live_info["slots"]["a"]["successful"] is False and live_info["slots"]["a"]["tries_remaining"] == 3
+    assert live_info["slots"]["b"]["successful"] is True and live_info["slots"]["b"]["raw_byte"] == 0xFE
+    assert misc_state["bcab"][12] != 0xFF and misc_state["bcab"][14] != 0x0F
+    assert not any("mu300-next-boot" in c or "default-boot" in c for c in cmds)
+    write_idx = next(i for i, c in enumerate(cmds) if "seek=2048" in c)
+    assert any("MISC_BCAB=" in c for c in cmds[write_idx + 1 :])
+    assert cmds[-1] == "reboot" and write_idx < len(cmds) - 1
+
+    # Readback mismatch, non-BCAB misc mutation, and a non-bootable preimage all abort (no silent success).
+    exec_calls: list[str] = []
+
+    def _exec_no_effect(cmd, _t):
+        exec_calls.append(cmd)
+        if "MISC_BCAB=" in cmd:
+            return 0, _misc_probe_reply({"bcab": build_trial_bcab(bak_bcab, "b", tries=6)})
+        return 0, ""
+
+    with pytest.raises(RuntimeError, match="readback mismatch"):
+        pa._commit_android_trial_boot_verified(_exec_no_effect, android_slot="a", openwrt_slot="b", plan_obj=plan)
+
+    tail_state = {"bcab": build_trial_bcab(bak_bcab, "b", tries=6)}
+
+    def _exec_tail_mutation(cmd, _t):
+        if "MISC_BCAB=" in cmd:
+            return 0, _misc_probe_reply(tail_state)
+        if "seek=2048" in cmd:
+            tail_state["bcab"] = trial_a
+            tail_state["tail"] = b"e" * 64
+        return 0, ""
+
+    with pytest.raises(RuntimeError, match="mutated outside BCAB"):
+        pa._commit_android_trial_boot_verified(_exec_tail_mutation, android_slot="a", openwrt_slot="b", plan_obj=plan)
+
+    perm_b_calls: list[str] = []
+
+    def _exec_perm_b(cmd, _t):
+        perm_b_calls.append(cmd)
+        if "MISC_BCAB=" in cmd:
+            return 0, _misc_probe_reply({"bcab": build_slot_bcab_block("b", trial=False)})
+        return 0, ""
+
+    with pytest.raises(RuntimeError, match="lacks bootable Android fallback"):
+        pa._commit_android_trial_boot_verified(_exec_perm_b, android_slot="a", openwrt_slot="b", plan_obj=plan)
+    assert not any("seek=2048" in c for c in perm_b_calls)
+
+    # Re-running after U-Boot already fell back (Android trial tries exhausted) is accepted and re-armed.
+    exhausted = bytearray(trial_a)
+    exhausted[12] = 15
+    struct.pack_into("<I", exhausted, 28, zlib.crc32(bytes(exhausted[:28])) & 0xFFFFFFFF)
+    rerun_state = {"bcab": bytes(exhausted)}
+
+    def _exec_rerun(cmd, _t):
+        if "MISC_BCAB=" in cmd:
+            return 0, _misc_probe_reply(rerun_state)
+        if "seek=2048" in cmd:
+            rerun_state["bcab"] = bytes(int(o, 8) for o in re.findall(r"\\([0-7]{3})", cmd))
+        return 0, ""
+
+    rerun = pa._commit_android_trial_boot_verified(_exec_rerun, android_slot="a", openwrt_slot="b", plan_obj=plan)
+    assert rerun["preimage_bcab_hex"] == bytes(exhausted).hex() and rerun_state["bcab"] == trial_a
+
+    # wait_for_adb_slot_a: probe only after grace, fail fast with a clear RuntimeError instead of the 180s timeout.
+    adb_bin = tmp_path / "adb.exe"
+    clock = {"t": 0.0}
+    probe_times: list[float] = []
+
+    def _probe():
+        probe_times.append(clock["t"])
+        return "OpenWrt _b answered on 192.168.77.1:22 with verified identity" if len(probe_times) >= 2 else None
+
+    no_dev = SimpleNamespace(returncode=1, stdout="", stderr="error: no devices/emulators found")
+    with (
+        patch("provision_android.time.monotonic", side_effect=lambda: clock["t"]),
+        patch("provision_android.time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
+        patch("provision_android.subprocess.run", return_value=no_dev),
+    ):
+        with pytest.raises(RuntimeError, match="U-Boot automatically fell back to OpenWrt") as ei:
+            pa.wait_for_adb_slot_a(adb_bin, timeout=180, expected_slot="_a", openwrt_fallback_probe=_probe)
+        assert "安全回退到 OpenWrt" in str(ei.value)
+        assert len(probe_times) == 2 and probe_times[0] >= 25.0 and clock["t"] < 60.0
+
+        clock["t"] = 0.0
+        with pytest.raises(TimeoutError):
+            pa.wait_for_adb_slot_a(adb_bin, timeout=10, expected_slot="_a")
+
+    # Fallback probe: verifies pinned SSH + identity + live runtime slot == openwrt_slot; never leaks passwords unpinned.
+    pinned_ctx = AuthContext(password="StrongPw1!", ssh_host_key_sha256="cd" * 32)
+    conn = MagicMock()
+    with (
+        patch("provision_android.socket.create_connection", return_value=MagicMock()),
+        patch("provision_android.connect_ssh", return_value=conn) as m_conn,
+        patch("provision_android.ssh_run", return_value=(0, "f50pro\n", "")),
+        patch("provision_android.verify_target_identity_with_runner", return_value={"verified": True}),
+        patch("provision_android._probe_remote_identity_and_usb_mode", return_value={"linux_slot": "b"}),
+    ):
+        hit = pa._make_openwrt_fallback_probe(pinned_ctx, plan, openwrt_slot="b", pinned_host_key="cd" * 32)()
+        assert hit and "OpenWrt _b" in hit
+        assert m_conn.call_args.kwargs["pinned_host_key"] == "cd" * 32
+        assert pa._make_openwrt_fallback_probe(pinned_ctx, plan, openwrt_slot="a", pinned_host_key="cd" * 32)() is None
+        m_conn.reset_mock()
+        assert pa._make_openwrt_fallback_probe(AuthContext(password="StrongPw1!"), plan, openwrt_slot="b", pinned_host_key=None)() is None
+        m_conn.assert_not_called()
+    with patch("provision_android.socket.create_connection", side_effect=OSError("unreachable")):
+        assert pa._make_openwrt_fallback_probe(pinned_ctx, plan, openwrt_slot="b", pinned_host_key="cd" * 32)() is None
+
+
+def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_commits_permanent(tmp_path: Path) -> None:
+    """Profile 3 re-arms the identical trial BCAB before the cold reboot; --stay-android promotes to permanent BCAB."""
+    import json
+
+    import provision_android as pa
+    from common import build_android_trial_bcab_with_openwrt_fallback, sha256_bytes
+
+    out = tmp_path / "p3_out"
+    (out / "stage3").mkdir(parents=True)
+    tools = tmp_path / "tools"
+    (tools / "openwrt-base").mkdir(parents=True)
+    (out / "known-good-b-bcab.bin").write_bytes(build_trial_bcab(build_slot_bcab_block("a", trial=False), "b", tries=6))
+    plan_p = out / "flash_plan.json"
+    plan_p.write_text(
+        json.dumps(
+            {
+                "profile": "3-dual-full",
+                "out_dir": str(out),
+                "android_slot": "a",
+                "openwrt_slot": "b",
+                "android_a_stage": {"rollback_token": "tok1210"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    trial_a = build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3)
+    # First trial boot consumed one try; Android boot HAL may also have marked it successful.
+    android_misc = {"bcab": build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=2), "staged": b""}
+    events: list[str] = []
+    wait_kwargs: list[dict] = []
+    boot_ids = iter(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"])
+
+    def _fake_adb(_exe, args_l, **_k):
+        events.append("adb " + " ".join(args_l))
+        if args_l == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
+            return next(boot_ids)
+        if args_l == ["get-serialno"]:
+            return "SER1210"
+        if args_l[:1] == ["push"] and args_l[2] == "/data/local/tmp/f50pro-bcab.bin":
+            android_misc["staged"] = Path(args_l[1]).read_bytes()
+        if len(args_l) >= 3 and args_l[1] == "pm":
+            return "package:com.minikano.f50_sms uid:10123\n"
+        if "persist.sys.usb.config" in args_l:
+            return "charging,adb"
+        return ""
+
+    def _fake_su(_exe, scmd: str, **_k):
+        events.append("su " + scmd)
+        if "MISC_BCAB=" in scmd:
+            return f"MISC_SIZE=1048576\nMISC_HEAD={'1' * 64}\nMISC_BCAB={android_misc['bcab'].hex()}\nMISC_TAIL={'2' * 64}\n"
+        if "seek=2048" in scmd and "/data/local/tmp/f50pro-bcab.bin" in scmd:
+            android_misc["bcab"] = android_misc["staged"]
+            return ""
+        if "ss -tlnp" in scmd:
+            return "LISTEN 0 128 127.0.0.1:2333 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:1146 0.0.0.0:* users:((\"ttyd\",pid=4242,fd=3))\n"
+        if "ps -ef" in scmd:
+            return "root 4242 1 0 00:00:00 ? 00:00:00 ttyd --writable --port 1146 --interface 127.0.0.1 /data/adb/ufi-ttyd-login.sh\n"
+        return ""
+
+    def _spy_wait(*_a, **kw):
+        wait_kwargs.append(kw)
+        events.append("wait_adb")
+        return "_a"
+
+    with (
+        patch("flash_images.validate_plan_safety"),
+        patch("build_images.verify_magisk_runtime", return_value=(tmp_path / "manifest.json", {})),
+        patch("provision_android.resolve_tool", return_value=tmp_path / "adb.exe"),
+        patch(
+            "provision_android.apply_slot_a_from_openwrt",
+            return_value={"android_trial_boot": {"next_boot_mode": "android_trial_with_openwrt_fallback"}, "ssh_host_key_sha256": "ab" * 32},
+        ),
+        patch("provision_android.wait_for_adb_slot_a", side_effect=_spy_wait),
+        patch("provision_android.verify_target_identity_with_runner", return_value={"verified": True}),
+        patch("provision_android.read_verified_asset_bytes", return_value=b"#!/bin/sh\n"),
+        patch("provision_android._adb", side_effect=_fake_adb),
+        patch("provision_android._su", side_effect=_fake_su),
+        patch("provision_android.time.sleep"),
+    ):
+        res = pa.provision_android(plan_path=plan_p, tools_dir=tools, return_to_openwrt=False)
+
+    assert res["status"] == "ANDROID_PROVISIONED" and res["returned_to_openwrt"] is False
+    assert len(wait_kwargs) == 2 and all(callable(kw.get("openwrt_fallback_probe")) for kw in wait_kwargs)
+    rearm_idx = next(i for i, e in enumerate(events) if e.startswith("su ") and "f50pro-bcab.bin" in e and "seek=2048" in e)
+    keep_rm_idx = next(i for i, e in enumerate(events) if "rm -f /data/local/tmp/f50pro-keep-android-test" in e)
+    reboot_idx = events.index("adb reboot")
+    disarm_idx = next(i for i, e in enumerate(events) if "f50pro-android-test-complete" in e and "printf" in e)
+    perm_idx = max(i for i, e in enumerate(events) if e.startswith("su ") and "f50pro-bcab.bin" in e and "seek=2048" in e)
+    assert rearm_idx < keep_rm_idx < reboot_idx < disarm_idx < perm_idx
+    assert res["android_trial_rearm"]["bcab_sha256"] == sha256_bytes(trial_a)
+    assert res["android_permanent_bcab"]["bcab_sha256"] == sha256_bytes(build_slot_bcab_block("a", trial=False))
+    assert android_misc["bcab"] == build_slot_bcab_block("a", trial=False)
+    assert not any("switch-to-openwrt.sh" in e and "--dry-run" not in e for e in events if e.startswith("su "))
+
+    # Re-arm refuses a live misc no longer backed by the OpenWrt 0xFE fallback (never blind-writes).
+    android_misc["bcab"] = build_slot_bcab_block("a", trial=False)
+    pushes_before = sum(1 for e in events if e.startswith("adb push") and "f50pro-bcab.bin" in e)
+    with patch("provision_android._adb", side_effect=_fake_adb), patch("provision_android._su", side_effect=_fake_su):
+        with pytest.raises(RuntimeError, match="expected Android _a trial with OpenWrt _b fallback 0xFE"):
+            pa._android_write_bcab_verified(
+                tmp_path / "adb.exe",
+                trial_a,
+                serial="SER1210",
+                stage_file=tmp_path / "rearm.bin",
+                android_slot="a",
+                openwrt_slot="b",
+                label="re-arm",
+            )
+    assert sum(1 for e in events if e.startswith("adb push") and "f50pro-bcab.bin" in e) == pushes_before
+
+
+def test_v1210_open_sprd4_session_retriggers_reboot_after_missed_autod_window(tmp_path: Path) -> None:
+    """After attempt 1 triggers a reboot but misses the SPRD4:AutoD window (pre_race), attempt 2 may re-trigger."""
+    import brom_backup
+
+    class _FakeSess:
+        instances: list["_FakeSess"] = []
+        script: list[str] = []
+
+        def __init__(self, *_a, **_kw):
+            self.handshake_seen = False
+            self.tail: list[str] = []
+            self.reboot_info = None
+            self.handshake_kwargs: dict = {}
+            _FakeSess.instances.append(self)
+
+        def wait_for_handshake(self, **kw):
+            self.handshake_kwargs = kw
+            step = _FakeSess.script[len(_FakeSess.instances) - 1]
+            if step == "race":
+                self.reboot_info = {"method": "webui_reboot_device"}
+                self.tail = ["Connection failed"]
+                raise RuntimeError("Fatal spd_dump output: Connection failed")
+            if step == "fatal":
+                raise RuntimeError("Fatal spd_dump output: unexpected")
+            return None if kw["reboot_already_triggered"] else {"method": "adb_reboot"}
+
+        def close(self, reboot: bool = True) -> None:
+            pass
+
+    _FakeSess.instances, _FakeSess.script = [], ["race", "ok"]
+    with patch("brom_backup.time.sleep"):
+        sess, rb = brom_backup.open_sprd4_session(tmp_path / "spd_dump", tmp_path / "w1", session_cls=_FakeSess)
+    assert len(_FakeSess.instances) == 2 and sess is _FakeSess.instances[1]
+    assert _FakeSess.instances[0].handshake_kwargs["reboot_already_triggered"] is False
+    assert _FakeSess.instances[1].handshake_kwargs["reboot_already_triggered"] is False
+    assert rb == {"method": "webui_reboot_device"}
+
+    # Non-race failures are never retried or masked.
+    _FakeSess.instances, _FakeSess.script = [], ["fatal"]
+    with patch("brom_backup.time.sleep"), pytest.raises(RuntimeError, match="unexpected"):
+        brom_backup.open_sprd4_session(tmp_path / "spd_dump", tmp_path / "w2", session_cls=_FakeSess)
+    assert len(_FakeSess.instances) == 1
+
+
+def test_v1210_rollback_a_recognizes_android_trial_preimage(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """execute_rollback_a accepts the Android trial / U-Boot fallback BCAB without --allow-unexpected-misc."""
+    from common import build_android_trial_bcab_with_openwrt_fallback
+
+    out = tmp_path / "rb_trial"
+    build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="2-dual-stock-openwrt",
+        out_dir=out,
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    bdir = synthetic_env["backup_dir"]
+    xml_tbl = list(parse_partition_xml(bdir / "partition_list.xml").items())
+    stock_misc = (bdir / "misc").read_bytes()
+    exhausted = bytearray(build_android_trial_bcab_with_openwrt_fallback("a", "b", tries=3))
+    exhausted[12] = 15  # U-Boot used every Android try, then fell back to OpenWrt
+    struct.pack_into("<I", exhausted, 28, zlib.crc32(bytes(exhausted[:28])) & 0xFFFFFFFF)
+
+    # Negative: Android _a suffix WITHOUT the 0xFE OpenWrt fallback (permanent 0xFF/0x0F) is neither the stock
+    # rollback block nor an OpenWrt-active/trial state, so the gate must still refuse it.
+    unexpected = build_slot_bcab_block("a", trial=False)
+    assert unexpected != stock_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32]
+    for live_bcab, expect_ok in ((bytes(exhausted), True), (unexpected, False)):
+        live = bytearray(stock_misc)
+        live[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = live_bcab
+        written: dict[str, bytes] = {}
+
+        def _read(part: str, sz: int, fname: str, _live=live, _w=written) -> bytes:
+            if part == "misc" and "after" in fname:
+                return _w["misc"][:sz]
+            if part == "misc":
+                return bytes(_live[:sz])
+            return (bdir / part).read_bytes()[:sz]
+
+        def _cmd(args: list[object], _ok: str, _live=live, _w=written, **_kw: object) -> str:
+            if args[:3] == ["wof", "misc", 2048]:
+                _w["misc"] = bytes(_live[:2048]) + Path(str(args[3])).read_bytes() + bytes(_live[2080:])
+            return "ok"
+
+        sess = MagicMock()
+        sess.table.return_value = xml_tbl
+        sess.read_part.side_effect = _read
+        sess.cmd.side_effect = _cmd
+        sess._reset_written = True
+        with (
+            patch("flash_images.resolve_tool", return_value=tmp_path / "spd_dump"),
+            patch("flash_images.open_sprd4_session", return_value=(sess, None)),
+            patch("flash_images._verify_live_target_identity", return_value={"verified": True}),
+        ):
+            if expect_ok:
+                res = execute_rollback_a(out / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+                assert res["status"] == "ROLLBACK_A_VERIFIED"
+                assert res["live_misc_state"] == "android_trial_with_openwrt_fallback"
+                assert res["pre_overwrite_snapshots"] == {}
+                assert parse_boot_control(written["misc"])["suffix"] == "_a"
+            else:
+                with pytest.raises(RuntimeError, match="Unexpected live misc\\+2048 BCAB state"):
+                    execute_rollback_a(out / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
+                assert "misc" not in written

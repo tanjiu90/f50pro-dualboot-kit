@@ -336,6 +336,7 @@ def test_ufi_ttyd_hardening_and_profile3_rollback_token_cold_reboot(
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={"trustos_a": {"status": "written_verified"}}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch("provision_android._adb", side_effect=_fake_adb),
         patch("provision_android._su", side_effect=_fake_su),
         patch("provision_android.time.sleep"),
@@ -360,6 +361,7 @@ def test_ufi_ttyd_hardening_and_profile3_rollback_token_cold_reboot(
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: "11111111-1111-4111-8111-111111111111"
@@ -414,6 +416,8 @@ def test_openclash_builtin_kmods_apk_v2_and_subscription_preservation(tmp_path: 
                 "has_apk=1\nkver=6.12.94-u30pro-p1\nhas_dnsmasq=1\nhas_dnsmasq_full=0\nhas_kmod_tun=0\nhas_kmod_ct=0\nbuiltin_tun=1\nbuiltin_ct=1\n",
                 "",
             )
+        if "OC_ADDON_ENABLED=" in cmd:
+            return (0, "OC_ADDON_ENABLED=sample-oc-addon\n", "")
         return 0, "", ""
 
     with (
@@ -423,6 +427,10 @@ def test_openclash_builtin_kmods_apk_v2_and_subscription_preservation(tmp_path: 
         res = _install_openclash_offline(ssh, sftp, tools_dir=tools)
 
     assert res["builtin_kmod_provides"] == ["kmod-tun", "kmod-nf-conntrack-netlink"]
+    assert res["openclash_addons_enabled"] == ["sample-oc-addon"]
+    apply_idx = next(i for i, c in enumerate(ran_cmds) if "/tmp/openclash-uci-apply.sh" in c)
+    addon_idx = next(i for i, c in enumerate(ran_cmds) if "/etc/openclash/core/clash_meta" in c and "f50pro-addon" in c)
+    assert addon_idx > apply_idx
     assert any("f50pro-builtin-kmods-6.12.94-r1.apk" in p for p in uploaded)
     assert any("--simulate add" in c and "/tmp/oc-sim" in c and "--force-non-repository" in c and "--repositories-file /dev/null" in c for c in ran_cmds)
     apk_cmd = next(c for c in ran_cmds if "apk del --no-network" in c and "dnsmasq && apk add" in c)
@@ -451,6 +459,7 @@ def test_openclash_builtin_kmods_apk_v2_and_subscription_preservation(tmp_path: 
     ):
         res_rerun = _install_openclash_offline(ssh, sftp, tools_dir=tools)
     assert res_rerun["builtin_kmod_provides"] == []
+    assert res_rerun["openclash_addons_enabled"] == []
     assert not any("apk del" in c for c in rerun_cmds)
     assert any("apk add" in c and "--force-non-repository" in c for c in rerun_cmds)
 
@@ -991,6 +1000,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch("provision_android._adb", side_effect=lambda _e, a, **k: adb_wrong_calls.append(" ".join(a)) or ""),
         patch("provision_android._su", side_effect=lambda _e, s, **k: "6\n" if "board_id" in s else "e" * 64 + "\n"),
         pytest.raises(RuntimeError, match="Target device identity mismatch on Android ADB"),
@@ -1002,6 +1012,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: ""
@@ -1021,6 +1032,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: next(bids)
@@ -1045,6 +1057,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: next(bids_bad)
@@ -1114,6 +1127,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: next(bad_ver_bids)
@@ -1133,6 +1147,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: next(bids_wc)
@@ -1208,6 +1223,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
             patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
             patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
             patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+            patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
             patch(
                 "provision_android._adb",
                 side_effect=lambda _e, a, **k: next(bids_ppid)
@@ -1261,6 +1277,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch(
             "provision_android._adb",
             side_effect=lambda _e, a, **k: next(bids_nopid)
@@ -1667,6 +1684,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
         patch("provision_android.resolve_tool", return_value=tmp_path / "adb"),
         patch("provision_android.apply_slot_a_from_openwrt", return_value={}),
         patch("provision_android.wait_for_adb_slot_a", return_value="_a"),
+        patch("provision_android._android_write_bcab_verified", return_value={"stubbed": True}),
         patch("provision_android._adb", side_effect=_adb_post_swap),
         patch("provision_android._su", side_effect=_su_post_swap),
         patch("provision_android.time.sleep"),
@@ -1933,3 +1951,128 @@ def test_win64_unisoc_driver_all_flag_and_doc_sync(tmp_path: Path) -> None:
     for rel in ("README.md", "AGENT-FLASH.md", "docs/beginner-guide.md"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "--branch v1.1.5" in txt, f"{rel} not updated to --branch v1.1.5"
+
+
+def test_updater_pinned_openwrt_base_sha_matches_release_manifest() -> None:
+    """The in-app kit updater pin must equal the shipped release manifest, else every self-update is refused."""
+    from gui import github_updater as upd
+
+    manifest = json.loads((ASSETS_DIR / "release-manifest.json").read_text(encoding="utf-8"))
+    ow_sha = manifest["packs"]["openwrt_base"]["sha256"]
+    assert upd.PINNED_PUBLIC_OPENWRT_BASE_SHA256 == ow_sha
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"`{ow_sha[:12]}`" in readme
+
+
+def test_apply_slot_a_allow_dirty_target_snapshots_before_write(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Reflashing over an existing Magisk-patched init_boot_a fails closed by default, and snapshots live bytes under allow_dirty_target=True."""
+    out = synthetic_env["out_dir"] / "p3_dirty_slot_a"
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="3-dual-full",
+        out_dir=out,
+        tools_dir=synthetic_env["tools_dir"],
+        adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    bdir = synthetic_env["backup_dir"]
+    ib_spec = plan["android_a_stage"]["init_boot_a"]
+    new_ib_sha = ib_spec["sha256"]
+    live_dirty_ib = b"DIRTY_MAGISK_INIT_BOOT_A" + b"\x00" * (int(ib_spec["size_bytes"]) - len(b"DIRTY_MAGISK_INIT_BOOT_A"))
+    live_dirty_sha = sha256_bytes(live_dirty_ib)
+
+    # 1. Default allow_dirty_target=False refuses mismatch and executes zero dd commands
+    def _run_default(client, cmd, *, check=True, timeout=60.0):
+        if "blockdev --getsize64" in cmd:
+            return 0, str(16 * 1024 * 1024) + "\n", ""
+        for pname in ("ztecfg", "persist", "vendor_boot_a", "trustos_a"):
+            if f"/dev/block/by-name/{pname}" in cmd:
+                return 0, sha256_bytes((bdir / pname).read_bytes()) + "\n", ""
+        if "/dev/block/by-name/init_boot_a" in cmd:
+            return 0, live_dirty_sha + "\n", ""
+        return 0, "", ""
+
+    with (
+        patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
+        patch("provision_android.ssh_run", side_effect=_run_default),
+    ):
+        with pytest.raises(RuntimeError, match="stock SHA-256 mismatch"):
+            apply_slot_a_from_openwrt(plan, isolate_host=False)
+
+    # 2. allow_dirty_target=True snapshots live dirty init_boot_a FIRST, verifies SHA, then writes + readback-verifies
+    cmds_allow: list[str] = []
+    written_done = {"init_boot_a": False, "trustos_a": False}
+
+    def _run_allow(client, cmd, *, check=True, timeout=60.0):
+        cmds_allow.append(cmd)
+        if "blockdev --getsize64" in cmd:
+            return 0, str(16 * 1024 * 1024) + "\n", ""
+        if "dd if=/tmp/trustos_a.new.img of=/dev/block/by-name/trustos_a" in cmd:
+            written_done["trustos_a"] = True
+            return 0, "", ""
+        if "sha256sum /tmp/trustos_a.new.img" in cmd:
+            return 0, plan["android_a_stage"]["trustos_a"]["sha256"] + "\n", ""
+        for pname in ("ztecfg", "persist", "vendor_boot_a", "trustos_a"):
+            if f"/dev/block/by-name/{pname}" in cmd:
+                if pname == "trustos_a" and written_done["trustos_a"]:
+                    return 0, plan["android_a_stage"]["trustos_a"]["sha256"] + "\n", ""
+                return 0, sha256_bytes((bdir / pname).read_bytes()) + "\n", ""
+        if "head -c" in cmd and "/dev/block/by-name/init_boot_a" in cmd and "sha256sum" in cmd:
+            return 0, (new_ib_sha if written_done["init_boot_a"] else live_dirty_sha) + "\n", ""
+        if "dd if=/tmp/init_boot_a.new.img of=/dev/block/by-name/init_boot_a" in cmd:
+            written_done["init_boot_a"] = True
+            return 0, "", ""
+        if "sha256sum /tmp/init_boot_a.new.img" in cmd:
+            return 0, new_ib_sha + "\n", ""
+        return 0, "", ""
+
+    with (
+        patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
+        patch("provision_android.ssh_run", side_effect=_run_allow),
+        patch("provision_android.open_remote_fs", return_value=MagicMock()),
+        patch("provision_android.sftp_get_bytes", return_value=live_dirty_ib),
+        patch("provision_android.sftp_put_bytes"),
+        patch("provision_android._commit_android_trial_boot_verified"),
+    ):
+        res_allow = apply_slot_a_from_openwrt(plan, isolate_host=False, allow_dirty_target=True)
+
+    ib_res = res_allow["init_boot_a"]
+    assert ib_res["status"] == "written_verified"
+    assert ib_res["dirty_target_overwritten"] is True
+    snap_path = Path(ib_res["pre_overwrite_snapshot"]["file"])
+    assert snap_path.is_file()
+    assert snap_path.parent == out / "flash-run" / "pre_overwrite_snapshots"
+    assert sha256_bytes(snap_path.read_bytes()) == live_dirty_sha
+    assert any("/tmp/init_boot_a.dirty.prewrite.img" in c and "rm -f" in c for c in cmds_allow)
+
+    # 3. allow_dirty_target=True MUST abort BEFORE any dd if snapshot download bytes mismatch live SHA
+    cmds_bad_snap: list[str] = []
+    written_done["init_boot_a"] = False
+    written_done["trustos_a"] = False
+
+    def _run_bad_snap(client, cmd, *, check=True, timeout=60.0):
+        cmds_bad_snap.append(cmd)
+        return _run_allow(client, cmd, check=check, timeout=timeout)
+
+    with (
+        patch("provision_android.wait_for_openwrt_ssh", return_value=MagicMock()),
+        patch("provision_android.ssh_run", side_effect=_run_bad_snap),
+        patch("provision_android.open_remote_fs", return_value=MagicMock()),
+        patch("provision_android.sftp_get_bytes", return_value=b"CORRUPT"),
+        patch("provision_android.sftp_put_bytes"),
+    ):
+        with pytest.raises(RuntimeError, match="Dirty pre-overwrite snapshot verification failed"):
+            apply_slot_a_from_openwrt(plan, isolate_host=False, allow_dirty_target=True)
+    assert not any("dd if=" in c for c in cmds_bad_snap)
+
+    # 4. kit.py provision-android CLI advertises --allow-dirty-target
+    import sys
+
+    help_cp = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "kit.py"), "provision-android", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert help_cp.returncode == 0
+    assert "--allow-dirty-target" in help_cp.stdout

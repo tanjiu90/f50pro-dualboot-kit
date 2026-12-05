@@ -70,7 +70,7 @@ def _build_compat_kit_tar_bytes(
     *,
     protocol_version: int = 2,
     rootfs_name: str = "openwrt-f50pro-25.12.6-base-rootfs.ext4",
-    openwrt_base_sha: str = "cb3c480327c106924723f768f1bbcc3c938ce8050a20643e02af3ab5295f650a",
+    openwrt_base_sha: str = "c31d419c384e0d0ff1855d5b0cca39f4b75758239e40d7b778befef699743410",
     extra_kit_text: str = "",
 ) -> bytes:
     buf = io.BytesIO()
@@ -81,7 +81,7 @@ def _build_compat_kit_tar_bytes(
     ).encode("utf-8")
     build_body = f'ROOTFS = "{rootfs_name}"\n'.encode("utf-8")
     manifest_body = json.dumps(
-        {"release_tag": "v1.2.9", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
+        {"release_tag": "v1.2.10", "packs": {"openwrt_base": {"sha256": openwrt_base_sha}}}
     ).encode("utf-8")
     flasher_body = b"def main(argv=None):\n    return 0\n"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -759,7 +759,7 @@ def test_embedded_run_kit_worker_mode() -> None:
     )
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
-    assert payload["release_tag"] == "v1.2.9"
+    assert payload["release_tag"] == "v1.2.10"
     assert len(payload["packs"]) >= 5
 
 
@@ -2203,3 +2203,295 @@ def test_v124_round5_usb_correlation_end_to_end_fail_closed() -> None:
             assert auto_res["stock_adapter_pnp_id"] == r"USB\VID_19D2&PID_0246\ZTE0"
         else:
             assert "stock_adapter_name" not in auto_res and "stock_adapter_pnp_id" not in auto_res
+
+
+def test_v1210_diagnostics_super_trial_fallback_usb_bounce_and_super_preview(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Real build/ADB error texts map to the new Chinese diagnoses; GUI preview renders super slot readiness."""
+    from types import SimpleNamespace
+
+    import provision_android as pa
+    from gui.flasher_app import _format_super_slot_note
+    from test_non_fresh_and_slots import _make_liblp_super
+
+    mib = 1 << 20
+
+    # 1. Empty super target slot: the exact build_profile refusal text -> SUPER_SLOT_EMPTY (export_diag, 0 writes).
+    bdir = tmp_path / "super_empty_bdir"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    (bdir / "super").write_bytes(_make_liblp_super({"system_a": 0, "vendor_a": 0, "system_b": 4 * mib, "vendor_b": 2 * mib}))
+    (bdir / "SHA256SUMS.txt").write_text(
+        "\n".join(
+            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
+            for f in sorted(bdir.iterdir())
+            if f.is_file() and f.name not in ("SHA256SUMS.txt", "verification_report.json")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as ei_super:
+        build_profile(
+            backup_dir=bdir,
+            profile_id="2-dual-stock-openwrt",
+            out_dir=tmp_path / "out_super_empty",
+            tools_dir=synthetic_env["tools_dir"],
+        )
+    d_super = diagnose_failure(f"[ERR] {ei_super.value}")
+    assert d_super["code"] == "SUPER_SLOT_EMPTY"
+    assert "super" in d_super["title"] and "疯狂跳 USB" in d_super["cause"]
+    assert d_super["fix_action"] == "export_diag"
+
+    # 2. Android trial failed and U-Boot fell back to OpenWrt: the exact wait_for_adb_slot_a text.
+    clock = {"t": 0.0}
+    with (
+        patch("provision_android.time.monotonic", side_effect=lambda: clock["t"]),
+        patch("provision_android.time.sleep", side_effect=lambda s: clock.__setitem__("t", clock["t"] + s)),
+        patch("provision_android.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")),
+    ):
+        with pytest.raises(RuntimeError) as ei_fb:
+            pa.wait_for_adb_slot_a(
+                tmp_path / "adb.exe",
+                timeout=180,
+                expected_slot="_a",
+                openwrt_fallback_probe=lambda: "OpenWrt _b answered on 192.168.77.1:22 with verified identity",
+            )
+    d_fb = diagnose_failure(str(ei_fb.value))
+    assert d_fb["code"] == "ANDROID_TRIAL_FELL_BACK_TO_OPENWRT"
+    assert "自动安全回退到 OpenWrt" in d_fb["title"] and "无需拔线断电" in " ".join(d_fb["steps"])
+
+    # 3. Repeated USB re-enumeration during BROM catch -> USB_BOUNCE_BROM_RECOVERY; a single drop keeps the old rule.
+    bounce_log = (
+        "Waiting for boot_diag/cali_diag/dl_diag connection (120s)\n"
+        "Fatal spd_dump output: Connection failed\n"
+        "--- pre-handshake retry attempt 2 ---\n"
+        "LIBUSB_ERROR_NO_DEVICE\n"
+        "find port failed\n"
+    )
+    d_bounce = diagnose_failure(bounce_log)
+    assert d_bounce["code"] == "USB_BOUNCE_BROM_RECOVERY"
+    assert "疯狂跳 USB" in d_bounce["title"] and d_bounce["fix_action"] == "install_drivers"
+    assert diagnose_failure("Waiting for boot_diag\nConnection failed\nfind port failed")["code"] == "BROM_HANDSHAKE_FAILED"
+    assert diagnose_failure("ssh Connection failed\nConnection failed")["code"] != "USB_BOUNCE_BROM_RECOVERY"
+    assert diagnose_failure(bounce_log, failure_report={"device_mutated": True})["code"] != "USB_BOUNCE_BROM_RECOVERY"
+    # Existing mappings are unchanged.
+    assert diagnose_failure("BSL_REP_OPERATION_FAILED: 0x8b wrong mode")["code"] == "FDL2_STUCK_0X8B"
+
+    # 4. GUI dry-run preview super slot note.
+    parsed_ok = {
+        "present": True,
+        "lp_parsed": True,
+        "slots": {
+            "a": {"system_bytes": 4 * mib, "vendor_bytes": 2 * mib, "bootable": True},
+            "b": {"system_bytes": 0, "vendor_bytes": 0, "bootable": False},
+        },
+        "bootable_slots": ["a"],
+    }
+    note_ok = _format_super_slot_note(parsed_ok, "a")
+    assert "super 动态分区" in note_ok and "_a system 4.0 MiB / vendor 2.0 MiB（可启动）" in note_ok
+    assert "_b system 0.0 MiB / vendor 0.0 MiB（空槽）" in note_ok and "✅ 目标安卓 _a 槽数据完整" in note_ok
+    note_bad = _format_super_slot_note(parsed_ok, "b")
+    assert "⛔ 目标安卓 _b 槽为空" in note_bad and "疯狂跳 USB" in note_bad
+    assert "已跳过空槽位检测" in _format_super_slot_note({"present": True, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a")
+    assert _format_super_slot_note({"present": False, "lp_parsed": False, "slots": {}, "bootable_slots": []}, "a") == ""
+    assert _format_super_slot_note(None, "a") == ""
+
+    flasher_src = (Path(__file__).resolve().parents[1] / "gui" / "flasher_app.py").read_text(encoding="utf-8")
+    assert "_format_slot_preview_note(prof, android_slot, openwrt_slot, fl)" in flasher_src
+    assert 'slot_note += _format_super_slot_note(ins.get("super_slots"), android_slot)' in flasher_src
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Tab ④ Fault Repair & Rescue Center
+# ----------------------------------------------------------------------------------------------------------------------
+FAULT_KEYS = ("usb_bootloop", "usb_net", "brom_driver", "interrupted_lock", "controlled_rollback", "health_probe")
+FAULT_TOOL_BUTTONS = (
+    "btn_probe",
+    "btn_repair_usb_net",
+    "btn_restore_host_net",
+    "btn_rollback_a",
+    "btn_install_drivers",
+    "btn_rescue_probe",
+    "btn_reconcile_check",
+)
+FAULT_ALL_BUTTONS = (*FAULT_TOOL_BUTTONS, "btn_rescue_execute", "btn_reconcile_clear")
+
+
+def _synthetic_rescue_preview(*, with_targets: bool = True) -> dict:
+    import rescue_tools as rt
+
+    slots = {
+        "a": {"os": "android", "bootable": with_targets, "reason": "boot/vendor_boot/init_boot_a 均为有效安卓 v4 镜像"},
+        "b": {
+            "os": "android_empty_super",
+            "bootable": False,
+            "reason": "super 动态分区该槽为空（system_b=0 B / vendor_b=0 B），切入会疯狂跳 USB 连接，已禁止切入！",
+        },
+    }
+    unbootable = [{"slot": s, "os": slots[s]["os"], "reason": slots[s]["reason"]} for s in ("a", "b") if not slots[s]["bootable"]]
+    return {
+        "status": "RESCUE_PREVIEW_READY",
+        "preview_sha256": "ab" * 32,
+        "misc": {"bcab_valid": True, "active_suffix": "_b"},
+        "slots": slots,
+        "targets": rt._build_targets(slots, "auto"),
+        "unbootable_slots": unbootable,
+    }
+
+
+def _run_gui_hook(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hook, *, degraded: bool = False) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Tkinter GUI in-process test requires Windows desktop session")
+    import gui.flasher_app as fa
+
+    monkeypatch.delenv("F50PRO_ACTIVE_PATCH_ROOT", raising=False)
+    monkeypatch.setattr(fa, "default_workspace_dir", lambda: tmp_path / "ws")
+    if degraded:
+        monkeypatch.setenv("F50PRO_KIT_STORE_DISABLED", "1")
+    else:
+        monkeypatch.delenv("F50PRO_KIT_STORE_DISABLED", raising=False)
+        monkeypatch.setattr(fa, "default_trusted_kit_store_dir", lambda: tmp_path / "store")
+        monkeypatch.setattr(fa, "default_trusted_tools_dir", lambda: tmp_path / "tools")
+    ran: dict[str, bool] = {}
+
+    def _wrapped(app) -> None:
+        hook(app)
+        ran["ok"] = True
+
+    assert fa.launch_gui(smoke_test=True, _test_hook=_wrapped) == 0
+    assert ran.get("ok") is True
+
+
+def test_fault_center_scenarios_widgets_rescue_targets_and_reconcile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Tab ④ switches all 6 symptom scenarios, keeps legacy buttons, and never lets users pick an unbootable slot."""
+    from gui.flasher_app import _WORKER_KIT_SCRIPT_MODULES, FAULT_SCENARIOS
+
+    assert tuple(k for k, _ in FAULT_SCENARIOS) == FAULT_KEYS
+    assert "rescue_tools" in _WORKER_KIT_SCRIPT_MODULES
+
+    def hook(app) -> None:
+        assert app._trusted_runtime_available is True
+        assert app.nb.tab(app.tab_tools, "text") == " ④ 故障修复与急救中心 "
+        assert set(app.fault_frames) == set(FAULT_KEYS) == set(app.fault_radio_buttons)
+        for name in FAULT_ALL_BUTTONS:
+            assert hasattr(app, name), name
+        for name in FAULT_TOOL_BUTTONS:
+            assert getattr(app, name).instate(["!disabled"]), name
+        # Execute / unlock stay disabled until a read-only check has produced a usable result.
+        assert app.btn_rescue_execute.instate(["disabled"]) and app.btn_reconcile_clear.instate(["disabled"])
+
+        for key in (*FAULT_KEYS, *reversed(FAULT_KEYS)):
+            app.fault_scenario_var.set(key)
+            app._on_fault_scenario_changed()
+            app.root.update_idletasks()
+            assert [k for k, fr in app.fault_frames.items() if fr.winfo_manager()] == [key]
+        app.fault_scenario_var.set("bogus")
+        app._on_fault_scenario_changed()
+        assert app.fault_scenario_var.get() == "usb_bootloop"
+
+        app._open_fault_center("interrupted_lock")
+        assert app.fault_scenario_var.get() == "interrupted_lock" and app.nb.select() == str(app.tab_tools)
+        app.nb.select(app.tab_env)
+        app.last_diag = diagnose_failure("Refusing new write: build/flash-run/active_write_intent.json still present")
+        app._run_diag_fix()
+        assert app.fault_scenario_var.get() == "interrupted_lock" and app.nb.select() == str(app.tab_tools)
+        app.last_diag = {"fix_action": "open_fault_usb_bootloop"}
+        app._run_diag_fix()
+        assert app.fault_scenario_var.get() == "usb_bootloop"
+
+        # Rescue preview: only verified-bootable targets are selectable; the empty super _b slot is shown but disabled.
+        app._apply_rescue_preview(_synthetic_rescue_preview())
+        assert app.btn_rescue_execute.instate(["!disabled"])
+        enabled = [ch for _rb, ch in app._rescue_target_widgets if ch["enabled"]]
+        blocked = [(rb, ch) for rb, ch in app._rescue_target_widgets if not ch["enabled"]]
+        assert enabled and all(ch["target"]["slot"] == "a" for ch in enabled)
+        assert [ch["key"] for _rb, ch in blocked] == ["blocked:b"] and blocked[0][0].instate(["disabled"])
+        assert all(rb.instate(["!disabled"]) for rb, ch in app._rescue_target_widgets if ch["enabled"])
+        assert set(app._rescue_choice_map) == {ch["key"] for ch in enabled} and "blocked:b" not in app._rescue_choice_map
+        assert app.rescue_target_var.get() in app._rescue_choice_map
+        status_txt = app.rescue_status_lbl.cget("text")
+        assert "✅ 槽位 _a" in status_txt and "⛔ 槽位 _b" in status_txt
+
+        app._apply_rescue_preview(_synthetic_rescue_preview(with_targets=False))
+        assert app.btn_rescue_execute.instate(["disabled"]) and not app._rescue_choice_map
+        assert app.rescue_target_var.get() == ""
+        app._apply_rescue_preview(None)
+        assert app.btn_rescue_execute.instate(["disabled"]) and app._rescue_preview is None
+
+        # Reconcile: unlock button follows the read-only report.
+        for status, expect_enabled in (
+            ("clean", False),
+            ("safe_to_clear", True),
+            ("partial_write_detected", True),
+        ):
+            app._apply_reconcile_preview(
+                {"status": status, "report_sha256": "cd" * 32, "summary_zh": f"synthetic {status}", "recommended_action": "x"}
+            )
+            assert app.btn_reconcile_clear.instate(["!disabled"] if expect_enabled else ["disabled"]), status
+        app._apply_reconcile_preview({"status": "safe_to_clear", "report_sha256": "short"})
+        assert app.btn_reconcile_clear.instate(["disabled"])
+        app._apply_reconcile_preview(None)
+        assert app.btn_reconcile_clear.instate(["disabled"]) and "尚未核查" in app.reconcile_status_lbl.cget("text")
+
+        # Changing the session directory drops stale rescue/reconcile approvals.
+        app._apply_rescue_preview(_synthetic_rescue_preview())
+        app._apply_reconcile_preview({"status": "safe_to_clear", "report_sha256": "cd" * 32})
+        app.session_dir_var.set(str(tmp_path / "other-session"))
+        assert app._rescue_preview is None and app.btn_rescue_execute.instate(["disabled"])
+        assert app._reconcile_preview is None and app.btn_reconcile_clear.instate(["disabled"])
+
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_fault_center_degraded_runtime_disables_tools_keeps_export(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Degraded (untrusted runtime) mode disables every repair/tool button but keeps sanitized diagnostic export."""
+
+    def hook(app) -> None:
+        assert app._trusted_runtime_available is False
+        for name in FAULT_ALL_BUTTONS:
+            assert getattr(app, name).instate(["disabled"]), name
+        assert app.btn_export_diag_tools.instate(["!disabled"])
+        # Even a valid-looking preview / report must not re-enable writes in degraded mode.
+        app._apply_rescue_preview(_synthetic_rescue_preview())
+        assert app.btn_rescue_execute.instate(["disabled"])
+        app._apply_reconcile_preview({"status": "safe_to_clear", "report_sha256": "cd" * 32})
+        assert app.btn_reconcile_clear.instate(["disabled"])
+        for key in FAULT_KEYS:
+            app._open_fault_center(key)
+            app.root.update_idletasks()
+            assert [k for k, fr in app.fault_frames.items() if fr.winfo_manager()] == [key]
+
+    _run_gui_hook(monkeypatch, tmp_path, hook, degraded=True)
+
+
+def test_fault_center_diagnose_rules_and_legacy_mappings() -> None:
+    """New rescue / write-lock diagnoses route into Tab ④ without changing any pre-existing mapping."""
+    import rescue_tools as rt
+
+    lock = diagnose_failure("Refusing new write: build/rescue-run/active_write_intent.json exists")
+    assert lock["code"] == "INTERRUPTED_WRITE_LOCK" and lock["fix_action"] == "open_fault_interrupted_lock"
+    assert "④ 故障修复与急救中心" in " ".join(lock["steps"])
+    refused_clear = (
+        "拒绝解锁：检测到部分写入 / Refusing to clear write locks: partial write detected; repair the boot slot first"
+    )
+    assert diagnose_failure(refused_clear)["code"] == "INTERRUPTED_WRITE_LOCK"
+
+    with pytest.raises(ValueError) as ei_unboot:
+        rt.compute_rescue_bcab("b", {"a": {"os": "android", "bootable": True}, "b": {"os": "android_empty_super", "bootable": False, "reason": "super 空槽"}})
+    unboot = diagnose_failure(f"[ERR] {ei_unboot.value}")
+    assert unboot["code"] == "RESCUE_TARGET_UNBOOTABLE" and unboot["fix_action"] == "open_fault_usb_bootloop"
+    assert diagnose_failure("Rescue target _a is no longer bootable on the live unit")["code"] == "RESCUE_TARGET_UNBOOTABLE"
+
+    stale = diagnose_failure("RuntimeError: Live misc changed unexpectedly since the read-only preview (preview sha256=...)")
+    assert stale["code"] == "RESCUE_PREVIEW_STALE" and stale["fix_action"] == "open_fault_usb_bootloop"
+    assert diagnose_failure("Approved rescue preview SHA-256 mismatch (expected=...)")["code"] == "RESCUE_PREVIEW_STALE"
+
+    safe_stop = diagnose_failure("Rescue readback safety check failed on misc+2048; aborting without reboot.")
+    assert safe_stop["code"] == "RESCUE_SAFE_STOP" and safe_stop["fix_action"] == "export_diag"
+
+    # Legacy mappings unchanged.
+    assert diagnose_failure("readback SHA-256 mismatch; wrote flash_failure_report.json")["code"] == "FLASH_SAFE_STOP"
+    assert diagnose_failure("Unisoc BROM\nNo matching device found")["code"] == "DRIVER_MISSING_ALL_FLAG"
+    assert diagnose_failure("Waiting for boot_diag\nConnection failed\nfind port failed")["code"] == "BROM_HANDSHAKE_FAILED"
+    for d in (lock, unboot, stale, safe_stop):
+        assert "刷后体检与受控回退" not in json.dumps(d, ensure_ascii=False)

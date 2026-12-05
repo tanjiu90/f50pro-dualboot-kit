@@ -42,6 +42,7 @@ from common import (
     AuthContext,
     align_up,
     allowed_brom_ops_for_slots,
+    android_trial_fallback_bcab_variants,
     bsp_sync_pairs,
     build_slot_bcab_block,
     build_trial_bcab,
@@ -2036,8 +2037,10 @@ def execute_rollback_a(
             before_full = sess.read_part("misc", len(stock_misc), "misc_before.bin")
             live_bcab = parse_boot_control(before_full)
             live_slice = before_full[2048:2080]
+            live_misc_state = "unexpected"
             if live_slice == rb_data:
                 method = f"already_slot_{android_slot}"
+                live_misc_state = "android_rollback_block"
             else:
                 slots = live_bcab.get("slots") or {}
                 android_verity_idx = 13 if android_slot == "a" else 15
@@ -2056,13 +2059,21 @@ def execute_rollback_a(
                     and int((slots.get(openwrt_slot) or {}).get("priority", 0))
                     >= int((slots.get(android_slot) or {}).get("priority", 0))
                 )
-                if not allow_unexpected_misc and not compatible_openwrt_slot:
+                # Device left in the Android hardware-trial block (Android successful=0, tries 0..3; OpenWrt 0xFE),
+                # e.g. after U-Boot fell back to OpenWrt or when BROM is entered via test-point jumper mid-trial.
+                compatible_android_trial = live_slice in android_trial_fallback_bcab_variants(android_slot, openwrt_slot)
+                if compatible_openwrt_slot:
+                    live_misc_state = "openwrt_active"
+                elif compatible_android_trial:
+                    live_misc_state = "android_trial_with_openwrt_fallback"
+                if not allow_unexpected_misc and not (compatible_openwrt_slot or compatible_android_trial):
                     raise RuntimeError(
                         f"Unexpected live misc+2048 BCAB state before rollback (suffix={live_bcab.get('suffix')!r}, "
-                        f"expected={openwrt_suffix!r}, sha256={sha256_bytes(live_slice)[:16]}...); refusing to overwrite "
+                        f"expected={openwrt_suffix!r} or Android {target_suffix!r} trial with OpenWrt fallback, "
+                        f"sha256={sha256_bytes(live_slice)[:16]}...); refusing to overwrite "
                         "unexpected boot control without explicit --allow-unexpected-misc."
                     )
-                if not compatible_openwrt_slot:
+                if not (compatible_openwrt_slot or compatible_android_trial):
                     rb_snapshots["misc"] = _capture_exclusive_pre_overwrite_snapshot(run_dir, "misc", before_full)
                 staged = rb_stage_dir / f"{secrets.token_hex(8)}_misc_2048_rollback.bin"
                 try:
@@ -2126,6 +2137,7 @@ def execute_rollback_a(
             "plan_sha256": plan_sha256,
             "rollback_sha256": rb_sha,
             "method": method,
+            "live_misc_state": live_misc_state,
             "device_identity_verified": identity_check,
             "pre_overwrite_snapshots": rb_snapshots,
             "reset_sent": False,
