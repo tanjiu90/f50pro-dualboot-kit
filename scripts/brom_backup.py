@@ -15,6 +15,7 @@ import os
 import plistlib
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -38,7 +39,11 @@ from common import (
     parse_boot_control,
     resolve_auth_context,
     resolve_tool,
+    scan_file_digest_and_zero,
     sha256_bytes,
+    heartbeat_scope,
+    pulse_heartbeat,
+    session_heartbeat,
     sha256_file,
     win_no_window_kwargs,
     windows_system_exe,
@@ -68,6 +73,78 @@ FATAL_SPD_RE = re.compile(
     r"LIBUSB_ERROR_(?:PIPE|NO_DEVICE|IO|ACCESS)|find port failed|timeout reached|need provide --usb-fd|not a spd device",
     re.I,
 )
+SPD_ERR_MARKERS: tuple[str, ...] = ("BSL_REP_", "incompatible", "failed", "Failed", "part not exist", "File does not exist")
+_CHSIZE_BSP_RE = re.compile(r"chsize bsp image:\s*0x([0-9a-fA-F]+)")
+# Above this size a verification readback streams to disk instead of being buffered in Python RAM.
+_IN_MEMORY_READBACK_MAX = 64 << 20
+
+
+def bsp_tail_reread_offset(trimmed_len: int) -> int:
+    """Page-aligned (512 B for tiny images) re-read offset strictly below a chsize trim point (>= 1 overlapping byte)."""
+    for align in (4096, 512):
+        if trimmed_len > align:
+            return ((trimmed_len - 1) // align) * align
+    raise RuntimeError(f"spd_dump trimmed a BSP read to {trimmed_len} B; cannot re-read its tail safely")
+
+
+def read_partition_digest(sess: Any, part: str, size: int, tag: str, *, tmp_dir: Path) -> tuple[str, bool]:
+    """Read ``size`` bytes of a live partition and return (SHA-256, all_zero); large reads stream through disk."""
+    if size <= _IN_MEMORY_READBACK_MAX or not hasattr(sess, "read_part_to_file"):
+        fname = f"_rp_{part}_{tag}.bin"
+        data = sess.read_part(part, size, fname)
+        sess.safe_unlink(fname)
+        if len(data) != size:
+            raise RuntimeError(f"Readback of {part} returned {len(data)} B (expected {size} B)")
+        return sha256_bytes(data), not any(data)
+    dest = tmp_dir / f".rp_{part}_{tag}_{secrets.token_hex(4)}.bin"
+    try:
+        sess.read_part_to_file(part, size, dest)
+        digest, total, all_zero = scan_file_digest_and_zero(dest)
+        if total != size:
+            raise RuntimeError(f"Readback of {part} returned {total} B (expected {size} B)")
+        return str(digest), all_zero
+    finally:
+        dest.unlink(missing_ok=True)
+
+
+def erase_partition_fenced(sess: Any, part: str, *, timeout: int = 300) -> None:
+    """Send ``skip_confirm 1`` + ``path`` fence + FDL2 ``e <part>``; ``e userdata`` is always refused.
+
+    Unisoc FDL2 stalls (LIBUSB_ERROR_PIPE, then NO_DEVICE) on the last packet of a ``w`` of an all-zero image to
+    signed/coprocessor partitions, so every all-zero target goes through ``e`` instead. ``e userdata`` is refused:
+    upstream spd_dump v251 intercepts it to write ``--wipe_data`` into misc and erase persist.
+    """
+    if part == "userdata":
+        raise ValueError(
+            "Refusing 'e userdata' (upstream spd_dump v251 rewrites misc and erases persist); zero its head with 'w' instead"
+        )
+    # skip_confirm prints nothing; fence it with 'path' so 'e' can never block on a stdin confirmation prompt.
+    sess.send_line(["skip_confirm", "1"])
+    sess.cmd(["path", str(sess.work_dir)], "save dir is", errs=SPD_ERR_MARKERS, timeout=30)
+    sess.cmd(["e", part], f"Erase Part Done: {part}", errs=SPD_ERR_MARKERS, timeout=timeout)
+
+
+def erase_partition_verified_zero(sess: Any, part: str, size: int, *, tmp_dir: Path, timeout: int = 300) -> str:
+    """Zero a partition with fenced ``e`` and prove it with a full-size all-zero readback; returns the readback SHA-256."""
+    if size <= 0:
+        raise ValueError(f"Invalid erase verification size for {part}: {size}")
+    erase_partition_fenced(sess, part, timeout=timeout)
+    digest, all_zero = read_partition_digest(sess, part, size, "erase_rb", tmp_dir=tmp_dir)
+    if not all_zero:
+        raise RuntimeError(f"Erased {part} does not read back as all-zero ({digest})")
+    return digest
+
+
+def unlink_retrying(path: Path, *, attempts: int = 40, delay: float = 0.05) -> bool:
+    """Best-effort unlink that rides out Windows [WinError 32] while an aborted spd_dump still holds the file."""
+    for _ in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            time.sleep(delay)
+    return False
+
 
 CORE_PARTITIONS = frozenset({
     "prodnv",
@@ -1310,8 +1387,27 @@ def verify_backup_dir(
     *,
     require_complete_table: bool = True,
     require_existing_manifest: bool = False,
+    heartbeat_fn: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Verify full BROM backup completeness, exact byte sizes, misc BCAB CRC, and SHA256SUMS.txt integrity."""
+    """Verify full BROM backup completeness, exact byte sizes, misc BCAB CRC, and SHA256SUMS.txt integrity.
+
+    ``heartbeat_fn`` (optional, e.g. a throttled ``SpdSession.keepalive_ping`` wrapper) is pulsed between files and
+    per hashed chunk so a held FDL2 session never idles long enough to time out during the multi-GiB hashing pass.
+    """
+    with heartbeat_scope(heartbeat_fn):
+        return _verify_backup_dir_impl(
+            backup_dir,
+            require_complete_table=require_complete_table,
+            require_existing_manifest=require_existing_manifest,
+        )
+
+
+def _verify_backup_dir_impl(
+    backup_dir: Path,
+    *,
+    require_complete_table: bool,
+    require_existing_manifest: bool,
+) -> dict[str, Any]:
     xml_path = backup_dir / "partition_list.xml"
     errors: list[str] = []
     warnings: list[str] = []
@@ -1376,6 +1472,7 @@ def verify_backup_dir(
     empty_b_slots: dict[str, bool] = {}
 
     for part, expected_sz in table.items():
+        pulse_heartbeat()
         fpath = backup_dir / part
         if not fpath.is_file():
             if part in optional_excluded or expected_sz == 0:
@@ -1663,6 +1760,13 @@ def _drain_path_to_queue(
         _drain_stream_to_queue(stream, out_queue, lf, banner=banner)
 
 
+# FDL2 drops the link ~15-20 s after the last host command (pass8 2026-12-05); ping at >= 4 s idle.
+KEEPALIVE_MIN_INTERVAL_SEC = 4.0
+KEEPALIVE_PROBE_PART = "misc"
+KEEPALIVE_PROBE_BYTES = 4096
+KEEPALIVE_PROBE_FNAME = "_keepalive_ping.bin"
+
+
 class SpdSession:
     """Interactive SPRD4:AutoD (FDL2>) session shared across single-session backup and flash."""
 
@@ -1727,6 +1831,10 @@ class SpdSession:
         self.tail: list[str] = []
         self.handshake_seen = False
         self._reset_written = False
+        self._closed = False
+        self._keepalive_active = False
+        self._last_usb_cmd_ts: float | None = None
+        self.keepalive_pings = 0
         self.on_reset_written: Callable[[], None] | None = None
         self._reader_thread = threading.Thread(target=self._reader, daemon=True)
         self._reader_thread.start()
@@ -1755,6 +1863,7 @@ class SpdSession:
                 raise RuntimeError(f"Fatal spd_dump output: {_explain_libusb_error(stripped, meta)}")
             for m in markers:
                 if m in line:
+                    self._last_usb_cmd_ts = time.monotonic()
                     return m, buf
         raise TimeoutError(f"Timed out waiting for {markers}; tail={buf[-8:]}")
 
@@ -1830,6 +1939,7 @@ class SpdSession:
                 meta = getattr(self, "launch_meta", {})
                 raise RuntimeError(f"Fatal spd_dump output: {_explain_libusb_error(stripped, meta)}")
             if "save dir is" in line:
+                self._last_usb_cmd_ts = time.monotonic()
                 return reboot_info
         raise TimeoutError(f"Timed out waiting for SPRD4 handshake ('save dir is'); tail={buf[-8:]}")
 
@@ -1837,6 +1947,41 @@ class SpdSession:
         assert self.proc.stdin
         self.proc.stdin.write(" ".join(_spd_token(a) for a in args) + "\n")
         self.proc.stdin.flush()
+        self._last_usb_cmd_ts = time.monotonic()
+
+    def keepalive_ping(self, min_interval_sec: float = KEEPALIVE_MIN_INTERVAL_SEC) -> bool:
+        """Throttled, read-only FDL2 idle keepalive: a 4 KiB ``read_part misc 0 4096`` (+ 'path' fence) when the
+        session has issued no USB command for ``min_interval_sec``. Returns True only when a probe was sent.
+
+        Same thread as the caller (never a background thread), never writes the device, never re-enters itself, and
+        is a no-op on a closed session or a dead spd_dump process (the next real command then reports the failure).
+        misc is not a BSP image, so spd_dump never chsize-trims it; ``allow_bsp_tail=False`` turns any unexpected
+        trim into a loud error instead of a stitched re-read. The temp file is always removed.
+        """
+        if getattr(self, "_keepalive_active", False) or getattr(self, "_closed", False):
+            return False
+        proc = getattr(self, "proc", None)
+        if proc is None or proc.poll() is not None:
+            return False
+        last = getattr(self, "_last_usb_cmd_ts", None)
+        if last is not None and time.monotonic() - last < min_interval_sec:
+            return False
+        self._keepalive_active = True
+        try:
+            self._read_part_into(
+                KEEPALIVE_PROBE_PART,
+                0,
+                KEEPALIVE_PROBE_BYTES,
+                KEEPALIVE_PROBE_FNAME,
+                timeout=30,
+                allow_bsp_tail=False,
+            )
+        finally:
+            self.safe_unlink(KEEPALIVE_PROBE_FNAME)
+            self._keepalive_active = False
+            self._last_usb_cmd_ts = time.monotonic()
+        self.keepalive_pings = getattr(self, "keepalive_pings", 0) + 1
+        return True
 
     def cmd(self, args: list[object], ok: str, errs: tuple[str, ...] = (), timeout: int = 240) -> str:
         self.send_line(args)
@@ -1850,31 +1995,120 @@ class SpdSession:
         self.cmd(["path", str(new_dir)], "save dir is", timeout=30)
         self.work_dir = new_dir
 
-    def read_part(self, part: str, size: int, fname: str) -> bytes:
+    def _run_read_part_cmd(self, part: str, offset: int, size: int, fname: str, *, timeout: int) -> int | None:
+        """Run one fenced ``read_part`` and return the ``chsize bsp image`` length spd_dump trimmed ``fname`` to (if any)."""
+        args: list[object] = ["read_part", part, str(offset), size, fname]
+        ok = f"Read Part Done: {part}+"
+        seen: list[str] = []
+        if part == "userdata":
+            # Upstream spd_dump v251 ignores skip_confirm 1 on userdata reads and blocks on check_confirm("read userdata"),
+            # whose prompt has no trailing newline and which reads a raw 'y' char via scanf("%c") (never quoted '"y"').
+            self.send_line(args)
+            assert self.proc.stdin is not None
+            self.proc.stdin.write("y\n")
+            self.proc.stdin.flush()
+            self.expect_any((ok,), timeout=timeout)
+        else:
+            self.cmd(args, ok, timeout=timeout)
+        # chsize_bsp_image() runs after READ_END's ACK, so its line lands in one of these two buffers.
+        seen += self.expect_any(("recv: type = 0x80",), timeout=30)[1]
+        # Fence every read with 'path': spd_dump only answers it after the post-0x80 chsize_bsp_image() rewrite
+        # (fopen "wb" + trimmed write) has closed fname, so Python never reads or unlinks a half-rewritten file.
+        self.send_line(["path", str(self.work_dir)])
+        seen += self.expect_any(("save dir is",), timeout=30)[1]
+        chsize_len: int | None = None
+        for ln in seen:
+            m = _CHSIZE_BSP_RE.search(ln)
+            if m:
+                chsize_len = int(m.group(1), 16)
+        return chsize_len
+
+    def _wait_file_size(self, p: Path, want: int, what: str) -> None:
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                if p.stat().st_size == want:
+                    return
+            except (FileNotFoundError, PermissionError):
+                pass
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"Readback incomplete for {what} (expected {want} B)")
+            time.sleep(0.05)
+
+    def _read_part_into(self, part: str, offset: int, size: int, fname: str, *, timeout: int, allow_bsp_tail: bool = True) -> Path:
+        """Read exactly ``size`` bytes at ``offset`` into ``work_dir/fname``, undoing spd_dump's BSP chsize trim.
+
+        spd_dump v251 truncates sml/trustos/uboot/teecfg reads to the signed-image length it parses from the
+        header (``chsize bsp image: 0x...``). The bytes past that length are re-read from a page-aligned offset
+        strictly below the trim point, the overlapping bytes are cross-checked, and the remainder is appended.
+        """
+        if size <= 0 or offset < 0:
+            raise ValueError(f"Invalid read_part range for {part}: offset={offset} size={size}")
         p = self.work_dir / fname
-        p.unlink(missing_ok=True)
-        self.cmd(["read_part", part, "0", size, fname], f"Read Part Done: {part}+", timeout=300)
-        self.expect_any(("recv: type = 0x80",), timeout=30)
+        self.safe_unlink(fname)
+        chsize_len = self._run_read_part_cmd(part, offset, size, fname, timeout=timeout)
+        trimmed = chsize_len if (chsize_len is not None and chsize_len < size) else None
+        self._wait_file_size(p, size if trimmed is None else trimmed, f"{part} (+{offset})")
+        if trimmed is None:
+            return p
+        if not allow_bsp_tail:
+            raise RuntimeError(f"spd_dump trimmed the {part} tail read at +{offset} to {trimmed} B (expected {size} B)")
+        rel = bsp_tail_reread_offset(trimmed)
+        tail_fname = f".{fname}.tail"
+        try:
+            tail_p = self._read_part_into(
+                part, offset + rel, size - rel, tail_fname, timeout=timeout, allow_bsp_tail=False
+            )
+            overlap = trimmed - rel
+            with p.open("r+b") as head_fh, tail_p.open("rb") as tail_fh:
+                head_fh.seek(rel)
+                if head_fh.read(overlap) != tail_fh.read(overlap):
+                    raise RuntimeError(f"BSP tail readback overlap mismatch on {part} at +0x{offset + rel:x}")
+                head_fh.seek(trimmed)
+                shutil.copyfileobj(tail_fh, head_fh, 1 << 20)
+        finally:
+            self.safe_unlink(tail_fname)
+        self._wait_file_size(p, size, f"{part} (+{offset}, BSP tail restored)")
+        return p
+
+    def read_part(self, part: str, size: int, fname: str) -> bytes:
+        p = self._read_part_into(part, 0, size, fname, timeout=300)
         deadline = time.monotonic() + 10.0
         while True:
             try:
                 data = p.read_bytes()
-                if len(data) == size:
-                    return data
+                break
             except PermissionError:
-                pass
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"Readback incomplete for {part} ({size} B)")
-            time.sleep(0.05)
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        if len(data) != size:
+            raise RuntimeError(f"Readback incomplete for {part} ({len(data)} B != {size} B)")
+        return data
+
+    def read_part_to_file(
+        self,
+        part: str,
+        size: int,
+        dest_path: Path,
+        offset: int = 0,
+        timeout: int = 900,
+    ) -> Path:
+        """Read ``size`` bytes at ``offset`` of a partition straight to ``dest_path`` (never buffered in Python RAM)."""
+        if size <= 0 or offset < 0:
+            raise ValueError(f"Invalid read_part_to_file range for {part}: offset={offset} size={size}")
+        fname = f".{part}_{offset}_{size}.rtf.bin"
+        p = self._read_part_into(part, offset, size, fname, timeout=timeout)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.unlink(missing_ok=True)
+        try:
+            os.replace(p, dest_path)
+        except OSError:
+            shutil.move(str(p), str(dest_path))
+        return dest_path
 
     def safe_unlink(self, fname: str) -> None:
-        p = self.work_dir / fname
-        for _ in range(40):
-            try:
-                p.unlink(missing_ok=True)
-                return
-            except PermissionError:
-                time.sleep(0.05)
+        unlink_retrying(self.work_dir / fname)
 
     def table(self, fname: str) -> list[tuple[str, int]]:
         p = self.work_dir / fname
@@ -1893,6 +2127,7 @@ class SpdSession:
 
     def close(self, reboot: bool = True) -> None:
         self._reset_written = False
+        self._closed = True
         try:
             if self.proc.poll() is None:
                 if reboot and self.proc.stdin:
@@ -2060,7 +2295,8 @@ def run_brom_backup_session(
         sess.send_line(["r", "all"])
         sess.cmd(["path", str(flash_run_dir)], "save dir is", timeout=wait_sec + 900)
         sess.work_dir = flash_run_dir
-        rep = verify_backup_dir(output_dir, require_complete_table=True)
+        # The session is held for the follow-up flash: keep FDL2 alive through the multi-GiB hashing.
+        rep = verify_backup_dir(output_dir, require_complete_table=True, heartbeat_fn=session_heartbeat(sess))
         rep["spd_launch"] = sess.launch_meta
         rep["device_rebooted"] = reboot_info is not None
         rep["reboot_trigger"] = reboot_info

@@ -1,9 +1,12 @@
 """Shared binary parsers, constants, profiles, and safety guardrails."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import json
 import lzma
+import math
 import os
 import platform
 import re
@@ -177,6 +180,173 @@ SUPPORTED_BOARD_VARIANTS = {
 
 # Truly immutable factory partitions across OS reboots (NEVER runtime-mutable prodnv/miscdata) hashed in-memory to bind one device.
 IDENTITY_PARTITIONS: tuple[str, ...] = ("ztecfg", "persist")
+
+# ZTE U-Boot and Android update these 32-byte runtime setting value slots inside ztecfg across GPT resizes,
+# SIM/eSIM switches, and /data factory resets; all 7 per-unit factory identity records
+# (eUICC ICCID/IMSI, USB MAC, digital labels) remain immutable and unmasked.
+ZTECFG_RECORD_SIZE = 0x80
+ZTECFG_RECORD_HEAD = b"this-is-cfg-head\x00"
+ZTECFG_RECORD_SIG = b"cfg-signature-is-here\x00"
+ZTECFG_VOLATILE_KEYS: tuple[bytes, ...] = (
+    b"persist.sys.locale\x00",
+    b"zte.emodemenu.lock\x00",
+    b"vendor.system_firmware_size\x00",
+    b"zte.poweroff.timezone\x00",
+    b"zte.sim.switch\x00",
+)
+
+
+# Upper bounds so a tampered/buggy plan can never mask away the per-unit identity it is meant to prove.
+ZTECFG_MAX_MASK_RANGES = 16
+
+
+def find_ztecfg_volatile_masks(raw: bytes) -> list[dict[str, int]]:
+    """Locate the mutable OS/U-Boot value slots inside a ztecfg partition image.
+
+    Every record carrying a volatile key gets its 32-byte value slot (+0x60) masked. If the image lacks some
+    volatile keys (older firmware), as many completely blank (all 0x00 / all 0xFF) record slots directly after the
+    last record are masked whole, so a key U-Boot/Android appends later does not break identity verification.
+    Masking bytes that were blank at backup time removes no identity information.
+    """
+    rs = ZTECFG_RECORD_SIZE
+    masks: list[dict[str, int]] = []
+    present: set[bytes] = set()
+    table_end: int | None = None
+    pos = raw.find(ZTECFG_RECORD_HEAD)
+    while pos != -1:
+        if pos % rs == 0 and pos + rs <= len(raw) and raw[pos + 0x40 : pos + 0x40 + len(ZTECFG_RECORD_SIG)] == ZTECFG_RECORD_SIG:
+            table_end = pos + rs
+            key = next((k for k in ZTECFG_VOLATILE_KEYS if raw[pos + 0x20 : pos + 0x20 + len(k)] == k), None)
+            if key is not None:
+                masks.append({"offset": pos + 0x60, "length": 0x20})
+                present.add(key)
+        pos = raw.find(ZTECFG_RECORD_HEAD, pos + 1)
+    missing = len(ZTECFG_VOLATILE_KEYS) - len(present)
+    off = table_end
+    while missing > 0 and off is not None and off + rs <= len(raw):
+        slot = raw[off : off + rs]
+        if slot[:1] not in (b"\x00", b"\xff") or slot.count(slot[:1]) != rs:
+            break
+        masks.append({"offset": off, "length": rs})
+        off += rs
+        missing -= 1
+    return masks
+
+
+def find_ztecfg_volatile_mask(raw: bytes) -> dict[str, int] | list[dict[str, int]] | None:
+    """Locate volatile value slot(s) in ztecfg; returns single dict (1 slot), list[dict] (>=2 slots), or None."""
+    masks = find_ztecfg_volatile_masks(raw)
+    if not masks:
+        return None
+    return masks[0] if len(masks) == 1 else masks
+
+
+def _normalize_volatile_masks(
+    volatile_mask: dict[str, int] | list[dict[str, int]] | tuple[dict[str, int], ...] | None,
+    *,
+    size: int,
+    part_name: str = "partition",
+) -> list[tuple[int, int]]:
+    if volatile_mask is None:
+        return []
+    items: list[Any]
+    if isinstance(volatile_mask, dict):
+        items = [volatile_mask]
+    elif isinstance(volatile_mask, (list, tuple)):
+        if not volatile_mask:
+            raise ValueError(f"Empty volatile_mask list for {part_name}")
+        items = list(volatile_mask)
+    else:
+        raise ValueError(f"Invalid volatile_mask for {part_name}: {volatile_mask!r}")
+    if len(items) > ZTECFG_MAX_MASK_RANGES:
+        raise ValueError(f"Too many volatile_mask ranges for {part_name}: {len(items)} > {ZTECFG_MAX_MASK_RANGES}")
+    ranges: list[tuple[int, int]] = []
+    for item in items:
+        if not isinstance(item, dict) or "offset" not in item or "length" not in item:
+            raise ValueError(f"Invalid volatile_mask entry for {part_name}: {item!r}")
+        if any(isinstance(item[k], bool) or not isinstance(item[k], int) for k in ("offset", "length")):
+            raise ValueError(f"Non-integer volatile_mask entry for {part_name}: {item!r}")
+        off = int(item["offset"])
+        length = int(item["length"])
+        if length > ZTECFG_RECORD_SIZE:
+            raise ValueError(f"Oversized volatile_mask range for {part_name}: length={length} > {ZTECFG_RECORD_SIZE}")
+        if off < 0 or length <= 0 or off + length > size:
+            raise ValueError(
+                f"Out-of-bounds volatile_mask for {part_name} (size={size}): offset={off} length={length}"
+            )
+        ranges.append((off, length))
+    ranges.sort(key=lambda r: r[0])
+    prev_end = -1
+    for off, length in ranges:
+        if off < prev_end:
+            raise ValueError(f"Overlapping volatile_mask ranges for {part_name}: {ranges!r}")
+        prev_end = off + length
+    return ranges
+
+
+def hash_identity_partition_bytes(
+    part_name: str,
+    raw: bytes,
+    *,
+    volatile_mask: dict[str, int] | list[dict[str, int]] | None = None,
+    auto_detect: bool = False,
+) -> tuple[str, dict[str, int] | list[dict[str, int]] | None]:
+    """Compute SHA-256 of an identity partition, zeroing bounded volatile U-Boot/OS setting value slots."""
+    mask = volatile_mask
+    if mask is None and auto_detect and part_name == "ztecfg":
+        mask = find_ztecfg_volatile_mask(raw)
+    if mask is None:
+        return sha256_bytes(raw), None
+    ranges = _normalize_volatile_masks(mask, size=len(raw), part_name=part_name)
+    buf = bytearray(raw)
+    for off, length in ranges:
+        buf[off : off + length] = b"\x00" * length
+    norm_dicts = [{"offset": off, "length": length} for off, length in ranges]
+    normalized_mask: dict[str, int] | list[dict[str, int]] = norm_dicts[0] if len(norm_dicts) == 1 else norm_dicts
+    return sha256_bytes(bytes(buf)), normalized_mask
+
+
+def shell_hash_identity_partition_cmd(
+    dev: str,
+    size: int,
+    volatile_mask: dict[str, int] | list[dict[str, int]] | None = None,
+) -> str:
+    """Build a POSIX/BusyBox/Toybox command to SHA-256 hash a device partition with optional zero-masking."""
+    if size <= 0:
+        raise ValueError(f"Invalid identity partition size: {size}")
+    ranges = _normalize_volatile_masks(volatile_mask, size=size, part_name=dev)
+    if not ranges:
+        return f"head -c {size} {dev} | sha256sum | cut -d' ' -f1"
+    cmds: list[str] = []
+
+    def _emit_copy(start: int, end: int) -> None:
+        cur = start
+        if cur >= end:
+            return
+        if end - cur >= 4096:
+            to_4k = (4096 - (cur % 4096)) % 4096
+            if to_4k and cur + to_4k <= end:
+                bs = math.gcd(to_4k, 4096)
+                cmds.append(f"dd bs={bs} count={to_4k // bs} 2>/dev/null")
+                cur += to_4k
+            pages = (end - cur) // 4096
+            if pages > 0:
+                cmds.append(f"dd bs=4096 count={pages} 2>/dev/null")
+                cur += pages * 4096
+        tail = end - cur
+        if tail > 0:
+            bs = math.gcd(tail, 4096)
+            cmds.append(f"dd bs={bs} count={tail // bs} 2>/dev/null")
+
+    pos = 0
+    for off, length in ranges:
+        _emit_copy(pos, off)
+        m_bs = math.gcd(length, 4096)
+        cmds.append(f"dd bs={m_bs} count={length // m_bs} >/dev/null 2>&1")
+        cmds.append(f"dd bs={m_bs} count={length // m_bs} </dev/zero 2>/dev/null")
+        pos = off + length
+    _emit_copy(pos, size)
+    return "{ " + "; ".join(cmds) + f"; }} <{dev} | sha256sum | cut -d' ' -f1"
 
 def allowed_brom_ops_for_slots(
     profile_id: str,
@@ -360,7 +530,11 @@ def build_backup_identity_record(
             continue
         raw = p.read_bytes()
         if raw and any(raw):
-            part_records[pname] = {"size_bytes": len(raw), "sha256": sha256_bytes(raw)}
+            digest, vmask = hash_identity_partition_bytes(pname, raw, auto_detect=True)
+            rec: dict[str, Any] = {"size_bytes": len(raw), "sha256": digest}
+            if vmask is not None:
+                rec["volatile_mask"] = vmask
+            part_records[pname] = rec
 
     unit_id = compute_unit_identity_digest(part_records)
     xml_path = backup_dir / "partition_list.xml"
@@ -529,6 +703,49 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# FDL2 idle keepalive: an open SPRD4:AutoD FDL2 session times out and the unit cold-reboots after ~15-20 s with no
+# host USB command (pass8 2026-12-05: 22 s of offline hashing between the last read_part and before.xml dropped the
+# link). Long offline phases that run while a session is held pulse an ambient, same-thread heartbeat. Hash loops call
+# pulse_heartbeat() per chunk; it is a no-op unless a caller opened heartbeat_scope(fn). No threads, no device writes.
+# ----------------------------------------------------------------------------------------------------------------------
+_USB_HEARTBEAT: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
+    "f50pro_usb_heartbeat", default=None
+)
+
+
+@contextlib.contextmanager
+def heartbeat_scope(fn: Callable[[], None] | None):
+    """Install ``fn`` as the ambient heartbeat for this thread/context; ``None`` keeps any outer heartbeat."""
+    if fn is None:
+        yield
+        return
+    token = _USB_HEARTBEAT.set(fn)
+    try:
+        yield
+    finally:
+        _USB_HEARTBEAT.reset(token)
+
+
+def pulse_heartbeat() -> None:
+    """Invoke the ambient heartbeat (if any). The heartbeat itself throttles; exceptions propagate (dead link)."""
+    fn = _USB_HEARTBEAT.get()
+    if fn is not None:
+        fn()
+
+
+def session_heartbeat(sess: Any, min_interval_sec: float = 4.0) -> Callable[[], None] | None:
+    """Heartbeat callable bound to ``sess.keepalive_ping``; ``None`` for no session or mocks lacking the method."""
+    ping = getattr(sess, "keepalive_ping", None) if sess is not None else None
+    if not callable(ping):
+        return None
+
+    def _hb() -> None:
+        ping(min_interval_sec)
+
+    return _hb
+
+
 def scan_file_digest_and_zero(
     path: Path,
     *,
@@ -547,6 +764,7 @@ def scan_file_digest_and_zero(
     with path.open("rb") as fh:
         while remaining is None or remaining > 0:
             to_read = chunk_size if remaining is None else min(chunk_size, remaining)
+            pulse_heartbeat()
             chunk = fh.read(to_read)
             if not chunk:
                 break

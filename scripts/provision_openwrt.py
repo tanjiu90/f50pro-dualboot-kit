@@ -45,6 +45,7 @@ from common import (
     resolve_auth_context,
     sha256_bytes,
     sha256_file,
+    shell_hash_identity_partition_cmd,
     win_no_window_kwargs,
     windows_system_exe,
     write_json,
@@ -2044,7 +2045,7 @@ def verify_target_identity_with_runner(
             raise ValueError(f"Unsafe identity partition name: {pname!r}")
         sz = int(spec["size_bytes"])
         dev = f"/dev/block/by-name/{pname}"
-        sha_out = str(exec_cmd(f"head -c {sz} {dev} | sha256sum | cut -d' ' -f1") or "")
+        sha_out = str(exec_cmd(shell_hash_identity_partition_cmd(dev, sz, spec.get("volatile_mask"))) or "")
         digest = _extract_hex64(sha_out)
         if not digest or digest != str(spec["sha256"]).lower():
             raise RuntimeError(

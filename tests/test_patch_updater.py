@@ -2525,6 +2525,34 @@ def shlex_quote(s: str) -> str:
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
+@pytest.fixture
+def _isolate_import_state(tmp_path: Path):
+    """Snapshot and exactly restore sys.path / sys.modules / sys.meta_path so bundled-root copies in tmp_path cannot leak into later tests."""
+    saved_path = list(sys.path)
+    saved_meta_path = list(sys.meta_path)
+    saved_modules = dict(sys.modules)
+    tmp_prefix = os.path.normcase(os.path.abspath(str(tmp_path))) + os.sep
+
+    def _loaded_from_tmp(mod: object) -> bool:
+        spec = getattr(mod, "__spec__", None)
+        locs = [getattr(mod, "__file__", None), getattr(spec, "origin", None), *list(getattr(mod, "__path__", None) or [])]
+        return any(isinstance(p, str) and os.path.normcase(os.path.abspath(p)).startswith(tmp_prefix) for p in locs)
+
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        sys.meta_path[:] = saved_meta_path
+        # Only evict modules first imported from tmp_path copies; evicting unrelated third-party submodules (e.g. cryptography) breaks class identity.
+        for name in [k for k, m in list(sys.modules.items()) if k not in saved_modules and _loaded_from_tmp(m)]:
+            del sys.modules[name]
+        for name, mod in saved_modules.items():
+            if sys.modules.get(name) is not mod:
+                sys.modules[name] = mod
+        importlib.invalidate_caches()
+
+
+@pytest.mark.usefixtures("_isolate_import_state")
 def test_pass8_remediations(tmp_path: Path, capsys) -> None:
     """Verify Pass 8 security & spec fixes across host-tools spool/ADB, frozen RAM lex binding, ENOSPC rollback, OpenWrt optional-pack removal, WSL enablement rollback, process-tree timeout, and rescue redirections/heredocs."""
     import ctypes

@@ -1661,6 +1661,23 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "导出脱敏诊断报告",
         }
 
+    if "live misc+2048 bcab changed" in low:
+        return {
+            "code": "STALE_PLAN_BCAB_CHANGED",
+            "title": "安全拦截：备份后设备启动控制块（misc+2048）已变化，旧计划已过期",
+            "cause": (
+                "备份完成后设备又重启过，misc+2048 启动控制块（当前槽位/优先级/剩余尝试次数/启动成功标记）"
+                "与备份时不一致，且不属于可自动放行的良性变化。工具在写入任何分区之前就已拒绝，设备 0 写入、完全安全。"
+            ),
+            "steps": [
+                "请回到「③ 备份、预览与一键刷机 → 步骤 A」，切换一个新的工作目录，重新只读备份原厂分区。",
+                "备份完成后重新生成「步骤 B」干跑预览，确认无误后再点「步骤 C」正式刷入。",
+                "不要复用旧目录里的 flash_plan.json；期间尽量不要再让设备重启。",
+            ],
+            "fix_action": "new_workdir",
+            "fix_label": "切换新目录并重新备份",
+        }
+
     if "super dynamic partition" in low and ("empty" in low or "0 b" in low or "super_bootable_slots" in low):
         return {
             "code": "SUPER_SLOT_EMPTY",

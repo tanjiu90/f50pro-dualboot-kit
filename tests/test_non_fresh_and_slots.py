@@ -519,7 +519,10 @@ def test_populated_l_agdsp_auto_zeroed_on_reverse_and_ota_slots(
 
     def _mock_cmd(args: list[object], _ok: str, **_kw: object) -> str:
         if args[0] in ("w", "w_force"):
+            assert any(Path(str(args[2])).read_bytes()), "all-zero images must be zeroed with 'e', never 'w'"
             staged_files[str(args[1])] = Path(str(args[2])).read_bytes()
+        elif args[0] == "e":
+            staged_files[str(args[1])] = b"\x00" * mib
         elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
             staged = Path(str(args[3])).read_bytes()
             live_misc[MISC_BC_OFFSET : MISC_BC_OFFSET + 32] = staged
@@ -538,6 +541,7 @@ def test_populated_l_agdsp_auto_zeroed_on_reverse_and_ota_slots(
         res1 = execute_flash(out_rev / "flash_plan.json", tools_dir=tools_rev, execute=True)
     assert res1["status"] == "FLASH_AND_READBACK_VERIFIED"
     assert staged_files["l_agdsp_a"] == b"\x00" * mib
+    assert res1["results"]["l_agdsp_a"]["method"] == "e"
 
     # Second mocked execute_flash (resume/re-flash when live l_agdsp_a is already all-zero) skips write
     staged_files2: dict[str, bytes] = {}
@@ -553,7 +557,7 @@ def test_populated_l_agdsp_auto_zeroed_on_reverse_and_ota_slots(
         return (bdir_rev / part).read_bytes()[:sz]
 
     def _mock_cmd2(args: list[object], _ok: str, **_kw: object) -> str:
-        if args[0] in ("w", "w_force"):
+        if args[0] in ("w", "w_force", "e"):
             staged_files2[str(args[1])] = Path(str(args[2])).read_bytes()
         elif args[:3] == ["wof", "misc", MISC_BC_OFFSET]:
             staged = Path(str(args[3])).read_bytes()

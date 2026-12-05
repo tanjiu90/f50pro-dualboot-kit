@@ -1746,7 +1746,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             diag_btn_row.pack(fill="x")
             self.diag_fix_btn = ttk.Button(diag_btn_row, text="一键自动修复", style="Primary.TButton", command=self._run_diag_fix)
             self.diag_fix_btn.pack(side="left", padx=(0, 8))
-            ttk.Button(diag_btn_row, text="导出脱敏诊断报告", style="Action.TButton", command=self._action_export_diag).pack(side="left", padx=(0, 8))
+            self.diag_export_btn = ttk.Button(diag_btn_row, text="导出脱敏诊断报告", style="Action.TButton", command=self._action_export_diag)
+            self.diag_export_btn.pack(side="left", padx=(0, 8))
             ttk.Button(diag_btn_row, text="关闭提示", command=self._hide_diag_banner).pack(side="right")
 
             # --- Main Notebook (4 Scrollable Guided Tabs) ---
@@ -2399,7 +2400,14 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.diag_title_lbl.configure(text=f"自动排查诊断：{diag['title']}")
             steps_txt = "\n".join(f"  {i}. {s}" for i, s in enumerate(diag.get("steps") or [], 1))
             self.diag_body_lbl.configure(text=f"原因：{diag['cause']}\n建议操作：\n{steps_txt}")
-            self.diag_fix_btn.configure(text=diag.get("fix_label") or "一键修复")
+            # The banner always has a fixed [导出脱敏诊断报告] button: hide the fix button when it would duplicate it.
+            fix_action = diag.get("fix_action")
+            fix_label = (diag.get("fix_label") or "").strip()
+            if fix_action in ("export_diag", "export_report", None) or fix_label == "导出脱敏诊断报告":
+                self.diag_fix_btn.pack_forget()
+            else:
+                self.diag_fix_btn.configure(text=diag.get("fix_label") or "一键修复")
+                self.diag_fix_btn.pack(side="left", padx=(0, 8), before=self.diag_export_btn)
             self.diag_frame.pack_forget()
             self.diag_frame.pack(side="bottom", fill="x", padx=12, pady=(4, 2), before=self.nb)
 

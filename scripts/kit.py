@@ -21,10 +21,12 @@ from common import (
     REPO_ROOT,
     AuthContext,
     detect_host_platform,
+    heartbeat_scope,
     read_json,
     read_verified_json,
     resolve_auth_context,
     resolve_tool,
+    session_heartbeat,
     write_json,
 )
 from fetch_assets import (
@@ -566,15 +568,17 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
         steps["device_mutations"].extend(backup_rep.get("device_mutations", []))
         entered_flash = False
         try:
-            steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
-            plan = build_profile(
-                backup_dir=backup_dir,
-                profile_id=args.profile,
-                out_dir=out_dir,
-                tools_dir=tools_dir,
-                adb_pubkey_path=args.adb_pubkey,
-                usb_mode=args.usb_mode,
-            )
+            # The FDL2 session stays open across this offline inspect + build: pulse its throttled keepalive.
+            with heartbeat_scope(session_heartbeat(brom_sess)):
+                steps["inspect"] = inspect_backup_dir(backup_dir, out_dir / "hardware_facts.json")
+                plan = build_profile(
+                    backup_dir=backup_dir,
+                    profile_id=args.profile,
+                    out_dir=out_dir,
+                    tools_dir=tools_dir,
+                    adb_pubkey_path=args.adb_pubkey,
+                    usb_mode=args.usb_mode,
+                )
             steps["build"] = {
                 "profile": plan["profile"],
                 "total_brom_write_bytes": plan["total_brom_write_bytes"],

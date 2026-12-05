@@ -29,7 +29,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from brom_backup import CORE_PARTITIONS, open_sprd4_session, trigger_zte_webui_reboot
+from brom_backup import CORE_PARTITIONS, open_sprd4_session, trigger_zte_webui_reboot, unlink_retrying
 from common import (
     BOOT_MAGIC,
     DEFAULT_TOOLS_DIR,
@@ -999,7 +999,7 @@ def _rescue_execute_phase(
                     if bytes(after_misc) != expected_after:
                         raise RuntimeError("Rescue readback safety check failed on misc+2048; aborting without reboot.")
                 finally:
-                    staged.unlink(missing_ok=True)
+                    unlink_retrying(staged)
                 method = "wof_32b_verified"
             failed_stage = "completed"
         except Exception as exc:
