@@ -23,9 +23,9 @@ from common import (
     parse_boot_control,
     parse_newc_cpio,
 )
-from conftest import make_synthetic_boot_v4, make_synthetic_vendor_boot_v4
+from conftest import make_synthetic_boot_v4, make_synthetic_misc, make_synthetic_vendor_boot_v4
 from flash_images import _is_expected_openwrt_boot_log_drift, execute_flash, execute_rollback_a, validate_plan_safety
-from inspect_backup import inspect_backup_dir
+from inspect_backup import inspect_backup_dir, inspect_super_slots
 
 
 def _rehash_backup(bdir: Path) -> None:
@@ -2548,3 +2548,156 @@ def test_v1210_rollback_a_recognizes_android_trial_preimage(synthetic_env: dict[
                 with pytest.raises(RuntimeError, match="Unexpected live misc\\+2048 BCAB state"):
                     execute_rollback_a(out / "flash_plan.json", tools_dir=synthetic_env["tools_dir"], execute=True)
                 assert "misc" not in written
+
+
+def _make_per_slot_liblp_super(
+    slot_tables: dict[int, dict[str, tuple[int, int]]],
+    *,
+    total_size: int = 1 << 20,
+    metadata_slot_count: int = 3,
+    metadata_max_size: int = 65536,
+) -> bytes:
+    """Build a checksum-verified liblp v10.2 super image with distinct per-slot primary + backup metadata tables."""
+    buf = bytearray(total_size)
+    geo = bytearray(52)
+    struct.pack_into("<II", geo, 0, 0x616C4467, 52)
+    struct.pack_into("<III", geo, 40, metadata_max_size, metadata_slot_count, 4096)
+    geo[8:40] = hashlib.sha256(bytes(geo)).digest()
+    for g_off in (4096, 8192):
+        buf[g_off : g_off + 52] = geo
+
+    for slot_idx, specs in slot_tables.items():
+        part_tbl = b""
+        ext_tbl = b""
+        n_ext = 0
+        for name, (nbytes, start_sector) in specs.items():
+            cnt = 1 if nbytes > 0 else 0
+            part_tbl += name.encode("ascii").ljust(36, b"\x00") + struct.pack("<IIII", 0, n_ext, cnt, 0)
+            if cnt:
+                ext_tbl += struct.pack("<QIQI", nbytes // 512, 0, start_sector, 0)
+                n_ext += 1
+        tables = part_tbl + ext_tbl
+        header_size = 256
+        hdr = bytearray(header_size)
+        struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 2, header_size)
+        struct.pack_into("<I", hdr, 44, len(tables))
+        hdr[48:80] = hashlib.sha256(tables).digest()
+        struct.pack_into("<III", hdr, 80, 0, len(specs), 52)
+        struct.pack_into("<III", hdr, 92, len(part_tbl), n_ext, 24)
+        struct.pack_into("<I", hdr, 128, 1)
+        hdr[12:44] = hashlib.sha256(bytes(hdr)).digest()
+        blob = bytes(hdr) + tables
+        for copy_idx in (slot_idx, metadata_slot_count + slot_idx):
+            off = 12288 + copy_idx * metadata_max_size
+            buf[off : off + len(blob)] = blob
+    return bytes(buf)
+
+
+def test_v1210_inspect_super_slots_per_slot_metadata_backup_and_overlap(
+    synthetic_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """inspect_super_slots reads slot 0 -> _a and slot 1 -> _b with backup fallback and overlap checks."""
+    mib = 1 << 20
+    sp = tmp_path / "super_vab"
+
+    # 1. Post-OTA _b Virtual A/B: slot 0 holds stale _a @ sector 2048; slot 1 holds live _b @ sector 2048.
+    ota_b_bytes = _make_per_slot_liblp_super(
+        {
+            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 2048), "vendor_b": (4 * mib, 18432)},
+        }
+    )
+    sp.write_bytes(ota_b_bytes)
+    r_ota = inspect_super_slots(sp)
+    assert r_ota["lp_parsed"] is True
+    assert r_ota["slots"]["b"]["bootable"] is True
+    assert r_ota["slots"]["b"]["system_bytes"] == 8 * mib and r_ota["slots"]["b"]["vendor_bytes"] == 4 * mib
+    assert r_ota["slots_overlap"] is True
+    assert r_ota["metadata_slot_sources"] == {"a": "primary:0", "b": "primary:1"}
+
+    # Active _b backup with valid MU3356 images in both slots must build for _b (no false SUPER_SLOT_EMPTY) and refuse _a.
+    bdir = tmp_path / "ota_b_backup"
+    shutil.copytree(synthetic_env["backup_dir"], bdir)
+    for base in ("boot", "vendor_boot", "init_boot", "trustos"):
+        (bdir / f"{base}_b").write_bytes((bdir / f"{base}_a").read_bytes())
+    (bdir / "misc").write_bytes(make_synthetic_misc("_b", total_size=mib))
+    (bdir / "super").write_bytes(ota_b_bytes)
+    _rehash_backup(bdir)
+
+    facts = inspect_backup_dir(bdir)
+    assert facts["android_slot"] == "b"
+    assert facts["non_fresh_state"]["android_super_slot_empty"] is False
+    plan_b = build_profile(
+        backup_dir=bdir,
+        profile_id="2-dual-stock-openwrt",
+        out_dir=tmp_path / "out_ota_b_ok",
+        tools_dir=synthetic_env["tools_dir"],
+    )
+    assert plan_b["android_slot"] == "b"
+    assert (tmp_path / "out_ota_b_ok" / "flash_plan.json").is_file()
+    with pytest.raises(ValueError, match="Refusing to override android_slot"):
+        build_profile(
+            backup_dir=bdir,
+            profile_id="2-dual-stock-openwrt",
+            out_dir=tmp_path / "out_ota_b_refuse_a",
+            tools_dir=synthetic_env["tools_dir"],
+            android_slot="a",
+        )
+
+    # 2. Primary slot 1 checksum corrupt -> falls back to backup slot 1.
+    bad_p1 = bytearray(ota_b_bytes)
+    bad_p1[12288 + 65536 + 300] ^= 0xFF
+    sp.write_bytes(bytes(bad_p1))
+    r_bak1 = inspect_super_slots(sp)
+    assert r_bak1["metadata_slot_sources"] == {"a": "primary:0", "b": "backup:1"}
+    assert r_bak1["slots"]["b"]["bootable"] is True
+
+    # 3. Both primary and backup slot 1 corrupt (non-zero) -> _b is unbootable, never falls back to slot 0.
+    bad_both1 = bytearray(bad_p1)
+    bad_both1[12288 + 4 * 65536 + 300] ^= 0xFF
+    sp.write_bytes(bytes(bad_both1))
+    r_bad1 = inspect_super_slots(sp)
+    assert r_bad1["slots"]["a"]["bootable"] is True and r_bad1["slots"]["b"]["bootable"] is False
+    assert r_bad1["metadata_slot_sources"] == {"a": "primary:0", "b": "none"}
+    assert r_bad1["bootable_slots"] == ["a"]
+
+    # 4. Primary geometry checksum corrupt @ 4096 -> falls back to backup geometry @ 8192 cleanly.
+    bad_geo0 = bytearray(ota_b_bytes)
+    bad_geo0[4096 + 44] ^= 0x07
+    sp.write_bytes(bytes(bad_geo0))
+    r_geo1 = inspect_super_slots(sp)
+    assert r_geo1["bootable_slots"] == ["a", "b"]
+    assert r_geo1["metadata_slot_sources"] == {"a": "primary:0", "b": "primary:1"}
+
+    # 5. Factory _a-only (both metadata slots hold _a and 0-byte _b) still blocks targeting _b.
+    factory_a_bytes = _make_per_slot_liblp_super(
+        {
+            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+        }
+    )
+    sp.write_bytes(factory_a_bytes)
+    r_fac = inspect_super_slots(sp)
+    assert r_fac["bootable_slots"] == ["a"] and r_fac["slots_overlap"] is False
+    (bdir / "super").write_bytes(factory_a_bytes)
+    _rehash_backup(bdir)
+    with pytest.raises(ValueError, match="super dynamic partition"):
+        build_profile(
+            backup_dir=bdir,
+            profile_id="2-dual-stock-openwrt",
+            out_dir=tmp_path / "out_fac_refuse_b",
+            tools_dir=synthetic_env["tools_dir"],
+        )
+
+    # 6. Disjoint dual-slot across slot 0 ([2048..)) and slot 1 ([65536..)) reports non-overlapping both slots.
+    disjoint_bytes = _make_per_slot_liblp_super(
+        {
+            0: {"system_a": (8 * mib, 2048), "vendor_a": (4 * mib, 18432), "system_b": (0, 0), "vendor_b": (0, 0)},
+            1: {"system_a": (0, 0), "vendor_a": (0, 0), "system_b": (8 * mib, 65536), "vendor_b": (4 * mib, 81920)},
+        }
+    )
+    (bdir / "super").write_bytes(disjoint_bytes)
+    _rehash_backup(bdir)
+    facts_disjoint = inspect_backup_dir(bdir)
+    assert facts_disjoint["super_slots"]["bootable_slots"] == ["a", "b"]
+    assert facts_disjoint["super_slots"]["slots_overlap"] is False

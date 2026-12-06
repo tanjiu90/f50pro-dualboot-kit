@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import struct
@@ -250,20 +251,125 @@ _file_has_nonzero_bytes = file_has_nonzero_bytes
 LP_GEOMETRY_MAGIC = 0x616C4467
 LP_HEADER_MAGIC = 0x414C5030
 LP_GEOMETRY_OFFSETS = (4096, 8192)
+LP_GEOMETRY_SIZE = 52
 LP_PRIMARY_METADATA_OFFSET = 12288
 LP_MIN_SUPER_BYTES = 16384
 LP_MAX_METADATA_BYTES = 16 << 20
 LP_PARTITION_ENTRY_SIZE = 52
 LP_EXTENT_ENTRY_SIZE = 24
 LP_TARGET_TYPE_LINEAR = 0
+_LP_ZERO_SHA256 = b"\x00" * 32
+
+
+def _lp_geometry_valid(raw_geo: bytes) -> tuple[int, int, int] | None:
+    if len(raw_geo) != LP_GEOMETRY_SIZE:
+        return None
+    magic, struct_size = struct.unpack_from("<II", raw_geo, 0)
+    if magic != LP_GEOMETRY_MAGIC or struct_size != LP_GEOMETRY_SIZE:
+        return None
+    if raw_geo[8:40] != _LP_ZERO_SHA256:
+        buf = bytearray(raw_geo)
+        buf[8:40] = _LP_ZERO_SHA256
+        if hashlib.sha256(bytes(buf)).digest() != raw_geo[8:40]:
+            return None
+    metadata_max_size, metadata_slot_count, logical_block_size = struct.unpack_from("<III", raw_geo, 40)
+    if not (128 <= metadata_max_size <= LP_MAX_METADATA_BYTES) or metadata_slot_count < 1 or logical_block_size == 0:
+        return None
+    return metadata_max_size, metadata_slot_count, logical_block_size
+
+
+def _read_lp_metadata_copy(fh: Any, file_size: int, offset: int, metadata_max_size: int) -> dict[str, Any] | None:
+    if offset < 0 or offset + metadata_max_size > file_size:
+        return None
+    fh.seek(offset)
+    meta = fh.read(metadata_max_size)
+    if len(meta) != metadata_max_size or struct.unpack_from("<I", meta, 0)[0] != LP_HEADER_MAGIC:
+        return None
+    header_size = struct.unpack_from("<I", meta, 8)[0]
+    tables_size = struct.unpack_from("<I", meta, 44)[0]
+    if header_size < 104 or header_size + tables_size > len(meta):
+        return None
+    if meta[12:44] != _LP_ZERO_SHA256:
+        hz = bytearray(meta[:header_size])
+        hz[12:44] = _LP_ZERO_SHA256
+        if hashlib.sha256(bytes(hz)).digest() != meta[12:44]:
+            return None
+    tables = meta[header_size : header_size + tables_size]
+    if meta[48:80] != _LP_ZERO_SHA256 and hashlib.sha256(tables).digest() != meta[48:80]:
+        return None
+    p_off, p_num, p_esz = struct.unpack_from("<III", meta, 80)
+    e_off, e_num, e_esz = struct.unpack_from("<III", meta, 92)
+    if p_esz < LP_PARTITION_ENTRY_SIZE or e_esz < LP_EXTENT_ENTRY_SIZE:
+        return None
+    if p_off + p_num * p_esz > len(tables) or e_off + e_num * e_esz > len(tables):
+        return None
+
+    extents: list[tuple[int, int, int, int]] = []
+    for i in range(e_num):
+        num_sectors, target_type, target_data, target_source = struct.unpack_from("<QIQI", tables, e_off + i * e_esz)
+        extents.append((num_sectors, target_type, target_data, target_source))
+
+    per_slot: dict[str, dict[str, int]] = {"a": {}, "b": {}}
+    spans: dict[str, list[tuple[int, int, int]]] = {"a": [], "b": []}
+    for i in range(p_num):
+        ent = p_off + i * p_esz
+        name = tables[ent : ent + 36].split(b"\x00", 1)[0].decode("ascii", "replace")
+        first_extent, num_extents = struct.unpack_from("<II", tables, ent + 40)
+        if first_extent + num_extents > e_num:
+            return None
+        if len(name) < 3 or name[-2:] not in ("_a", "_b"):
+            continue
+        slot = name[-1]
+        base = name[:-2]
+        nbytes = 0
+        for num_sectors, target_type, target_data, target_source in extents[first_extent : first_extent + num_extents]:
+            if target_type == LP_TARGET_TYPE_LINEAR and num_sectors > 0:
+                nbytes += num_sectors * 512
+                spans[slot].append((target_source, target_data, target_data + num_sectors))
+        per_slot[slot][base] = per_slot[slot].get(base, 0) + nbytes
+    return {"per_slot": per_slot, "spans": spans}
+
+
+def _is_region_all_zero(fh: Any, file_size: int, offset: int, size: int) -> bool:
+    if offset < 0 or offset + size > file_size:
+        return False
+    fh.seek(offset)
+    buf = fh.read(size)
+    return len(buf) == size and buf == b"\x00" * size
+
+
+def _spans_overlap(spans_a: list[tuple[int, int, int]], spans_b: list[tuple[int, int, int]]) -> bool:
+    if not spans_a or not spans_b:
+        return False
+    by_src_a: dict[int, list[tuple[int, int]]] = {}
+    by_src_b: dict[int, list[tuple[int, int]]] = {}
+    for src, start, end in spans_a:
+        by_src_a.setdefault(src, []).append((start, end))
+    for src, start, end in spans_b:
+        if src in by_src_a:
+            by_src_b.setdefault(src, []).append((start, end))
+    for src, raw_b in by_src_b.items():
+        list_a = sorted(by_src_a[src])
+        list_b = sorted(raw_b)
+        ia = ib = 0
+        while ia < len(list_a) and ib < len(list_b):
+            sa, ea = list_a[ia]
+            sb, eb = list_b[ib]
+            if sa < eb and sb < ea:
+                return True
+            if ea <= eb:
+                ia += 1
+            else:
+                ib += 1
+    return False
 
 
 def inspect_super_slots(super_path: Path) -> dict[str, Any]:
-    """Parse Android liblp super metadata (pure stdlib) and report per-slot system/vendor byte counts.
+    """Parse Android liblp super metadata per-slot (slot 0 -> _a, slot 1 -> _b, with backup fallback) and report bytes.
 
-    Factory units that never took an OTA only populate *_a; *_b logical partitions exist with num_extents=0.
-    Booting Android from such an empty slot fails to mount system/vendor and loops forever (endless USB bounce).
-    Missing, undersized, or non-liblp files degrade safely to lp_parsed=False.
+    Factory units that never took an OTA only populate *_a; post-OTA Virtual A/B units on _b populate *_b in
+    metadata slot 1 while metadata slot 0 retains the pre-OTA _a table. Missing, undersized, or non-liblp files
+    degrade safely to lp_parsed=False.
     """
     present = super_path.is_file()
     unparsed: dict[str, Any] = {"present": present, "lp_parsed": False, "slots": {}, "bootable_slots": []}
@@ -277,57 +383,68 @@ def inspect_super_slots(super_path: Path) -> dict[str, Any]:
             geo: tuple[int, int, int] | None = None
             for geo_off in LP_GEOMETRY_OFFSETS:
                 fh.seek(geo_off)
-                raw_geo = fh.read(52)
-                if len(raw_geo) == 52 and struct.unpack_from("<I", raw_geo, 0)[0] == LP_GEOMETRY_MAGIC:
-                    geo = struct.unpack_from("<III", raw_geo, 40)
+                geo = _lp_geometry_valid(fh.read(LP_GEOMETRY_SIZE))
+                if geo is not None:
                     break
             if geo is None:
                 return unparsed
-            metadata_max_size, metadata_slot_count, logical_block_size = geo
-            if not (128 <= metadata_max_size <= LP_MAX_METADATA_BYTES) or metadata_slot_count < 1 or logical_block_size == 0:
-                return unparsed
-            if LP_PRIMARY_METADATA_OFFSET + metadata_max_size > file_size:
-                return unparsed
-            fh.seek(LP_PRIMARY_METADATA_OFFSET)
-            meta = fh.read(metadata_max_size)
-        if len(meta) != metadata_max_size or struct.unpack_from("<I", meta, 0)[0] != LP_HEADER_MAGIC:
-            return unparsed
-        header_size = struct.unpack_from("<I", meta, 8)[0]
-        tables_size = struct.unpack_from("<I", meta, 44)[0]
-        if header_size < 104 or header_size + tables_size > len(meta):
-            return unparsed
-        tables = meta[header_size : header_size + tables_size]
-        p_off, p_num, p_esz = struct.unpack_from("<III", meta, 80)
-        e_off, e_num, e_esz = struct.unpack_from("<III", meta, 92)
-        if p_esz < LP_PARTITION_ENTRY_SIZE or e_esz < LP_EXTENT_ENTRY_SIZE:
-            return unparsed
-        if p_off + p_num * p_esz > len(tables) or e_off + e_num * e_esz > len(tables):
-            return unparsed
+            metadata_max_size, metadata_slot_count, _logical_block_size = geo
 
-        extent_bytes: list[int] = []
-        for i in range(e_num):
-            num_sectors, target_type = struct.unpack_from("<QI", tables, e_off + i * e_esz)
-            extent_bytes.append(num_sectors * 512 if target_type == LP_TARGET_TYPE_LINEAR else 0)
+            def _read_slot(slot_idx: int) -> tuple[dict[str, Any] | None, str]:
+                if slot_idx >= metadata_slot_count:
+                    return None, "none"
+                primary_off = LP_PRIMARY_METADATA_OFFSET + slot_idx * metadata_max_size
+                parsed = _read_lp_metadata_copy(fh, file_size, primary_off, metadata_max_size)
+                if parsed is not None:
+                    return parsed, f"primary:{slot_idx}"
+                backup_off = LP_PRIMARY_METADATA_OFFSET + (metadata_slot_count + slot_idx) * metadata_max_size
+                parsed_bak = _read_lp_metadata_copy(fh, file_size, backup_off, metadata_max_size)
+                if parsed_bak is not None:
+                    return parsed_bak, f"backup:{slot_idx}"
+                return None, "none"
 
-        per_slot: dict[str, dict[str, int]] = {"a": {}, "b": {}}
-        for i in range(p_num):
-            ent = p_off + i * p_esz
-            name = tables[ent : ent + 36].split(b"\x00", 1)[0].decode("ascii", "replace")
-            first_extent, num_extents = struct.unpack_from("<II", tables, ent + 40)
-            if first_extent + num_extents > e_num:
+            m0, src_a = _read_slot(0)
+            m1, src_b = _read_slot(1)
+            if m0 is None and m1 is None:
                 return unparsed
-            if len(name) < 3 or name[-2:] not in ("_a", "_b"):
-                continue
-            slot = name[-1]
-            per_slot[slot][name[:-2]] = per_slot[slot].get(name[:-2], 0) + sum(
-                extent_bytes[first_extent : first_extent + num_extents]
-            )
+
+            if m0 is not None:
+                parts_a = m0["per_slot"]["a"]
+                spans_a = m0["spans"]["a"]
+            else:
+                parts_a = {}
+                spans_a = []
+                src_a = "none"
+
+            if m1 is not None:
+                parts_b = m1["per_slot"]["b"]
+                spans_b = m1["spans"]["b"]
+            elif m0 is not None:
+                p1_off = LP_PRIMARY_METADATA_OFFSET + metadata_max_size
+                b1_off = LP_PRIMARY_METADATA_OFFSET + (metadata_slot_count + 1) * metadata_max_size
+                allow_fallback = metadata_slot_count == 1 or (
+                    _is_region_all_zero(fh, file_size, p1_off, metadata_max_size)
+                    and (b1_off + metadata_max_size > file_size or _is_region_all_zero(fh, file_size, b1_off, metadata_max_size))
+                )
+                if allow_fallback:
+                    parts_b = m0["per_slot"]["b"]
+                    spans_b = m0["spans"]["b"]
+                    src_b = "fallback:0"
+                else:
+                    parts_b = {}
+                    spans_b = []
+                    src_b = "none"
+            else:
+                parts_b = {}
+                spans_b = []
+                src_b = "none"
     except (OSError, struct.error):
         return unparsed
 
+    per_slot_resolved = {"a": parts_a, "b": parts_b}
     slots: dict[str, Any] = {}
     for slot in ("a", "b"):
-        parts = per_slot[slot]
+        parts = per_slot_resolved[slot]
         system_bytes = int(parts.get("system", 0))
         vendor_bytes = int(parts.get("vendor", 0))
         slots[slot] = {
@@ -342,6 +459,8 @@ def inspect_super_slots(super_path: Path) -> dict[str, Any]:
         "lp_parsed": True,
         "slots": slots,
         "bootable_slots": [s for s in ("a", "b") if slots[s]["bootable"]],
+        "slots_overlap": _spans_overlap(spans_a, spans_b),
+        "metadata_slot_sources": {"a": src_a, "b": src_b},
     }
 
 
