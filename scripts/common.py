@@ -1516,10 +1516,42 @@ def resolve_tool(
     which_names = [name]
     if name == "adb" and plat == "android-arm64":
         which_names = ["termux-adb", "adb"] if prefer_variant == "termux-adb" else ["adb", "termux-adb"]
-    for wname in which_names:
-        found = shutil.which(wname)
-        if found:
-            return Path(found)
+    if os.name == "nt":
+        if not getattr(sys, "frozen", False):
+            cwd_res = Path.cwd().resolve()
+            raw_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip() and p.strip() != "."]
+            safe_entries: list[str] = []
+            explicit_cwd_in_path = False
+            for ent in raw_entries:
+                try:
+                    ent_res = Path(ent).resolve()
+                except OSError:
+                    continue
+                if ent_res == cwd_res:
+                    explicit_cwd_in_path = True
+                else:
+                    safe_entries.append(ent)
+            search_path = os.pathsep.join(safe_entries)
+            if search_path:
+                old_ndc = os.environ.get("NoDefaultCurrentDirectoryInExePath")
+                os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+                try:
+                    for wname in which_names:
+                        found = shutil.which(wname, path=search_path)
+                        if found:
+                            found_p = Path(found).resolve()
+                            if explicit_cwd_in_path or found_p.parent != cwd_res:
+                                return Path(found)
+                finally:
+                    if old_ndc is None:
+                        os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                    else:
+                        os.environ["NoDefaultCurrentDirectoryInExePath"] = old_ndc
+    else:
+        for wname in which_names:
+            found = shutil.which(wname)
+            if found:
+                return Path(found)
 
     raise FileNotFoundError(
         f"Tool '{name}' not found for platform '{plat}' in {tools_dir} or PATH. "

@@ -666,7 +666,13 @@ def _recover_broken_ncm_via_serial(
             "uci set u30pro.usb=usb && uci set u30pro.usb.mode=rndis && uci commit u30pro",
             wait_sec=6.0,
         )
-        if rc_usb not in (0, None):
+        if rc_usb is None:
+            rc_chk, usb_chk = _exec("uci -q get u30pro.usb.mode || true", wait_sec=3.0)
+            if rc_chk != 0 or usb_chk.strip() != "rndis":
+                raise RuntimeError(
+                    f"Timed out persisting RNDIS mode over serial and readback returned {usb_chk!r} (rc={rc_chk})"
+                )
+        elif rc_usb != 0:
             raise RuntimeError(f"Failed to persist RNDIS mode over serial rc={rc_usb}: {usb_out!r}")
         # Never invoke `u30pro-usb stop` while /dev/ttyGS0 is actively held open by askfirst/this serial shell;
         # doing so deadlocks in kernel gserial_free_port. Persist RNDIS and trigger a clean reboot instead.
@@ -1631,11 +1637,15 @@ def _install_openclash_offline(
                     "sim_rc=$?; rm -rf /tmp/oc-sim; exit $sim_rc",
                     timeout=120,
                 )
+                dnsmasq_bak_paths = (
+                    "BAK_PATHS=''; for _p in etc/apk lib/apk usr/sbin/dnsmasq etc/init.d/dnsmasq etc/dnsmasq.conf etc/config/dhcp; do "
+                    "[ -e \"/$_p\" ] && BAK_PATHS=\"$BAK_PATHS $_p\"; done; "
+                    "[ -n \"$BAK_PATHS\" ] && tar -cf /tmp/oc-dnsmasq-bak.tar.tmp -C / $BAK_PATHS"
+                )
                 ssh_run(
                     ssh,
                     "( ([ -s /tmp/oc-dnsmasq-bak.tar ] && tar -tf /tmp/oc-dnsmasq-bak.tar >/dev/null 2>&1) || "
-                    "(rm -f /tmp/oc-dnsmasq-bak.tar.tmp && tar -cf /tmp/oc-dnsmasq-bak.tar.tmp -C / "
-                    "etc/apk lib/apk usr/sbin/dnsmasq etc/init.d/dnsmasq etc/dnsmasq.conf etc/config/dhcp && "
+                    f"(rm -f /tmp/oc-dnsmasq-bak.tar.tmp && {dnsmasq_bak_paths} && "
                     "[ -s /tmp/oc-dnsmasq-bak.tar.tmp ] && tar -tf /tmp/oc-dnsmasq-bak.tar.tmp >/dev/null && "
                     "mv -f /tmp/oc-dnsmasq-bak.tar.tmp /tmp/oc-dnsmasq-bak.tar) ) && "
                     f"( (apk del --no-network --repositories-file /dev/null dnsmasq && apk add {apk_offline_flags} {joined_pkgs} && "
@@ -1646,10 +1656,11 @@ def _install_openclash_offline(
                     timeout=180,
                 )
             else:
+                exp_pkgs = "luci-app-openclash dnsmasq-full" if any("dnsmasq-full" in p.name for p in ipks) else "luci-app-openclash"
                 ssh_run(
                     ssh,
                     f"apk add {apk_offline_flags} {joined_pkgs} && "
-                    "apk info -e luci-app-openclash dnsmasq-full >/dev/null && rm -f /tmp/oc-dnsmasq-bak.tar",
+                    f"apk info -e {exp_pkgs} >/dev/null && rm -f /tmp/oc-dnsmasq-bak.tar",
                     timeout=180,
                 )
         else:
@@ -1875,21 +1886,43 @@ def _apply_usb_net_mode_transition(
             write_json(out_dir / "usb_net_transition.json", intent)
         return ssh, intent
 
-    # Step 2: If transport is still up, trigger a clean detached reboot instead of calling
-    # `u30pro-usb stop` (which deadlocks in kernel gserial_free_port while ttyGS0 is open).
+    # Step 2: If transport stayed open for a permanent change, trigger a clean detached reboot
+    # instead of calling `u30pro-usb stop` (which deadlocks in kernel gserial_free_port while ttyGS0 is open).
+    # For `scope == "once"`, NEVER reboot (that would revert the once-only mode).
     if not intent["expected_disconnect_observed"]:
-        try:
-            ssh_run(
-                ssh,
-                "setsid sh -c 'sleep 1; sync; reboot' </dev/null >/dev/null 2>&1 &",
-                check=False,
-                timeout=15,
-            )
-        except Exception as exc:
-            if _is_ssh_transport_drop(exc) or isinstance(exc, RuntimeError):
-                intent["expected_disconnect_observed"] = True
-            else:
-                raise
+        if not plan["permanent"]:
+            time.sleep(2.0)
+            try:
+                cur_chk = _probe_remote_identity_and_usb_mode(ssh)
+                cur_m = (cur_chk.get("usb_mode") or "unknown").strip().lower()
+                if cur_m == target_mode:
+                    intent["post_usb_mode"] = cur_m
+                    intent["reconnected"] = True
+                    if out_dir is not None:
+                        write_json(out_dir / "usb_net_transition.json", intent)
+                    return ssh, intent
+                raise RuntimeError(
+                    f"Non-permanent ('once') USB network switch to {target_mode!r} did not take effect "
+                    f"(live mode={cur_m!r}; refusing reboot so once-only mode is not reverted)"
+                )
+            except Exception as exc:
+                if _is_ssh_transport_drop(exc):
+                    intent["expected_disconnect_observed"] = True
+                else:
+                    raise
+        else:
+            try:
+                ssh_run(
+                    ssh,
+                    "setsid sh -c 'sleep 1; sync; reboot' </dev/null >/dev/null 2>&1 &",
+                    check=False,
+                    timeout=15,
+                )
+            except Exception as exc:
+                if _is_ssh_transport_drop(exc) or isinstance(exc, RuntimeError):
+                    intent["expected_disconnect_observed"] = True
+                else:
+                    raise
 
     try:
         ssh.close()
@@ -2663,7 +2696,6 @@ def provision_openwrt(
             "uci commit wireless",
             "(/etc/init.d/f50pro-leds enable >/dev/null 2>&1 || true)",
             "(/etc/init.d/f50pro-leds restart >/dev/null 2>&1 || true)",
-            "(/etc/init.d/mu300-sysd restart >/dev/null 2>&1 || true)",
             "/etc/init.d/rpcd restart" if not skip_openwrt_updater else "(/etc/init.d/rpcd restart >/dev/null 2>&1 || true)",
             "(/etc/init.d/uhttpd restart >/dev/null 2>&1 || true)",
             "(wifi reload >/dev/null 2>&1 || true)",

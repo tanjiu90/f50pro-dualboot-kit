@@ -4,6 +4,12 @@
 'require ui';
 'require poll';
 
+function textEl(tag, attrs, s) {
+	var el = attrs ? E(tag, attrs) : E(tag);
+	el.textContent = String(s == null ? '' : s);
+	return el;
+}
+
 var callStatus = rpc.declare({
 	object: 'f50pro-updater',
 	method: 'status'
@@ -224,21 +230,21 @@ return view.extend({
 		if (job && job.running) {
 			this.bannerBox.style.display = '';
 			this.bannerBox.appendChild(E('div', { 'class': 'f50u-alert' }, [
-				E('strong', {}, '正在后台下载、校验并应用补丁（' + (job.pack || 'core') + '）…'),
-				E('p', { 'class': 'f50u-sub' }, '请勿关闭电源，完成后此处会自动提示结果。')
+				textEl('strong', {}, '正在后台下载、校验并应用补丁（' + (job.pack || 'core') + '）…'),
+				textEl('p', { 'class': 'f50u-sub' }, '请勿关闭电源，完成后此处会自动提示结果。')
 			]));
 		} else if (rem && rem.ok && rem.update_available && rem.latest_version && rem.latest_version !== curVer) {
 			this.bannerBox.style.display = '';
-			var applyBtn = E('button', {
+			var applyBtn = textEl('button', {
 				'class': 'f50u-btn primary',
 				'click': ui.createHandlerFn(this, 'doApplyOnline', 'core')
 			}, '一键下载并应用核心补丁 (' + rem.latest_version + ')');
 			var alertEl = E('div', { 'class': 'f50u-alert' }, [
 				E('div', { 'class': 'f50u-head', 'style': 'margin-bottom:6px;' }, [
-					E('strong', {}, '🔔 发现新版本补丁：' + rem.latest_version + '（当前：' + curVer + '）'),
+					textEl('strong', {}, '🔔 发现新版本补丁：' + rem.latest_version + '（当前：' + curVer + '）'),
 					E('span', { 'class': 'f50u-badge info' }, '热更新可安装')
 				]),
-				rem.changelog ? E('div', { 'class': 'f50u-log' }, rem.changelog) : '',
+				rem.changelog ? textEl('div', { 'class': 'f50u-log' }, rem.changelog) : '',
 				E('div', { 'class': 'f50u-row' }, [applyBtn])
 			]);
 			this.bannerBox.appendChild(alertEl);
@@ -259,24 +265,24 @@ return view.extend({
 					this.checkBtn.textContent = '立即检查更新';
 					if (tracked.ok && tracked.result) {
 						if (tracked.result.update_available) {
-							ui.addNotification(null, E('p', '发现新版本补丁：' + tracked.result.latest_version + '，可在本页一键应用。'), 'info');
+							ui.addNotification(null, textEl('p', null, '发现新版本补丁：' + tracked.result.latest_version + '，可在本页一键应用。'), 'info');
 						} else {
-							ui.addNotification(null, E('p', '当前核心补丁已是最新版本（' + (tracked.result.current_version || '--') + '）。'), 'info');
+							ui.addNotification(null, textEl('p', null, '当前核心补丁已是最新版本（' + (tracked.result.current_version || '--') + '）。'), 'info');
 						}
 					} else {
-						ui.addNotification(null, E('p', '检查更新失败：' + (tracked.error || '无法连接 GitHub')), 'warning');
+						ui.addNotification(null, textEl('p', null, '检查更新失败：' + (tracked.error || '无法连接 GitHub')), 'warning');
 					}
 				} else if (finOp === 'rollback') {
 					if (tracked.ok && tracked.result) {
-						ui.addNotification(null, E('p', '已回滚到备份 ' + (tracked.result.restored_backup || '') + '，正在刷新状态。'), 'info');
+						ui.addNotification(null, textEl('p', null, '已回滚到备份 ' + (tracked.result.restored_backup || '') + '，正在刷新状态。'), 'info');
 					} else {
-						ui.addNotification(null, E('p', '回滚失败：' + (tracked.error || '未知错误')), 'danger');
+						ui.addNotification(null, textEl('p', null, '回滚失败：' + (tracked.error || '未知错误')), 'danger');
 					}
 				} else {
 					if (tracked.ok) {
-						ui.addNotification(null, E('p', '补丁已成功应用并刷新服务！'), 'info');
+						ui.addNotification(null, textEl('p', null, '补丁已成功应用并刷新服务！'), 'info');
 					} else {
-						ui.addNotification(null, E('p', '补丁更新失败：' + (tracked.error || '未知错误')), 'danger');
+						ui.addNotification(null, textEl('p', null, '补丁更新失败：' + (tracked.error || '未知错误')), 'danger');
 					}
 				}
 			} else if (!tracked && (!job || !job.running)) {
@@ -302,7 +308,7 @@ return view.extend({
 		} else {
 			baks.forEach(function(b) {
 				self.rollbackList.appendChild(E('div', { 'class': 'f50u-item' }, [
-					E('span', { 'style': 'font-size:13px;' }, b.name + ' (' + Math.round((b.size || 0) / 1024) + ' KB)'),
+					textEl('span', { 'style': 'font-size:13px;' }, b.name + ' (' + Math.round((b.size || 0) / 1024) + ' KB)'),
 					E('button', {
 						'class': 'f50u-btn danger',
 						'click': ui.createHandlerFn(self, 'doRollback', b.name, b.pack || 'core')

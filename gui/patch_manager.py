@@ -769,6 +769,37 @@ def patch_generation_key(tag: str, src_sha256: str = "") -> str:
     return clean_tag
 
 
+def _clear_active_patch_locked(
+    kit_store_dir: Path,
+    *,
+    expected_tag: str = "",
+    expected_src_sha256: str = "",
+    force: bool = False,
+    allow_invalid_record: bool = False,
+) -> bool:
+    if not force:
+        if not expected_tag and not expected_src_sha256:
+            return False
+        active = read_active_patch(kit_store_dir)
+        if active is None:
+            return False
+        act_tag = str(active.get("tag") or "")
+        act_sha = str(active.get("src_sha256") or "").strip().lower()
+        exp_sha = expected_src_sha256.strip().lower()
+        if allow_invalid_record and (not _TAG_RE.match(act_tag) or not _HEX64_RE.match(act_sha)):
+            if act_tag != expected_tag or act_sha != exp_sha:
+                return False
+        else:
+            if not expected_tag or act_tag != expected_tag:
+                return False
+            if not _HEX64_RE.match(act_sha) or exp_sha != act_sha:
+                return False
+    p = kit_store_dir / "active_patch.json"
+    if not _is_link_or_reparse(p):
+        p.unlink(missing_ok=True)
+    return True
+
+
 def clear_active_patch(
     kit_store_dir: Path,
     *,
@@ -779,27 +810,13 @@ def clear_active_patch(
 ) -> bool:
     upd = _get_updater_mod()
     with upd._cross_process_store_lock(kit_store_dir):
-        if not force:
-            if not expected_tag and not expected_src_sha256:
-                return False
-            active = read_active_patch(kit_store_dir)
-            if active is None:
-                return False
-            act_tag = str(active.get("tag") or "")
-            act_sha = str(active.get("src_sha256") or "").strip().lower()
-            exp_sha = expected_src_sha256.strip().lower()
-            if allow_invalid_record and (not _TAG_RE.match(act_tag) or not _HEX64_RE.match(act_sha)):
-                if act_tag != expected_tag or act_sha != exp_sha:
-                    return False
-            else:
-                if not expected_tag or act_tag != expected_tag:
-                    return False
-                if not _HEX64_RE.match(act_sha) or exp_sha != act_sha:
-                    return False
-        p = kit_store_dir / "active_patch.json"
-        if not _is_link_or_reparse(p):
-            p.unlink(missing_ok=True)
-        return True
+        return _clear_active_patch_locked(
+            kit_store_dir,
+            expected_tag=expected_tag,
+            expected_src_sha256=expected_src_sha256,
+            force=force,
+            allow_invalid_record=allow_invalid_record,
+        )
 
 
 def read_bad_patches(kit_store_dir: Path) -> dict[str, Any]:
@@ -834,7 +851,7 @@ def quarantine_bad_patch(kit_store_dir: Path, tag: str, reason: str, *, src_sha2
             "quarantined_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         _atomic_write_json(kit_store_dir / "bad_patches.json", bad)
-        clear_active_patch(kit_store_dir, expected_tag=tag, expected_src_sha256=clean_sha)
+        _clear_active_patch_locked(kit_store_dir, expected_tag=tag, expected_src_sha256=clean_sha)
         return True
 
 
@@ -1131,10 +1148,13 @@ def resolve_startup_kit_root(
         return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "no_signing_pubkey"}
 
     tx_clean = True
-    if not read_only:
-        tx_clean = _recover_interrupted_activation(kit_store_dir, pubkey_hex=pubkey_hex)
     tx_pending_p = kit_store_dir / ".activation_tx.json"
-    if tx_pending_p.exists() or _is_link_or_reparse(tx_pending_p) or not tx_clean:
+    if not read_only:
+        with upd._cross_process_store_lock(kit_store_dir):
+            tx_clean = _recover_interrupted_activation(kit_store_dir, pubkey_hex=pubkey_hex)
+            if tx_pending_p.exists() or _is_link_or_reparse(tx_pending_p) or not tx_clean:
+                return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "incomplete_activation_recovery"}
+    elif tx_pending_p.exists() or _is_link_or_reparse(tx_pending_p):
         return {"kit_root": bundled_root, "tag": fallback_tag, "is_patched": False, "reason": "incomplete_activation_recovery"}
 
     active = read_active_patch(kit_store_dir)
@@ -1462,6 +1482,9 @@ def check_for_patch_update(
     fetch_latest_release_info = upd.fetch_latest_release_info
     parse_semver = upd.parse_semver
 
+    if upd.normalize_mirror_prefix(mirror_prefix) == "__OFFLINE__":
+        raise RuntimeError("离线模式下已禁止访问网络或 GitHub。")
+
     eff_repo = repo or GITHUB_REPO
     pub = resolve_patch_signing_pubkey(pubkey_hex)
     cur_sv = parse_semver(current_version)
@@ -1571,6 +1594,8 @@ def apply_online_patch_update(
 ) -> dict[str, Any]:
     """Download, Ed25519-verify, and activate a signed `.f50patch` update returned by `check_for_patch_update()`."""
     upd = _get_updater_mod()
+    if upd.normalize_mirror_prefix(mirror_prefix) == "__OFFLINE__":
+        raise RuntimeError("离线模式下已禁止在线下载补丁。")
     GITHUB_REPO = upd.GITHUB_REPO
     MAX_ARCHIVE_BYTES = upd.MAX_ARCHIVE_BYTES
     _http_get_bytes = upd._http_get_bytes

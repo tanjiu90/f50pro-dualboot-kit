@@ -845,8 +845,12 @@ def _build_modular_addon_archives(
             stage_root = Path(td)
             for ent in declared_entries:
                 rel = str(ent.get("path") or "").lstrip("/")
-                if not rel:
-                    raise ValueError(f"Modular addon {aid} contains empty file path")
+                if not rel or "\x00" in rel or "\\" in rel or any(ord(c) < 32 for c in rel):
+                    raise ValueError(f"Modular addon {aid} contains unsafe file path {rel!r}")
+                parts = [p for p in rel.split("/") if p not in ("", ".")]
+                if not parts or any(p == ".." for p in parts):
+                    raise ValueError(f"Modular addon {aid} path traversal forbidden: {rel!r}")
+                rel = "/".join(parts)
                 if store_mod is not None and not store_mod._is_allowed_addon_relpath(rel):
                     raise ValueError(f"Modular addon {aid} path {rel!r} outside store allowlist")
                 src_f = files_dir / rel
@@ -857,8 +861,16 @@ def _build_modular_addon_archives(
                 exp_sha = str(ent.get("sha256") or "").lower()
                 if exp_sha and got_sha != exp_sha:
                     raise ValueError(f"Modular addon {aid} SHA-256 mismatch on {rel}: {got_sha} != {exp_sha}")
-                mode_str = str(ent.get("mode") or "0644")
-                mode_int = int(mode_str.replace("0o", ""), 8) & 0o777
+                raw_mode = ent.get("mode", "0644")
+                if isinstance(raw_mode, int) and not isinstance(raw_mode, bool):
+                    mode_int = raw_mode & 0o777
+                else:
+                    mode_str = str(raw_mode or "0644").strip()
+                    if mode_str.startswith(("0o", "0O")):
+                        mode_str = mode_str[2:]
+                    if not mode_str or any(c not in "01234567" for c in mode_str):
+                        raise ValueError(f"Modular addon {aid} invalid mode {raw_mode!r} on {rel}")
+                    mode_int = int(mode_str, 8) & 0o777
                 st_p = stage_root / rel
                 st_p.parent.mkdir(parents=True, exist_ok=True)
                 st_p.write_bytes(raw)

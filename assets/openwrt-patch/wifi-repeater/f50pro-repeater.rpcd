@@ -107,13 +107,13 @@ function parse_default_route() {
     let best = { dev: '', via: '', metric: 999999 };
     for (let line in split(out, '\n')) {
         if (!match(line, /^default\s+/)) continue;
-        let mdev = match(line, /\bdev\s+(\S+)/);
+        let mdev = match(line, /(^|\s)dev\s+(\S+)/);
         if (!mdev) continue;
-        let mvia = match(line, /\bvia\s+(\S+)/);
-        let mmet = match(line, /\bmetric\s+(\d+)/);
-        let met = mmet ? int(mmet[1]) : 0;
+        let mvia = match(line, /(^|\s)via\s+(\S+)/);
+        let mmet = match(line, /(^|\s)metric\s+(\d+)/);
+        let met = mmet ? int(mmet[2]) : 0;
         if (met < best.metric) {
-            best = { dev: mdev[1], via: mvia ? mvia[1] : '', metric: met };
+            best = { dev: mdev[2], via: mvia ? mvia[2] : '', metric: met };
         }
     }
     return best;

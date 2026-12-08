@@ -296,6 +296,20 @@ def audit_source_tarball(tar_path: Path) -> dict[str, object]:
     count = 0
     with tarfile.open(tar_path, "r:gz") as tf:
         for member in tf.getmembers():
+            raw_nm = str(member.name or "")
+            norm_nm = raw_nm.replace("\\", "/")
+            parts = [p for p in norm_nm.split("/") if p not in ("", ".")]
+            if norm_nm.startswith("/") or ".." in parts:
+                violations.append(f"{raw_nm}: unsafe tarball member path")
+            base_nm = Path(norm_nm).name
+            if base_nm in FORBIDDEN_BUNDLE_FILENAMES or base_nm.endswith(".key.json"):
+                violations.append(f"{raw_nm}: forbidden sensitive filename in source tarball")
+            if member.issym() or member.islnk():
+                link_t = str(member.linkname or "").replace("\\", "/")
+                link_parts = [p for p in link_t.split("/") if p not in ("", ".")]
+                if link_t.startswith("/") or ".." in link_parts:
+                    violations.append(f"{raw_nm}: unsafe link target {member.linkname!r}")
+                continue
             if not member.isfile():
                 continue
             count += 1
@@ -492,15 +506,19 @@ def build_portable_gui(
         (app_dir / doc_name).write_bytes(doc_blob)
 
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    if output_zip.exists():
-        output_zip.unlink()
-    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for item in sorted(app_dir.rglob("*")):
-            if item.is_file():
-                arcname = Path("F50Pro-Flasher") / item.relative_to(app_dir)
-                zf.write(item, arcname.as_posix())
+    tmp_zip = output_zip.parent / f".{output_zip.name}.{os.getpid()}.tmp"
+    tmp_zip.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for item in sorted(app_dir.rglob("*")):
+                if item.is_file():
+                    arcname = Path("F50Pro-Flasher") / item.relative_to(app_dir)
+                    zf.write(item, arcname.as_posix())
 
-    zip_audit = _audit_finished_zip(output_zip)
+        zip_audit = _audit_finished_zip(tmp_zip)
+        tmp_zip.replace(output_zip)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
     digest = sha256_file(output_zip)
     size = output_zip.stat().st_size
     meta: dict[str, object] = {

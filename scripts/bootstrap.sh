@@ -31,9 +31,9 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --platform) HOST_PLATFORM="${2:-}"; shift 2 ;;
-    --profile) PROFILE="${2:-}"; shift 2 ;;
-    --packs) PACKS="${2:-}"; shift 2 ;;
+    --platform) [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; usage >&2; exit 2; }; HOST_PLATFORM="$2"; shift 2 ;;
+    --profile) [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; usage >&2; exit 2; }; PROFILE="$2"; shift 2 ;;
+    --packs) [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; usage >&2; exit 2; }; PACKS="$2"; shift 2 ;;
     --no-openclash) NO_OPENCLASH=1; shift ;;
     --list-packs) LIST_PACKS=1; shift ;;
     -i|--interactive) INTERACTIVE=1; shift ;;
@@ -137,7 +137,11 @@ if [[ ! -f "$ADB_PUB" ]]; then
   done
   if [[ -n "$ADB_BIN" ]]; then
     mkdir -p "$ADB_KEY_DIR"
-    "$ADB_BIN" keygen "$ADB_KEY_DIR/adbkey"
+    if [[ -f "$ADB_KEY_DIR/adbkey" ]]; then
+      "$ADB_BIN" pubkey "$ADB_KEY_DIR/adbkey" > "$ADB_PUB"
+    else
+      "$ADB_BIN" keygen "$ADB_KEY_DIR/adbkey"
+    fi
   fi
 fi
 

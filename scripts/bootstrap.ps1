@@ -59,6 +59,7 @@ if ($Interactive) {
 }
 Invoke-Checked -Exe $VenvPy -ArgList $FetchArgs
 
+$AdbPriv = Join-Path $env:USERPROFILE ".android\adbkey"
 $AdbPub = Join-Path $env:USERPROFILE ".android\adbkey.pub"
 if (-not (Test-Path $AdbPub)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $AdbPub) | Out-Null
@@ -68,7 +69,13 @@ if (-not (Test-Path $AdbPub)) {
         if ($Cmd) { $AdbExe = $Cmd.Source }
     }
     if ($AdbExe -and (Test-Path $AdbExe)) {
-        Invoke-Checked -Exe $AdbExe -ArgList @('keygen', (Join-Path $env:USERPROFILE ".android\adbkey"))
+        if (Test-Path $AdbPriv) {
+            # Derive missing .pub from existing private key without overwriting previously authorized identity.
+            & $AdbExe pubkey $AdbPriv | Set-Content -Path $AdbPub -Encoding Ascii
+            if ($LASTEXITCODE -ne 0) { throw "Failed to derive $AdbPub from existing $AdbPriv" }
+        } else {
+            Invoke-Checked -Exe $AdbExe -ArgList @('keygen', $AdbPriv)
+        }
     }
 }
 

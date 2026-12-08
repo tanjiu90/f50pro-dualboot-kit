@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from common import (
@@ -418,7 +418,9 @@ def _archive_member_hashes(archive: Path | Any, *, is_zip: bool | None = None) -
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                rel = Path(info.filename).as_posix().lstrip("./")
+                rel = PurePosixPath(str(info.filename).replace("\\", "/")).as_posix()
+                if rel.startswith("./"):
+                    rel = rel[2:]
                 data = zf.read(info)
                 out[rel] = (len(data), hashlib.sha256(data).hexdigest())
     else:
@@ -427,7 +429,9 @@ def _archive_member_hashes(archive: Path | Any, *, is_zip: bool | None = None) -
             for member in tf.getmembers():
                 if not member.isfile():
                     continue
-                rel = Path(member.name).as_posix().lstrip("./")
+                rel = PurePosixPath(str(member.name).replace("\\", "/")).as_posix()
+                if rel.startswith("./"):
+                    rel = rel[2:]
                 fh = tf.extractfile(member)
                 if fh is None:
                     continue

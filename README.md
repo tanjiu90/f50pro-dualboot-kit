@@ -54,9 +54,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.2.10`)
+## Supported Host OSes & Selectable Downloads (`v1.2.11`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.10`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.11`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -67,7 +67,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.2.10`)
+### Selectable Release Packs (`v1.2.11`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -78,7 +78,7 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `host_tools_linux_arm64` | `f50pro-host-tools-linux-arm64.tar.gz` | 0.75 MiB | Linux `aarch64` hosts | `61af85e98990` |
 | `host_tools_macos` | `f50pro-host-tools-macos-universal.tar.gz` | 11.18 MiB | macOS M1–M4 & Intel hosts | `f7cfe8a5dc02` |
 | `host_tools_android_arm64` | `f50pro-host-tools-android-arm64.tar.gz` | 1.30 MiB | Android Termux OTG hosts | `b3a8ae891a73` |
-| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 33.70 MiB | Profiles `2`, `3` | `c31d419c384e` |
+| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 33.77 MiB | Profiles `2`, `3` | `d32470e6f5ea` |
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `c1b0a739aafe` |
 
@@ -89,8 +89,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.2.10 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.10
-git clone --branch v1.2.10 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.2.11 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.11
+git clone --branch v1.2.11 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers

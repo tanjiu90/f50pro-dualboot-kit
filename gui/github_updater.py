@@ -27,7 +27,7 @@ GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest
 KIT_MIN_PROTOCOL_VERSION = 2
 KIT_MAX_PROTOCOL_VERSION = 2
 EXPECTED_OPENWRT_ROOTFS = "openwrt-f50pro-25.12.6-base-rootfs.ext4"
-PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "c31d419c384e0d0ff1855d5b0cca39f4b75758239e40d7b778befef699743410"
+PINNED_PUBLIC_OPENWRT_BASE_SHA256 = "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0"
 FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = ("theme-f50v3", "vowifi")
 
 PRESET_MIRRORS: tuple[tuple[str, str], ...] = (
@@ -283,7 +283,9 @@ def normalize_mirror_prefix(mirror: str) -> str:
 def build_candidate_urls(url: str, mirror_prefix: str = "") -> list[str]:
     """Return ordered HTTPS download URLs for file content (mirror first, direct GitHub fallback)."""
     m = normalize_mirror_prefix(mirror_prefix)
-    if m and m != "__OFFLINE__" and url.startswith("https://github.com/"):
+    if m == "__OFFLINE__":
+        raise RuntimeError("离线模式下已禁止访问网络或 GitHub。")
+    if m and url.startswith("https://github.com/"):
         return [f"{m}{url}", url]
     return [url]
 
@@ -343,7 +345,8 @@ def fetch_latest_release_info(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Query GitHub REST API DIRECTLY (never through an untrusted mirror) to obtain release tag & trusted digests."""
-    del mirror_prefix  # Security rule: release metadata & digests MUST come directly from official GitHub.
+    if normalize_mirror_prefix(mirror_prefix) == "__OFFLINE__":
+        raise RuntimeError("离线模式下已禁止访问网络或 GitHub。")
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
         raw = _http_get_bytes(api_url, timeout=timeout, accept="application/vnd.github+json", max_bytes=2 * 1024 * 1024)
@@ -892,6 +895,8 @@ def download_and_verify_kit_release(
     log_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Download latest compatible source tarball via mirror/direct, strictly anchored to direct official GitHub SHA-256."""
+    if normalize_mirror_prefix(mirror_prefix) == "__OFFLINE__":
+        raise RuntimeError("离线模式下已禁止访问网络或 GitHub。")
     tag = str(release_info.get("tag") or "")
     if not _TAG_RE.match(tag):
         raise ValueError(f"Invalid release tag: {tag!r}")

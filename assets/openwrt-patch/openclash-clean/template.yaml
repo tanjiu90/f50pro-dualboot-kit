@@ -1,12 +1,12 @@
 # Generic sanitized Mihomo / OpenClash starter profile (zero proxy nodes / secrets).
 # Import your own subscription URL or proxy list in OpenClash -> Config Subscribe / File Manage.
 mixed-port: 7893
-allow-lan: true
-bind-address: '*'
+allow-lan: false
+bind-address: '127.0.0.1'
 mode: rule
 log-level: warning
 ipv6: false
-external-controller: 0.0.0.0:9090
+external-controller: 127.0.0.1:9090
 external-ui: ui
 
 profile:

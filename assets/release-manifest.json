@@ -1,12 +1,12 @@
 {
-  "release_tag": "v1.2.10",
+  "release_tag": "v1.2.11",
   "github_repo": "tanjiu90/f50pro-dualboot-kit",
-  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.2.10",
+  "base_url": "https://github.com/tanjiu90/f50pro-dualboot-kit/releases/download/v1.2.11",
   "packs": {
     "openwrt_base": {
       "filename": "f50pro-base-openwrt-25.12.6-pack.tar.xz",
-      "bytes": 35338232,
-      "sha256": "c31d419c384e0d0ff1855d5b0cca39f4b75758239e40d7b778befef699743410",
+      "bytes": 35414840,
+      "sha256": "d32470e6f5eaa54854a974d38f44a7cfa1e98d1d0e45716bfaaab11b81bdc0d0",
       "platforms": [
         "all"
       ],

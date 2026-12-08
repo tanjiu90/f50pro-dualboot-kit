@@ -17,6 +17,10 @@ if [ -z "$CUR_CFG" ]; then
   uci set openclash.config.config_path='/etc/openclash/config/template.yaml'
 fi
 uci set openclash.config.cn_port='9090'
+if [ -z "$(uci -q get openclash.config.dashboard_password 2>/dev/null || true)" ]; then
+  OC_DASH_PASS="$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)"
+  [ -n "$OC_DASH_PASS" ] && uci set openclash.config.dashboard_password="$OC_DASH_PASS"
+fi
 uci set openclash.config.default_dashboard='metacubexd'
 uci set openclash.config.dashboard_forward_ssl='0'
 uci set openclash.config.operation_mode='fake-ip'

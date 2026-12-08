@@ -523,7 +523,7 @@ def _snapshot_macos_service(svc: str, dev: str) -> dict[str, Any]:
 def _snapshot_windows_adapter(iface_name: str) -> dict[str, Any]:
     q_name = _ps_quote(iface_name)
     raw = _ps(
-        f"$ad = Get-NetAdapter -Name {q_name} -ErrorAction SilentlyContinue; "
+        f"$ad = Get-NetAdapter -Name {q_name} -IncludeHidden -ErrorAction SilentlyContinue; "
         "if ($ad) { "
         "$ifv4 = Get-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
         "$ips = @(Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object IPAddress,PrefixLength,PrefixOrigin); "
@@ -531,14 +531,15 @@ def _snapshot_windows_adapter(iface_name: str) -> dict[str, Any]:
         "$dns = (Get-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses; "
         "$reg = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($ad.InterfaceGuid)\"; "
         "$ns = if (Test-Path $reg) { (Get-ItemProperty -Path $reg -Name NameServer -ErrorAction SilentlyContinue).NameServer } else { '' }; "
+        "$regIps = if (Test-Path $reg) { @((Get-ItemProperty -Path $reg -Name IPAddress -ErrorAction SilentlyContinue).IPAddress) } else { @() }; "
         "$staticDns = if ($ns) { @($ns -split '[,\\s]+' | Where-Object { $_ }) } else { @() }; "
         "$v6 = (Get-NetAdapterBinding -Name $ad.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue).Enabled; "
         "$regDns = (Get-DnsClient -InterfaceIndex $ad.ifIndex -ErrorAction SilentlyContinue).RegisterThisConnectionsAddress; "
         "$autoMetric = if ($ifv4) { ($ifv4.AutomaticMetric -eq 'Enabled') } else { $true }; "
         "$ifMetric = if ($ifv4) { [int]$ifv4.InterfaceMetric } else { $null }; "
-        "@{ name = $ad.Name; ifIndex = $ad.ifIndex; pnp_id = $ad.PnpDeviceID; status = [string]$ad.Status; dhcp = ($ifv4.Dhcp -eq 'Enabled'); automatic_metric = $autoMetric; interface_metric = $ifMetric; ips = $ips; gateways = $gws; dns = @($dns); static_dns = $staticDns; ipv6_enabled = $v6; register_dns = $regDns } | ConvertTo-Json -Depth 4 -Compress }"
+        "@{ found = $true; name = $ad.Name; ifIndex = $ad.ifIndex; pnp_id = $ad.PnpDeviceID; status = [string]$ad.Status; dhcp = ($ifv4.Dhcp -eq 'Enabled'); automatic_metric = $autoMetric; interface_metric = $ifMetric; ips = $ips; static_ips = $regIps; gateways = $gws; dns = @($dns); static_dns = $staticDns; ipv6_enabled = $v6; register_dns = $regDns } | ConvertTo-Json -Depth 4 -Compress }"
     )
-    return {"platform": "win64", **json.loads(raw)} if raw else {"platform": "win64", "name": iface_name}
+    return {"platform": "win64", **json.loads(raw)} if raw else {"platform": "win64", "name": iface_name, "found": False}
 
 
 def _snapshot_entry_key(entry: dict[str, Any]) -> tuple[str, str]:
@@ -769,13 +770,18 @@ def restore_network_snapshot(
                     "(unplug the F50 Pro USB cable first to prevent host route leak)."
                 )
             cur = _snapshot_windows_adapter(name)
+            if not force and cur.get("found") is False and not cur.get("ips") and not cur.get("static_ips"):
+                results.append({"iface": name, "status": "already_absent_unplugged"})
+                continue
             snap_pnp = str(entry.get("pnp_id") or "").upper()
             cur_pnp = str(cur.get("pnp_id") or "").upper()
             if not force and snap_pnp and cur_pnp and snap_pnp != cur_pnp:
                 results.append({"iface": name, "status": "skipped_pnp_mismatch"})
                 continue
             live_ips = [x.get("IPAddress") for x in cur.get("ips", [])]
-            if not force and live_ips != [applied_ip]:
+            static_ips = [x for x in (cur.get("static_ips") or []) if x]
+            effective_ips = live_ips or (static_ips if str(cur.get("status") or "").lower() in ("not present", "disconnected", "disabled") else live_ips)
+            if not force and effective_ips != [applied_ip]:
                 results.append({"iface": name, "status": "skipped_user_modified", "live_ips": live_ips})
                 continue
             q_name = _ps_quote(name)
@@ -799,7 +805,7 @@ def restore_network_snapshot(
 
             ps_lines = [
                 "$errs = @()",
-                f"$ad = Get-NetAdapter -Name {q_name} -ErrorAction SilentlyContinue",
+                f"$ad = Get-NetAdapter -Name {q_name} -IncludeHidden -ErrorAction SilentlyContinue",
                 "if (-not $ad) { @{ found = $false; errors = @('adapter_not_found') } | ConvertTo-Json -Compress } else {",
                 "  $reg = \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($ad.InterfaceGuid)\"",
             ]

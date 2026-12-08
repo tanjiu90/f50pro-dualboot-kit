@@ -721,6 +721,22 @@ def install_unisoc_winusb_drivers(
         )
         if not integrity.get("ok"):
             return {"ok": False, "error": str(integrity.get("error"))}
+    elif getattr(sys, "frozen", False):
+        return {
+            "ok": False,
+            "error": "安全拦截：受保护环境缺少官方 release-manifest.json 完整性校验上下文，拒绝以管理员权限安装驱动。",
+        }
+    else:
+        vman = tools_dir / "host-tools-win64" / ".verified.manifest.json"
+        if vman.is_file():
+            try:
+                vobj = json.loads(vman.read_text(encoding="utf-8"))
+                fmeta = (vobj.get("files") or {}).get("qmk_driver_installer/qmk_driver_installer.exe")
+                exp = str((fmeta or {}).get("sha256") or "").lower()
+                if exp and hashlib.sha256(installer.read_bytes()).hexdigest() != exp:
+                    return {"ok": False, "error": "安全拦截：qmk_driver_installer.exe 与本地已校验清单不匹配。"}
+            except Exception as exc:
+                return {"ok": False, "error": f"安全拦截：无法验证驱动安装器清单（{exc}）。"}
     for p in (installer, drv_list):
         compat = check_native_tool_path_compat(p)
         if not compat["ok"]:
@@ -1336,15 +1352,49 @@ def ensure_adb_pubkey(
         )
         if not integrity.get("ok"):
             return {"ok": False, "error": str(integrity.get("error"))}
+    elif getattr(sys, "frozen", False):
+        return {"ok": False, "error": "安全拦截：受保护环境缺少官方 release-manifest.json 校验上下文，拒绝调用未认证 adb.exe。"}
     else:
         if _is_link_or_reparse(adb) or not adb.is_file():
-            found = shutil.which("adb")
+            # Never search Windows CWD when looking up fallback adb on PATH.
+            cwd_res = Path.cwd().resolve()
+            safe_dirs = [
+                p for p in os.environ.get("PATH", "").split(os.pathsep)
+                if p.strip() and p.strip() != "." and Path(p).resolve() != cwd_res
+            ]
+            old_ndc = os.environ.get("NoDefaultCurrentDirectoryInExePath")
+            os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+            try:
+                found = shutil.which("adb", path=os.pathsep.join(safe_dirs)) if safe_dirs else None
+            finally:
+                if old_ndc is None:
+                    os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                else:
+                    os.environ["NoDefaultCurrentDirectoryInExePath"] = old_ndc
             adb = Path(found) if found else adb
     if _is_link_or_reparse(adb) or not adb.is_file():
         return {"ok": False, "error": "未找到 adb.exe，请先下载 Windows 工具包。"}
     pub.parent.mkdir(parents=True, exist_ok=True)
+    priv = pub.parent / "adbkey"
+    if _is_link_or_reparse(priv):
+        return {"ok": False, "error": "安全拦截：~/.android/adbkey 为符号链接。"}
+    if priv.is_file():
+        res = subprocess.run(
+            [str(adb), "pubkey", str(priv)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            **_no_window_kwargs(),
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            pub.write_text(res.stdout.rstrip() + "\n", encoding="utf-8")
+            if pub.is_file():
+                return {"ok": True, "created": True, "derived_from_existing_key": True, "path": str(pub)}
+        return {"ok": False, "error": f"从现有私钥导出 adbkey.pub 失败（已禁止覆盖现有私钥）：{res.stderr or res.stdout}"}
     res = subprocess.run(
-        [str(adb), "keygen", str(pub.parent / "adbkey")],
+        [str(adb), "keygen", str(priv)],
         capture_output=True,
         text=True,
         encoding="utf-8",

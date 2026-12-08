@@ -34,6 +34,7 @@ from common import (
     dhtb_data_size,
     encode_lz4_legacy_stored,
     encode_newc_cpio,
+    is_link_or_reparse,
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
@@ -919,6 +920,8 @@ def retarget_openwrt_initramfs_for_slots(
         """Whole-file lexical extractor returning [(body_text, body_start_line, body_end_line, body_mode)] for top-level rescue() definitions."""
         raw_lines = txt.splitlines()
         spans: list[tuple[str, int, int, str]] = []
+        span_wrappers: list[tuple[str, str]] = []
+        cur_lead_prefix = ""
         in_sq = False
         in_dq = False
         in_bt = False
@@ -983,6 +986,8 @@ def retarget_openwrt_initramfs_for_slots(
                 if trailing_kind != "incomplete":
                     if trailing_kind == "terminated":
                         spans.append(pending_close_span)
+                        span_wrappers.append((cur_lead_prefix, ""))
+                    cur_lead_prefix = ""
                     pending_close_span = None
                     if _ends_with_list_continuation(top_logical):
                         prev_list_cont = True
@@ -1003,12 +1008,15 @@ def retarget_openwrt_initramfs_for_slots(
                         rest_unq = m_hdr.group(1)
                         if not rest_unq.strip():
                             in_rescue = True
+                            cur_lead_prefix = ""
                             brace_depth = 1
                             body_start = idx + 1
                             body_lines = []
                         else:
                             r_opens, r_closes = _count_compound_braces(rest_unq)
                             next_depth = 1 + r_opens - r_closes
+                            m_lead = re.match(r"^\s*rescue\s*\(\s*\)\s*\{", cleaned)
+                            cur_lead_prefix = m_lead.group(0) if m_lead else ""
                             raw_after = re.sub(r"^\s*rescue\s*\(\s*\)\s*\{", "", cleaned, count=1)
                             if next_depth <= 0:
                                 c_idx = _find_closing_brace_unq_idx(unq, 1, m_hdr.start(1))
@@ -1030,6 +1038,8 @@ def retarget_openwrt_initramfs_for_slots(
                                     pending_after_unq = after_unq
                                 elif trailing_kind == "terminated":
                                     spans.append(cand_span)
+                                    span_wrappers.append((cur_lead_prefix, ""))
+                                cur_lead_prefix = ""
                             else:
                                 in_rescue = True
                                 brace_depth = next_depth
@@ -1071,11 +1081,14 @@ def retarget_openwrt_initramfs_for_slots(
             if next_depth <= 0:
                 c_idx = _find_closing_brace_unq_idx(unq, brace_depth, 0)
                 after_unq = unq[c_idx + 1 :] if c_idx is not None else ""
+                tail_suffix = ""
                 if re.match(r"^\s*\}", unq):
                     cand_span = ("\n".join(body_lines) + ("\n" if body_lines else ""), body_start, idx, "block")
                 else:
                     pos_rbrace = cleaned.rfind("}")
                     prefix_part = cleaned[:pos_rbrace].rstrip() if pos_rbrace != -1 else cleaned
+                    ws_start = len(prefix_part) if (pos_rbrace != -1 and prefix_part) else pos_rbrace
+                    tail_suffix = raw_ln[ws_start:] if pos_rbrace != -1 else ""
                     if prefix_part:
                         body_lines.append(prefix_part)
                     cand_span = ("\n".join(body_lines) + ("\n" if body_lines else ""), body_start, idx + 1, "block")
@@ -1097,6 +1110,8 @@ def retarget_openwrt_initramfs_for_slots(
                 else:
                     if trailing_kind == "terminated":
                         spans.append(cand_span)
+                        span_wrappers.append((cur_lead_prefix, tail_suffix))
+                    cur_lead_prefix = ""
                     if _ends_with_list_continuation(top_logical):
                         prev_list_cont = True
                         top_cmd_pos = True
@@ -1121,7 +1136,8 @@ def retarget_openwrt_initramfs_for_slots(
             raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): unterminated rescue() function body")
         if pending_close_span is not None and _classify_trailing_op(pending_after_unq, line_continues=False) == "terminated":
             spans.append(pending_close_span)
-        return spans
+            span_wrappers.append((cur_lead_prefix, ""))
+        return spans, span_wrappers
 
     def _parse_rescue_exec_lines(body_txt: str, *, context: str) -> list[str]:
         pending_heredocs: list[tuple[str, bool]] = []
@@ -1183,7 +1199,7 @@ def retarget_openwrt_initramfs_for_slots(
     def _verify_init_rescue_invariant(txt: str, *, context: str) -> None:
         if "seek=12288" in txt:
             raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): forbidden seek=12288 write found")
-        spans = _extract_rescue_function_spans(txt, context=context)
+        spans, _ = _extract_rescue_function_spans(txt, context=context)
         if not spans:
             raise RuntimeError(f"Initramfs rescue invariant verification failed ({context}): missing rescue() function body")
         if len(spans) > 1:
@@ -1240,12 +1256,13 @@ def retarget_openwrt_initramfs_for_slots(
 
     if rescue_marker not in init_txt:
         try:
-            pre_spans = _extract_rescue_function_spans(init_txt, context="pre-patch")
+            pre_spans, pre_wrappers = _extract_rescue_function_spans(init_txt, context="pre-patch")
         except RuntimeError as exc:
             raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor") from exc
         if len(pre_spans) != 1:
             raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor")
         pre_body, body_s_ln, body_e_ln, body_mode = pre_spans[0]
+        lead_hdr, tail_sfx = pre_wrappers[0]
         if body_mode != "block":
             raise ValueError("Upstream OpenWrt initramfs /init missing expected rescue() restore_android anchor")
         try:
@@ -1275,7 +1292,18 @@ def retarget_openwrt_initramfs_for_slots(
         body_new = pre_body.replace(rescue_anchor, prefix_line + rescue_anchor + diag_after_restore, 1)
         raw_init_lines = init_txt.splitlines()
         trailing_nl = "\n" if init_txt.endswith("\n") else ""
-        new_lines = [*raw_init_lines[:body_s_ln], *body_new.splitlines(), *raw_init_lines[body_e_ln:]]
+        spliced_lines = body_new.splitlines()
+        if lead_hdr:
+            if spliced_lines:
+                spliced_lines[0] = lead_hdr + spliced_lines[0]
+            else:
+                spliced_lines = [lead_hdr]
+        if tail_sfx:
+            if spliced_lines:
+                spliced_lines[-1] = spliced_lines[-1] + tail_sfx
+            else:
+                spliced_lines = [tail_sfx]
+        new_lines = [*raw_init_lines[:body_s_ln], *spliced_lines, *raw_init_lines[body_e_ln:]]
         new_init_txt = "\n".join(new_lines) + trailing_nl
         _verify_init_rescue_invariant(new_init_txt, context="patched-init")
         by_name["init"]["data"] = new_init_txt.encode("utf-8")
@@ -1348,6 +1376,15 @@ def build_magisk_init_boot_pure_python(
     """Patch stock Android init_boot (slot _a or _b) with Magisk 28103 overlay cleanly using stdlib Python + AVB0 preservation."""
     if android_slot not in ("a", "b"):
         raise ValueError(f"Invalid android_slot {android_slot!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_,.-]{1,64}", str(usb_mode or "")):
+        raise ValueError(f"Unsafe or invalid usb_mode for boot script injection: {usb_mode!r}")
+    effective_token = (
+        (rollback_token if rollback_token is not None else secrets.token_hex(16))
+        if enable_return_b_timer
+        else ""
+    )
+    if effective_token and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", str(effective_token)):
+        raise ValueError(f"Unsafe or invalid rollback_token for boot script injection: {effective_token!r}")
     android_slot_suffix = f"_{android_slot}"
     page = 4096
     k_sz = struct.unpack_from("<I", stock_init_boot, 8)[0]
@@ -1400,11 +1437,6 @@ def build_magisk_init_boot_pure_python(
     onboot_bytes = _render_template(
         scripts_dir / "overlay-onboot.sh.tpl",
         {"__USB_MODE__": usb_mode, "__ANDROID_SLOT_SUFFIX__": android_slot_suffix},
-    )
-    effective_token = (
-        (rollback_token if rollback_token is not None else secrets.token_hex(16))
-        if enable_return_b_timer
-        else ""
     )
     return_b_bytes = _render_template(
         scripts_dir / "overlay-return-b.sh.tpl",
@@ -1633,6 +1665,25 @@ def build_profile(
         else canonical_and_bcab
     )
 
+    def _assert_pack_dir_safe(pack_dir: Path) -> None:
+        if is_link_or_reparse(pack_dir):
+            raise ValueError(f"Refusing symlink/reparse tool pack directory: {pack_dir}")
+        vman_p = pack_dir / ".verified.manifest.json"
+        if is_link_or_reparse(vman_p):
+            raise ValueError(f"Refusing symlink/reparse verified manifest: {vman_p}")
+        if vman_p.is_file():
+            vman = json.loads(vman_p.read_text(encoding="utf-8"))
+            files_map = vman.get("files") if isinstance(vman, dict) else None
+            if not isinstance(files_map, dict) or not files_map:
+                raise ValueError(f"Invalid verified pack manifest: {vman_p}")
+            for rel_name, fmeta in files_map.items():
+                fp = pack_dir / str(rel_name)
+                if not fp.is_file() or is_link_or_reparse(fp):
+                    raise FileNotFoundError(f"Missing verified pack asset: {fp}")
+                exp_sha = str((fmeta or {}).get("sha256") or "").lower()
+                if not exp_sha or sha256_file(fp) != exp_sha:
+                    raise ValueError(f"Verified pack asset SHA-256 mismatch: {fp}")
+
     rollback_path: Path | None = None
     initramfs_retargeted = False
     opp_coproc = hw.get("slot_opposite_coprocessor_populated") or {}
@@ -1640,12 +1691,13 @@ def build_profile(
     l_agdsp_zeroed_for_openwrt = False
     if profile["openwrt"]:
         owrt_pack = tools_dir / "openwrt-base"
+        _assert_pack_dir_safe(owrt_pack)
         k_path = owrt_pack / "Image-6.12.94-u30pro-p1.wrapped"
         ram_path = owrt_pack / "initramfs-f50pro-generic.cpio.lz4"
         rootfs_path = owrt_pack / "openwrt-f50pro-25.12.6-base-rootfs.ext4"
         for req in (k_path, ram_path, rootfs_path):
-            if not req.is_file():
-                raise FileNotFoundError(f"Missing OpenWrt base asset: {req}. Run fetch_assets.py first.")
+            if is_link_or_reparse(req) or not req.is_file():
+                raise FileNotFoundError(f"Missing or unsafe OpenWrt base asset: {req}. Run fetch_assets.py first.")
 
         for src_p, dst_p in bsp_sync_pairs(effective_android_slot, effective_openwrt_slot):
             sf = backup_dir / src_p
@@ -1687,16 +1739,18 @@ def build_profile(
         if initramfs_retargeted:
             (stage3 / "initramfs-retargeted-slot-a.cpio.lz4").write_bytes(ram_bytes)
 
+        boot_tpl = bytearray((backup_dir / boot_src_part).read_bytes())
+        if len(boot_tpl) < 4096:
+            raise ValueError(f"Stock {boot_src_part} smaller than v4 header page")
+        boot_tpl[44:1580] = b"loglevel=5\x00".ljust(1536, b"\x00")
+        struct.pack_into("<I", boot_tpl, 1580, 0)
         boot_ow, _ = repack_boot_v4_with_avb(
-            (backup_dir / boot_src_part).read_bytes(),
+            bytes(boot_tpl),
             kernel=k_path.read_bytes(),
             ramdisk=ram_bytes,
         )
-        hdr_ow = bytearray(boot_ow)
-        hdr_ow[44:1580] = b"loglevel=5\x00".ljust(1536, b"\x00")
-        struct.pack_into("<I", hdr_ow, 1580, 0)
         boot_ow_path = stage3 / f"{boot_ow_part}.6.12.94.img"
-        boot_ow_path.write_bytes(bytes(hdr_ow))
+        boot_ow_path.write_bytes(boot_ow)
         ops.append(_op(boot_ow_part, boot_ow_path, backup_dir=backup_dir))
 
         vb_ow, _ = repack_vendor_boot_v4(
@@ -1712,11 +1766,13 @@ def build_profile(
         ops.append(_op("fulldumpdb", rootfs_path, backup_dir=backup_dir))
 
         empty_ram = encode_lz4_legacy_stored(encode_newc_cpio([]))
-        ib_ow, _ = repack_boot_v4_with_avb((backup_dir / ib_src_part).read_bytes(), ramdisk=empty_ram)
-        ib_ow_buf = bytearray(ib_ow)
-        struct.pack_into("<I", ib_ow_buf, 1580, 0)
+        ib_tpl = bytearray((backup_dir / ib_src_part).read_bytes())
+        if len(ib_tpl) < 4096:
+            raise ValueError(f"Stock {ib_src_part} smaller than v4 header page")
+        struct.pack_into("<I", ib_tpl, 1580, 0)
+        ib_ow, _ = repack_boot_v4_with_avb(bytes(ib_tpl), ramdisk=empty_ram)
         ib_ow_path = stage3 / f"{ib_ow_part}.img"
-        ib_ow_path.write_bytes(bytes(ib_ow_buf))
+        ib_ow_path.write_bytes(ib_ow)
         ops.append(_op(ib_ow_part, ib_ow_path, method="w_force", backup_dir=backup_dir))
 
         trial_ow = build_trial_bcab(trial_base, effective_openwrt_slot, tries=3)
@@ -1727,9 +1783,11 @@ def build_profile(
         ops.append(_op("misc", trial_ow_path, method="wof", offset=MISC_BC_OFFSET, backup_dir=backup_dir))
 
     if profile["android_root"]:
-        apk_path = tools_dir / "android-pkgs" / "Magisk-canary-28103.apk"
-        if not apk_path.is_file():
-            raise FileNotFoundError(f"Missing {apk_path}; run fetch_assets.py first.")
+        apk_pack = tools_dir / "android-pkgs"
+        _assert_pack_dir_safe(apk_pack)
+        apk_path = apk_pack / "Magisk-canary-28103.apk"
+        if is_link_or_reparse(apk_path) or not apk_path.is_file():
+            raise FileNotFoundError(f"Missing or unsafe {apk_path}; run fetch_assets.py first.")
         if adb_pubkey_path is None:
             adb_pubkey_path = Path.home() / ".android" / "adbkey.pub"
         key_line, key_sha = validate_adb_pubkey(adb_pubkey_path)

@@ -2889,13 +2889,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     try:
                         chk = pm.check_for_patch_update(
                             cfg["kit_version"],
-                            mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
+                            mirror_prefix=cfg["mirror_prefix"],
                         )
                         if chk.get("update_available") and chk.get("update_kind") == "hot_patch":
                             dl = pm.apply_online_patch_update(
                                 chk,
                                 kit_store_dir=self.kit_store_dir,
-                                mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
+                                mirror_prefix=cfg["mirror_prefix"],
                                 min_tag=eff_min,
                                 log_cb=lambda m: self.log_from_worker(m, secrets=cfg["secrets"]),
                             )
@@ -3093,10 +3093,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
             def worker() -> None:
                 try:
+                    if cfg["offline"] or self._offline_event.is_set():
+                        return
                     pm = _verifier_pm()
                     res = pm.check_for_patch_update(
                         cfg["kit_version"],
-                        mirror_prefix="" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"],
+                        mirror_prefix=cfg["mirror_prefix"],
                     )
 
                     def _apply_ui_result() -> None:
@@ -3172,7 +3174,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 if cfg["offline"] or self._offline_event.is_set():
                     raise RuntimeError("离线模式下已禁止在线下载补丁。")
                 pm = _verifier_pm()
-                mirror = "" if cfg["mirror_prefix"] == "__OFFLINE__" else cfg["mirror_prefix"]
+                mirror = cfg["mirror_prefix"]
                 eff_min = pm.effective_min_tag(store_dir, cfg["bundled_kit_version"], cfg["kit_version"])
                 return pm.apply_online_patch_update(
                     info,
@@ -3665,7 +3667,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._launch_bg_task("正在生成并核对离线干跑预览...", task)
 
         def _check_reconcile_write_intent(self, session_dir: Path) -> bool:
-            """Block new flash/rollback attempts if a previous write intent did not finish cleanly until operator reconciles."""
+            """Block new flash/rollback/rescue attempts if any previous write intent did not finish cleanly until all locks are confirmed or reconciled."""
+            pending: list[tuple[Path, str, dict[str, Any]]] = []
             for sub in ("flash-run", "rollback-run", "rescue-run"):
                 ip = session_dir / "build" / sub / "active_write_intent.json"
                 if not ip.is_file():
@@ -3674,16 +3677,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     rec = json.loads(ip.read_text(encoding="utf-8"))
                 except Exception:
                     rec = {"state": "unknown"}
-                msg = (
-                    f"安全拦截：检测到上一次写入/回退/急救会话尚未闭环（{sub}/active_write_intent.json）：\n"
-                    f"• 操作：{rec.get('operation', sub)}\n"
-                    f"• 状态：{rec.get('state', 'unknown')}\n"
-                    f"• 会话编号：{rec.get('attempt_id', '')}\n\n"
-                    f"建议先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，确认设备没有被部分写入。\n"
-                    f"确认设备状态已核查完毕、允许清除未闭环锁并继续新的写入吗？"
-                )
-                if not messagebox.askyesno("未闭环写入状态核查", msg, icon="warning"):
-                    return False
+                pending.append((ip, sub, rec))
+            if not pending:
+                return True
+            items_txt = "\n".join(
+                f"• {sub}/active_write_intent.json（操作：{rec.get('operation', sub)} · 状态：{rec.get('state', 'unknown')} · 会话：{rec.get('attempt_id', '')}）"
+                for _, sub, rec in pending
+            )
+            msg = (
+                "安全拦截：检测到上一次写入/回退/急救会话尚未闭环：\n\n"
+                f"{items_txt}\n\n"
+                "建议先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，确认设备没有被部分写入。\n"
+                "确认设备状态已核查完毕、允许一次性清除以上未闭环锁并继续新的写入吗？"
+            )
+            if not messagebox.askyesno("未闭环写入状态核查", msg, icon="warning"):
+                return False
+            for ip, _, _ in pending:
                 ip.unlink(missing_ok=True)
             return True
 

@@ -2075,6 +2075,8 @@ def execute_rollback_a(
         hw_uid = (hw_rb.get("device_identity") or {}).get("unit_identity_sha256")
         if plan_uid and hw_uid and plan_uid != hw_uid:
             raise ValueError("Rollback plan device identity mismatches verified backup")
+        if execute and (not plan_uid or not hw_uid):
+            raise ValueError("Refusing rollback execute without verified plan and backup device identities")
         target_suffix = f"_{android_slot}"
         openwrt_suffix = f"_{openwrt_slot}"
 
@@ -2091,6 +2093,11 @@ def execute_rollback_a(
                 raise ValueError(f"Backup missing verified {req_p!r}; refusing controlled rollback.")
         if sha256_file(sums_path) != expected_sums_sha:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
+        verified_sums: dict[str, str] = {}
+        for s_line in sums_path.read_text(encoding="utf-8").splitlines():
+            s_parts = s_line.strip().split()
+            if len(s_parts) >= 2 and len(s_parts[0]) == 64:
+                verified_sums[s_parts[1]] = s_parts[0].lower()
 
         rollback_bin = (
             Path(plan["rollback_file"])
@@ -2104,6 +2111,9 @@ def execute_rollback_a(
             raise ValueError(f"Invalid rollback block length: {len(rb_data)} != 32")
 
         stock_misc = (backup_dir / "misc").read_bytes()
+        exp_misc_sha = verified_sums.get("misc")
+        if not exp_misc_sha or sha256_bytes(stock_misc) != exp_misc_sha:
+            raise ValueError("Backup misc SHA-256 changed after SHA256SUMS.txt verification (TOCTOU guard)")
         if len(stock_misc) < 2080:
             raise ValueError(f"Backup misc partition too small: {len(stock_misc)} B")
         parse_boot_control(stock_misc)
@@ -2128,7 +2138,8 @@ def execute_rollback_a(
                 "device_mutated": False,
                 "device_rebooted": False,
                 "plan_sha256": plan_sha256,
-                "unit_identity_sha256": (plan.get("device_identity") or plan.get("target_identity") or {}).get("unit_identity_sha256"),
+                "unit_identity_sha256": plan_uid,
+                "backup_unit_identity_sha256": hw_uid,
                 "target_partition": "misc",
                 "offset": 2048,
                 "size_bytes": 32,
@@ -2140,6 +2151,14 @@ def execute_rollback_a(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse rollback-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
+        write_json(
+            run_dir / "rollback_state.json",
+            {
+                "status": "ROLLBACK_STARTED",
+                "device_mutated": False,
+                "target_slot": target_suffix,
+            },
+        )
         rb_stage_dir = _make_private_stage_dir(run_dir, prefix=".rbstage-")
         expected_xml = parse_partition_xml(backup_dir / "partition_list.xml")
 

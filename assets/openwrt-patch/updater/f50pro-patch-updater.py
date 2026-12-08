@@ -1108,13 +1108,30 @@ def _validate_syntax(staged_path: Path, rel_path: str, *, require_live_tools: bo
         elif need_live:
             raise RuntimeError(f"Missing 'sh' binary for live shell syntax check: {rel_path}")
     elif rel_path.endswith(".uc") or rel_path.startswith("usr/libexec/rpcd/"):
-        uc_bin = shutil.which("ucode")
-        if uc_bin:
-            r = subprocess.run([uc_bin, "-c", "-o", "/dev/null", str(staged_path)], capture_output=True, text=True, timeout=10)
-            if r.returncode != 0:
-                raise ValueError(f"ucode syntax error in {rel_path}: {r.stderr.strip()}")
-        elif need_live:
-            raise RuntimeError(f"Missing 'ucode' binary for live ucode syntax check: {rel_path}")
+        is_sh_rpcd = False
+        if not rel_path.endswith(".uc"):
+            head = staged_path.read_bytes()[:128].lstrip()
+            first_line = head.splitlines()[0] if head.splitlines() else b""
+            if first_line.startswith(b"#!") and b"ucode" not in first_line and (
+                b"/sh" in first_line or b" sh" in first_line or b"/ash" in first_line
+            ):
+                is_sh_rpcd = True
+        if is_sh_rpcd:
+            sh_bin = shutil.which("sh")
+            if sh_bin:
+                r = subprocess.run([sh_bin, "-n", str(staged_path)], capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    raise ValueError(f"Shell rpcd syntax error in {rel_path}: {r.stderr.strip()}")
+            elif need_live:
+                raise RuntimeError(f"Missing 'sh' binary for live rpcd syntax check: {rel_path}")
+        else:
+            uc_bin = shutil.which("ucode")
+            if uc_bin:
+                r = subprocess.run([uc_bin, "-c", "-o", "/dev/null", str(staged_path)], capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    raise ValueError(f"ucode syntax error in {rel_path}: {r.stderr.strip()}")
+            elif need_live:
+                raise RuntimeError(f"Missing 'ucode' binary for live ucode syntax check: {rel_path}")
     elif rel_path.endswith(".js"):
         node_bin = shutil.which("node")
         if node_bin:
@@ -1160,6 +1177,9 @@ def _reload_services_if_live(services: list[str], *, synchronous_rpcd: bool = Fa
                 cmds.append("( [ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload )")
             else:
                 cmds.append("(sleep 1 && /etc/init.d/rpcd reload) >/dev/null 2>&1 </dev/null &")
+        elif svc == "f50pro-updater":
+            # Delay updater daemon restart slightly so in-flight apply/rollback workers finish persisting state first.
+            cmds.append("( [ ! -x /etc/init.d/f50pro-updater ] || ((sleep 1 && /etc/init.d/f50pro-updater restart) >/dev/null 2>&1 </dev/null &) )")
         else:
             cmds.append(f"( [ ! -x /etc/init.d/{svc} ] || /etc/init.d/{svc} restart )")
     res = subprocess.run([sh_bin, "-c", " && ".join(cmds)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)

@@ -978,10 +978,12 @@ def provision_android(
             )
         ttyd_pw_sha256 = hashlib.sha256(ttyd_pw.encode("utf-8")).hexdigest()
 
-        tmp_90 = out_dir / "stage3" / "90-ufi-tools.sh"
-        tmp_dm = out_dir / "stage3" / "ufi-tools-daemon.sh"
-        tmp_login = out_dir / "stage3" / "ufi-ttyd-login.sh"
-        tmp_hash = out_dir / "stage3" / "ufi-ttyd.sha256"
+        stage3_dir = out_dir / "stage3"
+        stage3_dir.mkdir(parents=True, exist_ok=True)
+        tmp_90 = stage3_dir / "90-ufi-tools.sh"
+        tmp_dm = stage3_dir / "ufi-tools-daemon.sh"
+        tmp_login = stage3_dir / "ufi-ttyd-login.sh"
+        tmp_hash = stage3_dir / "ufi-ttyd.sha256"
         tmp_90.write_text(s90, encoding="utf-8", newline="\n")
         tmp_dm.write_text(daemon_txt, encoding="utf-8", newline="\n")
         tmp_login.write_text(ttyd_login_txt, encoding="utf-8", newline="\n")
