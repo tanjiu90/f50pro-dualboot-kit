@@ -54,9 +54,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.2.12`)
+## Supported Host OSes & Selectable Downloads (`v1.2.13`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.12`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.13`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -67,7 +67,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.2.12`)
+### Selectable Release Packs (`v1.2.13`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -82,7 +82,7 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `c1b0a739aafe` |
 
-> **可选签名 BTF + eBPF 内核升级包（`v1.2.12` 免线刷热升级）**：Release `v1.2.12` 额外附带已通过 `usign` Ed25519 签名的 `f50pro-kernel-6.12.94-u30pro-p1-btf.tar.gz`（SHA-256 前缀 `a7fe3d5fc70d`，附 `.sig` / `.sha256`；开启 Minimal BTF + eBPF + `honk`/`dae` 支持）。已刷机的设备**无需电脑重新线刷**：先在 LuCI「硬件与扩展 → 扩展热拔插 → 检查在线更新」将 `sys-upgrade` 升级至 **`1.0.8-hardened`**，再在 LuCI「系统管理 → 系统与内核升级」上传刷入即可（自动保留当前 `_a`/`_b` 槽位 Ramdisk 与原版内核备份，支持一键回退）。
+> **LuCI 商店一键批量 OTA 与自动消失通知（`v1.2.13` / `addon-ui 1.2.12-unified`）**：Modular 扩展商店新增 **「一键全部更新 (N)」** 后台批量签名升级（仅升级已安装扩展、依赖拓扑排序并将 `addon-ui` 置尾、总预算/锁/剩余空间与降级防护），并将全页操作反馈重构为自动消失悬浮提示；同时保留 `usign` Ed25519 签名的可选 Minimal BTF + eBPF + `honk`/`dae` 内核热升级包 `f50pro-kernel-6.12.94-u30pro-p1-btf.tar.gz`（SHA-256 前缀 `a7fe3d5fc70d`，附 `.sig` / `.sha256`）。已刷机设备**无需电脑重新线刷**：可在 LuCI「硬件与扩展 → 扩展热拔插 → 检查在线更新」直接在线升级；若需刷入 BTF 内核，确保 `sys-upgrade >= 1.0.8-hardened` 后在「系统管理 → 系统与内核升级」上传刷入即可（自动保留当前 `_a`/`_b` 槽位 Ramdisk 与原版内核备份，支持一键回退）。
 
 ---
 
@@ -91,8 +91,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.2.12 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.12
-git clone --branch v1.2.12 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.2.13 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.13
+git clone --branch v1.2.13 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
