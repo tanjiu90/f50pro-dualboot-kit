@@ -54,9 +54,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.2.15`)
+## Supported Host OSes & Selectable Downloads (`v1.2.16`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.15`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.2.16`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -67,7 +67,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.2.15`)
+### Selectable Release Packs (`v1.2.16`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -82,6 +82,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `c1b0a739aafe` |
 
+> **修复干跑预览崩溃（`v1.2.16`）**：`v1.2.11`–`v1.2.15` 在下载并校验工具包后，执行 `kit.py plan` 或图形版「生成并核对干跑预览」会报 `NameError: name 'json' is not defined`，三个方案均受影响；本版已修复并补充回归测试。仅修复电脑端刷机工具，底包与扩展功能不变，已刷好的设备无需重刷。
+
 > **IMS Wi-Fi 通话内置本地 SIP 语音网关与升级密钥保留（`v1.2.15` / 语音扩展 `0.3.0-voice-hardened` + `sys-upgrade 1.0.9-hardened`）**：Wi-Fi 通话与短信扩展新增纯 Go 内置本地 SIP 语音网关 B2BUA（支持多接口精确隔离、Digest 认证防重放、并行振铃与 `2xx` ACK 可靠重传）、AMR-WB/AMR-NB/G.711 媒体桥接（含 `mode-set` 协商与 DTX 时序透传），以及 LuCI 语音通话/一键回拨/SIP 注册分机控制台，并配备 `/lib/upgrade/keep.d/` 升级密钥保留；`sys-upgrade 1.0.9-hardened` 同步补充 RootFS 双槽升级时自动保留 `sip.secret` 与 `call-history.json`，同时完整保留 `usign` Ed25519 签名的可选 Minimal BTF + eBPF + `honk`/`dae` 内核热升级包 `f50pro-kernel-6.12.94-u30pro-p1-btf.tar.gz`（SHA-256 前缀 `a7fe3d5fc70d`，附 `.sig` / `.sha256`）。已刷机设备**无需电脑重新线刷**：在 LuCI「硬件与扩展 → 扩展热拔插 → 检查在线更新」即可在线平滑更新；如需刷入 BTF 内核，确保 `sys-upgrade >= 1.0.8-hardened`（推荐 `1.0.9-hardened`）后在「系统管理 → 系统与内核升级」上传刷入即可（自动保留当前 `_a`/`_b` 槽位 Ramdisk 与原版内核备份，支持一键回退）。
 
 ---
@@ -91,8 +93,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.2.15 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.15
-git clone --branch v1.2.15 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.2.16 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.2.16
+git clone --branch v1.2.16 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
