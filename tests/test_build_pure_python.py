@@ -1,8 +1,11 @@
 """Pure-Python offline builder and parser roundtrip tests across all 3 F50 Pro profiles."""
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
+
+import pytest
 
 from build_images import build_profile
 from common import (
@@ -16,6 +19,7 @@ from common import (
     parse_boot_control,
     parse_newc_cpio,
 )
+from fetch_assets import _build_extracted_manifest
 from inspect_backup import inspect_backup_dir
 
 
@@ -152,3 +156,57 @@ def test_build_profile_3_dual_full(synthetic_env: dict[str, Path]) -> None:
     entries = {e["name"]: e for e in parse_newc_cpio(decompress_lz4_legacy(ib[4096 : 4096 + r_sz]))}
     assert "overlay.d/sbin/f50pro-known-good-b-bcab.bin" in entries
     assert b'[ "1" = "1" ]' in entries["overlay.d/sbin/f50pro-test-return-b.sh"]["data"]
+
+
+def _write_verified_manifests(tools_dir: Path) -> None:
+    """Leave the same .verified.manifest.json that a real fetch_assets run writes next to each extracted pack."""
+    for pack in ("openwrt-base", "android-pkgs"):
+        pack_dir = tools_dir / pack
+        manifest = _build_extracted_manifest(pack_dir, "0" * 64)
+        (pack_dir / ".verified.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize("profile_id", list(PROFILES))
+def test_build_profile_with_fetched_pack_manifests(synthetic_env: dict[str, Path], profile_id: str) -> None:
+    """Issue #11: every profile must plan successfully once fetch_assets has written its verified manifests."""
+    _write_verified_manifests(synthetic_env["tools_dir"])
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id=profile_id,
+        out_dir=synthetic_env["out_dir"] / "fetched",
+        tools_dir=synthetic_env["tools_dir"],
+        adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    assert plan["operations"]
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "asset"),
+    [
+        ("1-android-ufi", "android-pkgs/Magisk-canary-28103.apk"),
+        ("2-dual-stock-openwrt", "openwrt-base/openwrt-f50pro-25.12.6-base-rootfs.ext4"),
+    ],
+)
+def test_build_profile_rejects_pack_drift_from_manifest(
+    synthetic_env: dict[str, Path], profile_id: str, asset: str
+) -> None:
+    """Assets modified or removed after verification must stop the plan instead of being flashed."""
+    tools_dir = synthetic_env["tools_dir"]
+    _write_verified_manifests(tools_dir)
+    asset_path = tools_dir / asset
+
+    def _plan() -> None:
+        build_profile(
+            backup_dir=synthetic_env["backup_dir"],
+            profile_id=profile_id,
+            out_dir=synthetic_env["out_dir"] / "drift",
+            tools_dir=tools_dir,
+            adb_pubkey_path=synthetic_env["adb_pubkey"],
+        )
+
+    asset_path.write_bytes(asset_path.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        _plan()
+    asset_path.unlink()
+    with pytest.raises(FileNotFoundError, match="Missing verified pack asset"):
+        _plan()
