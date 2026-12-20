@@ -64,9 +64,23 @@ from gui.github_updater import (  # noqa: E402
     download_and_verify_kit_release,
     fetch_latest_release_info,
     normalize_mirror_prefix,
+    parse_semver,
     resolve_kit_version,
     verify_cached_kit_tree,
     verify_kit_compatibility,
+)
+from gui.issue_report import (  # noqa: E402
+    ISSUES_URL,
+    build_issue_report,
+    build_issue_url,
+    collect_host_facts,
+    describe_failure,
+    failed_check_names,
+    failure_location,
+    fetch_recent_issues,
+    find_matching_issue,
+    parse_worker_failure,
+    sanitize_public_text,
 )
 from gui.patch_manager import (  # noqa: E402
     apply_online_patch_update,
@@ -931,9 +945,12 @@ def _install_worker_memory_finder(
     sys.meta_path.insert(0, _WorkerVerifiedMemoryFinder(kit_root, blobs, allow_scripts_bare=allow_scripts_bare))
 
 
-def _emit_worker_error(err_type: str, message: str) -> None:
+def _emit_worker_error(err_type: str, message: str, where: str = "") -> None:
     safe_msg = sanitize_diagnostic_text(message)
-    envelope = json.dumps({"worker_error": True, "error_type": err_type, "message": safe_msg}, ensure_ascii=False)
+    # The envelope feeds the public report: scrub the original text, not the already shortened log line.
+    envelope = json.dumps(
+        {"worker_error": True, "error_type": err_type, "message": sanitize_public_text(message), "where": where}, ensure_ascii=False
+    )
     print(f"[ERR] {err_type}: {safe_msg}", file=sys.stderr, flush=True)
     print(envelope, file=sys.stderr, flush=True)
 
@@ -1210,7 +1227,7 @@ def _dispatch_embedded_script(mode_flag: str, argv: list[str]) -> int:
         _emit_worker_error("SystemExit", str(code))
         return 1
     except BaseException as exc:
-        _emit_worker_error(type(exc).__name__, str(exc))
+        _emit_worker_error(type(exc).__name__, str(exc), failure_location(exc))
         return 1
     finally:
         if prev_cwd is not None:
@@ -1456,6 +1473,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._active_cancel_event: threading.Event | None = None
             self.active_is_flash = False
             self.last_diag: dict[str, Any] | None = None
+            self._failed_worker_output = ""
+            self._last_failure: dict[str, Any] | None = None
+            self._report_running = False
             self.last_usb_state: dict[str, Any] = {"state": "unknown", "query_ok": True, "present_modes": [], "label": "正在检测 USB 设备...", "issues": []}
             self._last_drv_store: dict[str, Any] | None = None
             self._radar_running = False
@@ -1707,6 +1727,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             tk.Label(prog_row, textvariable=self.status_step_var, bg=PALETTE["bg"], fg=PALETTE["text"], font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
             self.stop_btn = ttk.Button(prog_row, text="停止当前任务", command=self._action_stop_task, state="disabled")
             self.stop_btn.pack(side="right", padx=(6, 0))
+            ttk.Button(prog_row, text="反馈问题", command=self._action_report_issue).pack(side="right", padx=(6, 0))
             ttk.Button(prog_row, text="导出脱敏报告", command=self._action_export_diag).pack(side="right", padx=(6, 0))
             ttk.Button(prog_row, text="清空日志", command=self._clear_log).pack(side="right")
 
@@ -1748,6 +1769,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self.diag_fix_btn.pack(side="left", padx=(0, 8))
             self.diag_export_btn = ttk.Button(diag_btn_row, text="导出脱敏诊断报告", style="Action.TButton", command=self._action_export_diag)
             self.diag_export_btn.pack(side="left", padx=(0, 8))
+            self.diag_report_btn = ttk.Button(diag_btn_row, text="反馈问题", style="Action.TButton", command=self._action_report_issue)
+            self.diag_report_btn.pack(side="left", padx=(0, 8))
             ttk.Button(diag_btn_row, text="关闭提示", command=self._hide_diag_banner).pack(side="right")
 
             # --- Main Notebook (4 Scrollable Guided Tabs) ---
@@ -2459,6 +2482,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["F50PRO_GUI_WORKER"] = "1"
             env["F50PRO_ACTIVE_PATCH_ROOT"] = str(cfg["kit_root"])
             env["F50PRO_ACTIVE_PATCH_TAG"] = str(cfg["kit_version"])
             if cfg["kit_root"] != bundled_kit_root().resolve() and self.active_kit_sha256:
@@ -2779,7 +2803,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if timed_out.is_set():
                 msg = f"[ERR] Non-flash worker subprocess timed out after {int(timeout_sec or 0)}s and was terminated."
                 combined = f"{combined}\n{msg}" if combined else msg
+                self._failed_worker_output = combined
                 return 124, combined
+            self._failed_worker_output = combined if rc != 0 else ""
             if cancel_ev.is_set():
                 return (rc if isinstance(rc, int) and rc != 0 else -15), combined
             return rc, combined
@@ -2804,6 +2830,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 messagebox.showerror("配置无效", str(exc))
                 return
             self._hide_diag_banner()
+            self._failed_worker_output = ""
             self._set_busy(True, title, is_flash=is_flash)
             self.log_ui(f"[INFO] ▶ {title}", "INFO")
 
@@ -2817,11 +2844,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 except _DiagnosedTaskError as dexc:
                     self.log_from_worker(f"[ERR] {dexc}", "ERR", secrets=cfg["secrets"], extra_redact_paths=redact_paths)
                     diag = dexc.diag
+                    self._record_failure(title, cfg, dexc, diag)
                     self._post_ui("call", lambda: self._show_diag_banner(diag))
                 except Exception as exc:
                     err_text = str(exc)
                     self.log_from_worker(f"[ERR] {err_text}", "ERR", secrets=cfg["secrets"], extra_redact_paths=redact_paths)
                     diag = diagnose_failure(err_text)
+                    self._record_failure(title, cfg, exc, diag)
                     self._post_ui("call", lambda: self._show_diag_banner(diag))
                 finally:
                     def finish() -> None:
@@ -2833,6 +2862,186 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     self._post_ui("call", finish)
 
             threading.Thread(target=wrapper, daemon=True).start()
+
+        def _public_scrub_args(self, cfg: dict[str, Any]) -> dict[str, Any]:
+            """Values from the form that must never reach a public report."""
+            ssid = cfg["wifi_ssid"]
+            return {
+                "secrets": [*cfg["secrets"], *([ssid] if ssid != "F50Pro-OpenWrt" else [])],
+                "redact_paths": [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None],
+            }
+
+        def _record_failure(self, title: str, cfg: dict[str, Any], exc: Exception, diag: dict[str, Any]) -> None:
+            """Remember the scrubbed cause of the failed task for the issue dialog and the exported report."""
+            try:
+                output = self._failed_worker_output
+                worker = parse_worker_failure(output)
+                if worker and worker["error_type"] not in ("SystemExit", "UsageError"):
+                    cause = worker
+                else:
+                    # The worker ended without an exception (timeout, failed check): pair the summary with its last line.
+                    tail = [ln.strip() for ln in output.splitlines() if ln.strip() and not ln.strip().startswith(("{", "}"))][-1:]
+                    summary = str(exc).split("\n")[0] if output else str(exc)
+                    cause = {"error_type": type(exc).__name__, "message": "\n".join([summary, *tail]), "where": failure_location(exc)}
+                self._last_failure = describe_failure(
+                    step=title,
+                    profile=cfg["profile"],
+                    diagnosis_code=str(diag.get("code") or ""),
+                    failed_checks=failed_check_names(output),
+                    **cause,
+                    **self._public_scrub_args(cfg),
+                )
+            except Exception as rec_exc:
+                self.log_from_worker(f"[WARN] 未能记录失败详情：{type(rec_exc).__name__}", "WARN")
+
+        def _action_report_issue(self) -> None:
+            """Collect a scrubbed report, look for updates and duplicates, then let the user review it."""
+            if self.active_is_flash:
+                messagebox.showwarning("任务进行中", "正在写入设备，请等待完成后再反馈。")
+                return
+            failure = self._last_failure
+            if failure is None:
+                if messagebox.askyesno("还没有报错记录", "这次打开程序后还没有任务失败，没有可以自动填写的内容。\n要打开问题页面手动填写吗？"):
+                    webbrowser.open(ISSUES_URL)
+                return
+            if self._report_running:
+                return
+            try:
+                cfg = self._snapshot_config()
+            except Exception as exc:
+                messagebox.showerror("配置无效", str(exc))
+                return
+            self._report_running = True
+            self.log_ui("[INFO] ▶ 正在整理反馈内容（不会自动上传）...", "INFO")
+            offline = bool(cfg["offline"] or self._offline_event.is_set())
+
+            def worker() -> None:
+                match: dict[str, Any] | None = None
+                newer_tag = ""
+                checked = False
+                try:
+                    facts = collect_host_facts(cfg["session_dir"])
+                except Exception as exc:
+                    facts = {"环境": f"采集失败 {type(exc).__name__}"}
+                if not offline:
+                    try:
+                        match = find_matching_issue(failure, fetch_recent_issues())
+                        tag = fetch_latest_release_info(timeout=8.0)["tag"]
+                        latest, current = parse_semver(tag), parse_semver(cfg["kit_version"])
+                        newer_tag = tag if latest and current and latest > current else ""
+                        checked = True
+                    except Exception as exc:
+                        self.log_from_worker(f"[WARN] 无法连接 GitHub 查询重复问题：{type(exc).__name__}", "WARN")
+                report = build_issue_report(failure, kit_version=cfg["kit_version"], source="图形版", host_facts=facts)
+
+                def show() -> None:
+                    self._report_running = False
+                    self._show_report_dialog(report, match=match, newer_tag=newer_tag, checked=checked, offline=offline)
+
+                self._post_ui("call", show)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _show_report_dialog(
+            self, report: dict[str, str], *, match: dict[str, Any] | None, newer_tag: str, checked: bool, offline: bool
+        ) -> tk.Toplevel:
+            """Show exactly what would become public. The user edits it and submits in the browser."""
+            dlg = tk.Toplevel(self.root, bg=PALETTE["bg"], padx=14, pady=12)
+            dlg.title("反馈问题")
+            dlg.geometry("760x620")
+            dlg.minsize(620, 480)
+            dlg.transient(self.root)
+
+            same_open = bool(match and match["kind"] == "same" and match["open"])
+            notices: list[tuple[str, str]] = []
+            if newer_tag:
+                notices.append(("warn", f"有新版本 {newer_tag}，这个问题可能已经修好。建议先关闭本窗口，点「检查更新」后再试一次。"))
+            if same_open:
+                notices.append(("info", f"已经有人反馈过同样的问题：#{match['number']} {match['title']}"))
+            elif match and match["kind"] == "same":
+                notices.append(("info", f"同样的问题以前反馈过，已经关闭：#{match['number']} {match['title']}"))
+            elif match:
+                notices.append(("info", f"可能是同一个问题：#{match['number']} {match['title']}"))
+            if offline:
+                notices.append(("warn", "当前是离线模式，不能打开网页。可以先复制内容，联网后再提交。"))
+            elif not checked:
+                notices.append(("warn", "没能连上 GitHub，不确定是否有人反馈过。"))
+
+            tk.Label(
+                dlg,
+                text="下面就是会公开的全部内容，可以修改。密码、序列号和本机路径已自动隐藏，提交前请再看一遍。",
+                bg=PALETTE["bg"], fg=PALETTE["text"], font=("Microsoft YaHei UI", 9), justify="left", anchor="w", wraplength=720,
+            ).pack(fill="x", pady=(0, 6))
+            for kind, text in notices:
+                tk.Label(
+                    dlg, text=text, bg=PALETTE[f"{kind}_bg"], fg=PALETTE[f"{kind}_fg"], font=("Microsoft YaHei UI", 9, "bold"),
+                    justify="left", anchor="w", wraplength=700, padx=10, pady=6,
+                ).pack(fill="x", pady=(0, 6))
+
+            # Buttons first, so that a small window never hides them.
+            btn_row = tk.Frame(dlg, bg=PALETTE["bg"])
+            btn_row.pack(side="bottom", fill="x", pady=(10, 0))
+            tk.Label(
+                dlg, text="需要 GitHub 账号。没有账号的话，点「复制内容」发到交流群也可以。",
+                bg=PALETTE["bg"], fg=PALETTE["muted"], font=("Microsoft YaHei UI", 9), anchor="w",
+            ).pack(side="bottom", fill="x", pady=(8, 0))
+
+            title_var = tk.StringVar(value=report["title"])
+            ttk.Entry(dlg, textvariable=title_var, font=("Microsoft YaHei UI", 10)).pack(fill="x", pady=(0, 6))
+            body_box = scrolledtext.ScrolledText(dlg, height=10, font=("Microsoft YaHei UI", 9), wrap="word", relief="solid", borderwidth=1, padx=8, pady=6)
+            body_box.insert("1.0", report["body"])
+            body_box.pack(fill="both", expand=True)
+
+            def final_text() -> tuple[str, str]:
+                """Scrub again: the user may have pasted private values while editing."""
+                try:
+                    scrub = self._public_scrub_args(self._snapshot_config())
+                except Exception:
+                    scrub = {"secrets": [s for s in (self.webui_pw_var.get(), self.wifi_pw_var.get(), self.custom_root_pw_var.get()) if s]}
+                title = sanitize_public_text(title_var.get(), **scrub).strip()
+                body = sanitize_public_text(body_box.get("1.0", "end-1c"), **scrub)
+                title_var.set(title)
+                body_box.delete("1.0", "end")
+                body_box.insert("1.0", body)
+                return title, body
+
+            def copy_text(title: str, body: str) -> None:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(f"{title}\n\n{body}")
+
+            def open_page(url: str) -> None:
+                if not webbrowser.open(url):
+                    messagebox.showinfo("没能打开浏览器", f"内容已复制。请自己打开下面的网址，粘贴后提交：\n{ISSUES_URL}", parent=dlg)
+
+            def on_copy() -> None:
+                copy_text(*final_text())
+                messagebox.showinfo("已复制", "反馈内容已复制，可以直接粘贴。", parent=dlg)
+
+            def on_new() -> None:
+                title, body = final_text()
+                copy_text(title, body)
+                url = build_issue_url(title, body)
+                if url is None:
+                    url = build_issue_url(title[:120], "（请删掉这一行，按 Ctrl+V 粘贴反馈内容）") or f"{ISSUES_URL}/new"
+                    messagebox.showinfo("内容较长", "内容太长，没法自动填好，已经帮你复制。\n网页打开后，请在正文里按 Ctrl+V 粘贴。", parent=dlg)
+                open_page(url)
+
+            def on_existing() -> None:
+                copy_text(*final_text())
+                messagebox.showinfo("已复制", "网页打开后，如果有新的情况，可以在评论里按 Ctrl+V 粘贴反馈内容。", parent=dlg)
+                open_page(match["url"])
+
+            state = "disabled" if offline else "normal"
+            ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right")
+            ttk.Button(btn_row, text="复制内容", command=on_copy).pack(side="right", padx=(0, 8))
+            if match:
+                ttk.Button(
+                    btn_row, text=f"查看已有问题 #{match['number']}", style="Primary.TButton" if same_open else "Action.TButton", command=on_existing, state=state
+                ).pack(side="left", padx=(0, 8))
+            ttk.Button(
+                btn_row, text="仍然新建" if same_open else "打开 GitHub 提交", style="Action.TButton" if same_open else "Primary.TButton", command=on_new, state=state
+            ).pack(side="left")
+            return dlg
 
         def _action_stop_task(self) -> None:
             if self.active_is_flash:
@@ -4456,6 +4665,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             cfg = self._snapshot_config()
             log_snapshot = "\n".join(self.full_log_lines[-200:])
             diag_snap = dict(self.last_diag) if isinstance(self.last_diag, dict) else None
+            failure_snap = dict(self._last_failure) if self._last_failure else None
 
             def worker() -> None:
                 try:
@@ -4465,10 +4675,11 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                         log_tail=log_snapshot,
                         secrets=cfg["secrets"],
                         last_diag=diag_snap,
+                        failure=failure_snap,
                     )
                     Path(out_path).write_text(report, encoding="utf-8")
-                    self.log_from_worker("[OK] 已导出脱敏诊断报告（仅含白名单字段与结构化事件）。", "OK")
-                    self._post_ui("call", lambda: messagebox.showinfo("导出成功", f"脱敏诊断报告已保存：\n{out_path}\n仅含白名单诊断字段与结构化事件，可直接用于排查。"))
+                    self.log_from_worker("[OK] 已导出脱敏诊断报告（含清理后的报错，不含完整日志）。", "OK")
+                    self._post_ui("call", lambda: messagebox.showinfo("导出成功", f"脱敏诊断报告已保存：\n{out_path}\n包含环境信息和清理后的报错，不含完整日志，可直接用于排查。"))
                 except Exception as exc:
                     self.log_from_worker(f"[ERR] 导出脱敏诊断报告失败：{exc}", "ERR", secrets=cfg["secrets"])
                     self._post_ui("call", lambda err=str(exc): messagebox.showerror("导出脱敏诊断报告失败", err))

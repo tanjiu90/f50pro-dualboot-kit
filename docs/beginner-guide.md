@@ -386,3 +386,9 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
   --credentials-file build\my-f50pro\build\openwrt-credentials.json `
   --openclash
 ```
+
+### Q6：按提示处理了还是失败，怎么反馈问题？
+- **图形版**：失败后点「反馈问题」。程序会整理好报错内容，先查有没有新版本、有没有人反馈过，再显示将要公开的全部内容。你检查、修改后点「打开 GitHub 提交」，最后在网页上自己点提交。
+- **命令行版**：失败时会在最后打印一份整理好的报告和填好的链接，打开链接检查后提交即可。
+- **没有 GitHub 账号**：点「复制内容」，或用「导出脱敏诊断报告」保存成 txt，发给交流群或开发者。
+- 程序不会自动上传任何内容。密码、IMEI、序列号、Wi-Fi 名称和本机路径会自动隐藏，但 GitHub 上的内容所有人都能看到，提交前请自己再看一遍。

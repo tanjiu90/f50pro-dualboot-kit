@@ -24,6 +24,9 @@ from typing import Any, Callable
 
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 _SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
+# Shapes of ZTE model and firmware names that may appear in an exported or public report.
+EXPORT_MODEL_RE = re.compile(r"^[A-Z]{1,4}\d{2,5}[A-Z]{0,2}$")
+EXPORT_FIRMWARE_RE = re.compile(r"^(?:(?:BD_|CR_)?[A-Z]{1,6}\d{3,5}|F50Pro)[A-Za-z0-9._-]{0,36}$")
 
 
 def _no_window_kwargs() -> dict[str, Any]:
@@ -1652,6 +1655,20 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
+    if "unsupported model_name=" in low or "non-mu3356 endpoint" in low:
+        return {
+            "code": "UNSUPPORTED_DEVICE_MODEL",
+            "title": "这台设备的型号不受支持，已停止操作",
+            "cause": "原厂后台返回的型号不是 MU3356。名字相近的机型（例如 MU3353）启动方式不同，本工具没有验证过，强行继续可能导致无法开机。",
+            "steps": [
+                "请不要绕过型号检查，也不需要重装驱动或更换数据线，设备没有被改动。",
+                "如果机身标签写的就是 MU3356，请拔掉其他中兴设备后再试一次。",
+                "点击「反馈问题」，把型号和固件版本告诉开发者。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
     if "active_write_intent" in low or "未闭环写入锁" in text or "refusing to clear write locks" in low:
         return {
             "code": "INTERRUPTED_WRITE_LOCK",
@@ -1937,10 +1954,10 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     return {
         "code": "GENERIC_FAILURE",
         "title": "执行遇到异常",
-        "cause": "请查看日志末尾红色报错信息，或导出脱敏诊断报告发给群友/开发者快速定位。",
+        "cause": "程序没能自动判断原因，日志末尾的红色文字是具体报错。",
         "steps": [
             "先点击「一键拉取并完成全部体检」确认驱动、设备连接和空间均为绿灯。",
-            "点击下方「导出脱敏诊断报告」自动隐藏密码、设备标识与隐私路径后保存为 txt。",
+            "仍然失败请点击「反馈问题」：程序会自动填好内容并隐藏隐私，由你检查后提交。没有 GitHub 账号可以改用「导出脱敏诊断报告」。",
         ],
         "fix_action": "export_diag",
         "fix_label": "导出脱敏诊断报告",
@@ -2068,21 +2085,22 @@ def build_sanitized_diagnostic_report(
     log_tail: str,
     secrets: list[str] | None = None,
     last_diag: dict[str, Any] | None = None,
+    failure: dict[str, Any] | None = None,
 ) -> str:
-    """Collect strict allowlisted host diagnostics + fixed enum event codes (ZERO free-form text or unvalidated values)."""
+    """Collect allowlisted host diagnostics, enum event codes and the last failure (already scrubbed by issue_report)."""
     driver_info = inspect_unisoc_drivers()
     usb_info = detect_usb_device_state(probe_network=True)
     disk_info = check_disk_space(workspace_dir)
     safe_web = _sanitize_webui_identity(usb_info.get("webui_info"))
     raw_model = (safe_web or {}).get("model_name") or ""
-    exported_model = "MU3356" if raw_model == "MU3356" else ("<NON_MU3356_MODEL>" if raw_model else None)
+    exported_model = raw_model if EXPORT_MODEL_RE.match(raw_model) else ("<OTHER_MODEL>" if raw_model else None)
     raw_ver = (safe_web or {}).get("cr_version") or ""
-    exported_ver = raw_ver if (raw_ver and re.match(r"^(?:BD_|CR_)?MU3356[A-Za-z0-9._-]{0,36}$", raw_ver)) else ("<OTHER_VERSION>" if raw_ver else None)
+    exported_ver = raw_ver if EXPORT_FIRMWARE_RE.match(raw_ver) else ("<OTHER_VERSION>" if raw_ver else None)
     redact_paths: list[str | Path] = [workspace_dir, workspace_dir.parent, Path.home()]
     events = extract_typed_diagnostic_events(log_tail, secrets=secrets, extra_redact_paths=redact_paths)
 
     payload: dict[str, Any] = {
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "platform": sys.platform,
         "python": sys.version.split()[0],
@@ -2111,10 +2129,11 @@ def build_sanitized_diagnostic_report(
             "webui_version": exported_ver,
         },
         "last_diagnosis_code": str(last_diag.get("code") or "") if isinstance(last_diag, dict) else None,
+        "last_failure": failure,
         "typed_events": events,
     }
     raw = (
-        "=== F50 Pro 一键刷机工具脱敏诊断报告（严格白名单字段 + 固定枚举事件码） ===\n"
+        "=== F50 Pro 一键刷机工具脱敏诊断报告（白名单字段 + 固定事件码 + 清理后的报错） ===\n"
         + json.dumps(payload, indent=2, ensure_ascii=False)
         + "\n"
     )

@@ -1326,6 +1326,26 @@ def trigger_online_reboot_once(
     return _try_adb_reboot_once(tools_dir=tools_dir, adb_serial=adb_serial, timeout_budget=rem_budget)
 
 
+def _describe_reboot_attempt(reboot_info: dict[str, Any] | None, *, webui_host: str) -> str:
+    """Explain, for the `find port failed` message only, whether a reboot was sent and which model answered."""
+    if reboot_info is not None:
+        return f"reboot command was sent via {reboot_info.get('method') or 'unknown'}"
+    model = ""
+    try:
+        if normalize_webui_host(webui_host) == "auto":
+            info = discover_zte_webui_host(require_mu3356=False).get("probe_info")
+        else:
+            probes = (probe_zte_webui_host(url) for url in candidate_explicit_webui_urls(webui_host))
+            info = next((p for p in probes if p), None)
+        model = str((info or {}).get("model_name") or "").strip()
+    except Exception:
+        pass
+    if model and model.upper() != "MU3356":
+        shown = model if re.match(r"^[A-Za-z0-9._-]{1,32}$", model) else "<unexpected>"
+        return f"no reboot command was sent: unsupported model_name={shown!r}, only MU3356 is supported"
+    return f"no reboot command was sent: stock WebUI model_name={model or 'not detected'}"
+
+
 def parse_partition_xml(xml_path: Path) -> dict[str, int]:
     """Return ordered partition name -> byte capacity from spd_dump partition_list.xml.
 
@@ -2436,7 +2456,10 @@ def run_brom_backup(
                     if reboot_deadline is None:
                         reboot_deadline = time.monotonic() + 90.0
                 if FATAL_SPD_RE.search(item) and "Waiting" not in item:
-                    raise RuntimeError(f"spd_dump fatal error: {_explain_libusb_error(item.strip(), launch_meta)}")
+                    reason = _explain_libusb_error(item.strip(), launch_meta)
+                    if "find port failed" in item:
+                        reason += f" ({_describe_reboot_attempt(reboot_info, webui_host=webui_host)})"
+                    raise RuntimeError(f"spd_dump fatal error: {reason}")
             else:
                 if proc.poll() is None:
                     raise TimeoutError(f"spd_dump backup timed out after {wait_sec + 900}s; tail={tail[-10:]}")

@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,10 @@ from verify_e2e import verify_environment
 
 # Worker protocol version checked by the Windows GUI updater before activating a downloaded kit.
 KIT_PROTOCOL_VERSION = 2
+
+# Filled by main() so that a later failure report names the command and never prints these secrets.
+_FAILURE_CONTEXT: dict[str, Any] = {"command": "", "profile": "", "secrets": []}
+_SECRET_ARGS = ("webui_password", "wifi_password", "root_password", "wifi_ssid", "adb_serial")
 
 
 def _rel(p: Path) -> Path:
@@ -959,6 +964,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _merge_stdin_secrets(args)
     cmd = args.command
+    _FAILURE_CONTEXT.update(
+        command=cmd,
+        profile=getattr(args, "profile", None) or "",
+        secrets=[str(v) for v in (getattr(args, name, None) for name in _SECRET_ARGS) if v],
+    )
     exit_code = 0
     if hasattr(args, "tools_dir") and args.tools_dir is not None:
         args.tools_dir = _rel(args.tools_dir)
@@ -1241,5 +1251,35 @@ def main(argv: list[str] | None = None) -> int:
     return exit_code
 
 
+def _print_failure_report(exc: Exception) -> None:
+    """Show the scrubbed report a command-line user can submit by hand. Nothing is uploaded."""
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from gui.issue_report import build_issue_report, describe_failure, failure_location, format_cli_hint
+
+        failure = describe_failure(
+            step=f"kit.py {_FAILURE_CONTEXT['command']}",
+            error_type=type(exc).__name__,
+            message=str(exc),
+            where=failure_location(exc),
+            profile=_FAILURE_CONTEXT["profile"],
+            secrets=_FAILURE_CONTEXT["secrets"],
+            redact_paths=[REPO_ROOT, Path.cwd()],
+        )
+        version = str(read_json(MANIFEST_PATH).get("release_tag") or "")
+        print(format_cli_hint(build_issue_report(failure, kit_version=version, source="命令行版")), file=sys.stderr)
+    except Exception:
+        pass  # The original traceback above matters more than this hint.
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as cli_exc:
+        # The GUI reads the original exception from its worker and offers its own report dialog.
+        if os.environ.get("F50PRO_GUI_WORKER") == "1" or getattr(sys, "frozen", False):
+            raise
+        traceback.print_exc()
+        _print_failure_report(cli_exc)
+        raise SystemExit(1) from None
