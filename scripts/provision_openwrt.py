@@ -2210,6 +2210,12 @@ def _expected_valid_bcabs(
     expected: set[bytes] = set()
     if include_canonical_fallback:
         expected.add(build_slot_bcab_block(target_slot, trial=False))
+    # This firmware's /opt/mu300/bin/mu300-next-boot arm_linux() keeps the Linux slot at
+    # (prio=15, tries=N+1, successful=0) -- exactly build_slot_bcab_block(trial=True) -- and
+    # never sets the 0x80 successful bit, so the canonical trial block is a legitimate live
+    # preimage for a freshly booted OpenWrt slot.
+    for _canonical_t in range(1, 8):
+        expected.add(build_slot_bcab_block(target_slot, trial=True, tries=_canonical_t))
     active_off, other_off = (12, 14) if target_slot == "a" else (14, 12)
     for base in base_bcabs:
         if len(base) != 32 or base[4:8] != b"BCAB":
