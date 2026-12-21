@@ -1623,20 +1623,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             ).pack(anchor="w")
             tk.Label(
                 left_h,
-                text="支持中兴 F50 Pro (MU3356 · 已实测 B15/B28 · 支持非全新与随机 A/B 槽位) · OpenWrt 25.12.6 模块化底座 · 官方验签与热更新",
+                text="只支持 MU3356（已实测 B15/B28）· OpenWrt 25.12.6 · 官方验签与热更新",
                 bg=PALETTE["header"],
                 fg="#94A3B8",
                 font=("Microsoft YaHei UI", 9),
             ).pack(anchor="w", pady=(2, 0))
 
             right_h = tk.Frame(hdr, bg=PALETTE["header"])
-            right_h.pack(side="right")
-            ttk.Button(
+            # Packed before the title: Tk takes missing space from whatever is packed last.
+            right_h.pack(side="right", before=left_h)
+            self.update_check_btn = ttk.Button(
                 right_h,
                 text="检查更新",
                 style="Action.TButton",
                 command=lambda: self._action_check_updates(manual=True),
-            ).pack(side="left", padx=(0, 8))
+            )
+            self.update_check_btn.pack(side="left", padx=(0, 8))
             self.kit_ver_badge = tk.Label(
                 right_h,
                 text=f"工具脚本: {self.active_kit_version}",
@@ -3681,7 +3683,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
         def _validate_common_form(self, *, require_wifi: bool = False) -> bool:
             if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
-                messagebox.showerror("危险拦截", "检测到非 F50 Pro (MU3356) 机型，已禁止操作！")
+                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！")
                 return False
             if not self._trusted_runtime_available or self.tools_dir is None:
                 messagebox.showerror("受保护运行目录不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}），已禁用刷机与外部工具执行。")
@@ -4303,7 +4305,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         def _validate_device_and_runtime(self) -> bool:
             """Device/runtime gates shared by rescue actions (no Wi-Fi / root-password requirements)."""
             if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
-                messagebox.showerror("危险拦截", "检测到非 F50 Pro (MU3356) 机型，已禁止操作！")
+                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！")
                 return False
             if not self._trusted_runtime_available or self.tools_dir is None:
                 messagebox.showerror(

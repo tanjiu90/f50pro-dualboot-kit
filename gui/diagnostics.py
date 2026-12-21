@@ -1076,7 +1076,7 @@ def test_webui_password(password: str, host: str = "auto", *, timeout: float = 3
             "ok": False,
             "reason": "wrong_model",
             "resolved_host": used_host,
-            "message": f"安全拦截：{used_host} 返回机型为 {res.get('model_name') or '未知'}（非 F50 Pro / MU3356），已拒绝提交密码。",
+            "message": f"安全拦截：{used_host} 返回机型为 {res.get('model_name') or '未知'}（只支持 MU3356），已拒绝提交密码。",
         }
     if reason == "ambiguous_multiple_devices":
         return {
@@ -1243,7 +1243,7 @@ def parse_pnp_usb_devices(
                 {
                     "code": "WRONG_DEVICE_MODEL",
                     "severity": "error",
-                    "message": f"危险拦截：检测到机型为 {model}，不是中兴 F50 Pro (MU3356)！严禁跨型号刷机，否则会变砖！",
+                    "message": f"危险拦截：检测到型号为 {model}，本工具只支持 F50 Pro 的 MU3356 型号（MU3353 暂不支持）！严禁跨型号刷机，否则可能变砖！",
                 }
             )
         elif not safe_web and not rndis_err:
@@ -1659,7 +1659,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
         return {
             "code": "UNSUPPORTED_DEVICE_MODEL",
             "title": "这台设备的型号不受支持，已停止操作",
-            "cause": "原厂后台返回的型号不是 MU3356。名字相近的机型（例如 MU3353）启动方式不同，本工具没有验证过，强行继续可能导致无法开机。",
+            "cause": "原厂后台返回的型号不是 MU3356。中兴 F50 Pro 有 MU3356 和 MU3353 两种型号，目前只支持 MU3356。其他型号没有验证过，强行继续可能导致无法开机。",
             "steps": [
                 "请不要绕过型号检查，也不需要重装驱动或更换数据线，设备没有被改动。",
                 "如果机身标签写的就是 MU3356，请拔掉其他中兴设备后再试一次。",

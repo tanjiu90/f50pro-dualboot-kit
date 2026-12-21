@@ -374,6 +374,14 @@ def test_gui_failure_reaches_report_dialog(monkeypatch: pytest.MonkeyPatch, tmp_
     _run_gui_hook(monkeypatch, tmp_path, hook)
 
 
+def test_update_button_keeps_its_space_in_the_title_bar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def hook(app) -> None:
+        right = app.update_check_btn.master
+        assert right.master.pack_slaves()[0] is right, "the last packed side gets clipped when the window is narrow"
+
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
 def test_gui_failure_without_worker_exception_keeps_summary_and_last_line(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def hook(app) -> None:
         cfg = app._snapshot_config()
