@@ -15,10 +15,11 @@
 上游通用 rootfs 原生识别 `board_id` `0..5`；插卡版实机为 `board_id=6`，必须应用 [f50pro-board6.patch](../assets/openwrt-patch/f50pro-board6.patch)：
 - 将 `6` 加入 `f50pro_detected_board_id` 与 `f50pro_board_override` 允许列表；
 - 物理通道集合映射为 `'1 2 3 4'`：
-  - `6:1` -> `1 chip_select 1`（内置 eSIM 通道 1）
-  - `6:2` -> `0 psim_select 1`（外置物理 Nano-SIM 主卡通道）
-  - `6:3` -> `0 psim_select 0`（外置物理 Nano-SIM 备选路由）
-  - `6:4` -> `1 chip_select 0`（内置 eSIM 通道 2）
+  - `6:1` -> `1 chip_select 1`（内置 eSIM，LuCI 显示「内置 SIM 1」）
+  - `6:2` -> `0 psim_select 1`（内置 eSIM，LuCI 显示「内置 SIM 2」）
+  - `6:3` -> `0 psim_select 0`（外置卡槽，LuCI 显示「外置 SIM 2」）
+  - `6:4` -> `1 chip_select 0`（外置 Nano-SIM 卡槽，LuCI 显示「外置 SIM 1」）
+  - 以上与 `cellular-ui` 的 `sim-core.js` 一致，并经用户三卡实测核对（#14）；此前版本把内置与外置写反了。
 - 内核驱动参数通过 `vendor_boot_b` 的内核 `cmdline` 注入：`u30pro_sim_mux.layout=mu3356`（由 `build_images.py` 严格验证本机 DTB SHA-256 后附加）。
 
 > **实机验证口径说明**：上游工程已基于实机 `B28` 完整验证过 OpenWrt `_b`（含外置 Nano-SIM `CT 46011` 5G NR SA 上网）、Android `_a` (`Magisk 28103` + `UFI-TOOLS`) 及物理 5 秒双向切换（`VERIFIED`）；本独立仓库封装后的 `kit.py` CLI 目前已通过离线单测与安全校验，尚未在实机重跑一轮在线刷写（`UNVERIFIED` live CLI）。

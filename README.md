@@ -82,7 +82,7 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `c1b0a739aafe` |
 
-> **问题反馈（`v1.3.0`）**：图形版失败后可点「反馈问题」，程序会先查新版本和已有问题，再把清理过的报错填进 GitHub issue，由你检查后自己提交；命令行版失败时会打印同样的报告和链接。程序不会自动上传内容。导出的诊断报告也会写明报错类型和出错位置。F50 Pro 有 `MU3356` 和 `MU3353` 两种型号，目前只支持 `MU3356`。
+> **问题反馈（`v1.3.0`）**：图形版失败后可点「反馈问题」，程序会先查新版本和已有问题，再把清理过的报错填进 GitHub issue，由你检查后自己提交；命令行版失败时会打印同样的报告和链接。程序不会自动上传内容。导出的诊断报告也会写明报错类型和出错位置。F50 Pro 有 `MU3356` 和 `MU3353` 两种型号，目前只支持 `MU3356`。同时修复：热更新后备份报 `Discovery deadline expired`（#19）、中断后续跑 OpenWrt 配置被误拦（#14）；扩展 `keys-led 1.2.22`（扫卡等待 15 秒且不把搜网中的卡判为无效 #10、双出口模式断网自动重拨 #5、切回双出口残留路由 #16）、`repeater 1.1.8`（仅蜂窝下热点补开 #15）、`cellular-core 1.0.21` / `cellular-ui 1.1.20`（短信「本地 + SIM」删除 #6）。已刷机设备在 LuCI「扩展热拔插 → 检查在线更新」即可更新扩展。
 
 > **修复干跑预览崩溃（`v1.2.16`）**：`v1.2.11`–`v1.2.15` 在下载并校验工具包后，执行 `kit.py plan` 或图形版「生成并核对干跑预览」会报 `NameError: name 'json' is not defined`，三个方案均受影响；本版已修复并补充回归测试。仅修复电脑端刷机工具，底包与扩展功能不变，已刷好的设备无需重刷。
 

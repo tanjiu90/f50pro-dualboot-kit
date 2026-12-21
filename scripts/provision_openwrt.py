@@ -2227,14 +2227,19 @@ def _expected_valid_bcabs(
                 {fb_succ | (0 << 4) | 14, fb_succ | (1 << 4) | 14, fb_succ | (0 << 4) | 15, fb_succ | (1 << 4) | 15}
             )
         for fb_val in fb_cands:
-            for cur_tries in range(0, 8):
-                blk = bytearray(base)
-                blk[:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
-                blk[active_off] = 15 | (cur_tries << 4) | 0x80
-                blk[active_off + 1] &= ~1
-                blk[other_off] = fb_val
-                struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
-                expected.add(bytes(blk))
+            # The OpenWrt slot may still be on trial (successful=0, tries left) when provisioning is resumed
+            # after an interruption; only successful=0 with no tries left is unbootable (#14).
+            for cur_succ in (0x80, 0x00):
+                for cur_tries in range(0, 8):
+                    if cur_succ == 0 and cur_tries == 0:
+                        continue
+                    blk = bytearray(base)
+                    blk[:4] = f"_{target_slot}".encode("ascii") + b"\x00\x00"
+                    blk[active_off] = 15 | (cur_tries << 4) | cur_succ
+                    blk[active_off + 1] &= ~1
+                    blk[other_off] = fb_val
+                    struct.pack_into("<I", blk, 28, zlib.crc32(blk[:28]) & 0xFFFFFFFF)
+                    expected.add(bytes(blk))
     return expected
 
 

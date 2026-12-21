@@ -7121,13 +7121,14 @@ def test_pass17_remediations(tmp_path: Path, capsys) -> None:
         retarget_openwrt_initramfs_for_slots(cp_17_case_ml, android_slot="a", openwrt_slot="b")
 
     # 6. WebUI discovery fails closed on final-adapter final-port deadline expiry & enumeration error, and reboot hard-stops
-    mono_final17 = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 105.0, 105.0])
+    # Past WEBUI_DISCOVERY_DEADLINE_SEC (8 s) by the final adapter's final port.
+    mono_final17 = iter([100.0, 100.1, 100.2, 100.3, 100.4, 100.5, 110.0, 110.0])
 
     def _adv_mono17():
         try:
             return next(mono_final17)
         except StopIteration:
-            return 105.0
+            return 110.0
 
     with (
         patch.object(bb.time, "monotonic", side_effect=_adv_mono17),
@@ -7146,8 +7147,9 @@ def test_pass17_remediations(tmp_path: Path, capsys) -> None:
         ),
         patch.object(bb, "_try_openwrt_ssh_reboot_once", side_effect=AssertionError("MUST_NOT_FALLTHROUGH_SSH")) as ssh_fb_spy,
     ):
-        with pytest.raises(RuntimeError, match="Discovery deadline expired"):
-            bb.trigger_online_reboot_once(webui_password="pw")
+        # Fails closed without ending the backup (#19): nothing is sent through any channel this round,
+        # and the backup loop asks again on its next tick.
+        assert bb.trigger_online_reboot_once(webui_password="pw") is None
         ssh_fb_spy.assert_not_called()
 
     with (

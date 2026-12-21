@@ -199,6 +199,10 @@ class WebUIAuthError(RuntimeError):
     """Raised when stock ZTE WebUI explicitly rejects credentials."""
 
 
+class WebUIDiscoveryIncomplete(RuntimeError):
+    """The stock WebUI was not proven to be the only F50 Pro in time; nothing was sent, ask again later."""
+
+
 def _is_allowed_lan_ipv4(host: str) -> bool:
     """Allow only local LAN / link-local / loopback / CGNAT IPv4 addresses for stock WebUI (blocks off-LAN SSRF)."""
     try:
@@ -935,6 +939,11 @@ def resolve_webui_host(host: str | None = "auto", *, timeout: float = 1.2, deadl
     return norm
 
 
+# Finding the stock WebUI enumerates adapters through PowerShell (1-4 s cold on Windows) and then probes
+# :8080 and :80. A 2.5 s budget often expired first, and every backup attempt then aborted (#19).
+WEBUI_DISCOVERY_DEADLINE_SEC = 8.0
+
+
 def _zte_webui_login_session(
     password: str,
     host: str = "auto",
@@ -949,7 +958,7 @@ def _zte_webui_login_session(
     try:
         norm_in = normalize_webui_host(host)
         if norm_in == "auto":
-            disc = discover_zte_webui_host(timeout=min(timeout, 1.2), deadline_sec=min(max(timeout, 2.0), 4.0), require_mu3356=True)
+            disc = discover_zte_webui_host(timeout=min(timeout, 1.2), deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC, require_mu3356=True)
             resolved_host = str(disc["host"])
             source_ip = str(disc["source_ip"]) if disc.get("source_ip") else None
             if not disc.get("found"):
@@ -1073,8 +1082,10 @@ def _attempt_zte_webui_reboot_once(
         raise WebUIAuthError(f"WebUI login failed: {meta.get('raw_result', {'result': meta.get('result_code')})}")
     if meta.get("reason") == "invalid_host":
         raise ValueError(str(meta.get("detail") or "Invalid WebUI host"))
-    if meta.get("reason") in ("wrong_model", "ambiguous_multiple_devices", "incomplete_ambiguity_scan"):
+    if meta.get("reason") in ("wrong_model", "ambiguous_multiple_devices"):
         raise RuntimeError(str(meta.get("detail") or f"WebUI safety block: {meta.get('reason')}"))
+    if meta.get("reason") == "incomplete_ambiguity_scan":
+        raise WebUIDiscoveryIncomplete(str(meta.get("detail") or "WebUI discovery did not finish in time"))
     if opener is None or not meta.get("ok"):
         return None
 
@@ -1126,15 +1137,21 @@ def trigger_zte_webui_reboot(
     raw_host = (host or "").strip() or "auto"
     norm = normalize_webui_host(raw_host)
     deadline = time.monotonic() + max(0.0, timeout_sec)
+    unfinished: WebUIDiscoveryIncomplete | None = None
     while True:
         rem = deadline - time.monotonic()
-        res = _attempt_zte_webui_reboot_once(password, host=raw_host, timeout=min(2.5, max(0.5, rem)))
+        try:
+            res = _attempt_zte_webui_reboot_once(password, host=raw_host, timeout=min(2.5, max(0.5, rem)))
+        except WebUIDiscoveryIncomplete as exc:
+            unfinished, res = exc, None
         if res is not None:
             return res
         rem_after = deadline - time.monotonic()
         if rem_after <= 0.0:
             break
         time.sleep(min(1.0, rem_after))
+    if unfinished is not None:
+        raise RuntimeError(str(unfinished))
     raise RuntimeError(f"Stock WebUI unreachable at {norm}")
 
 
@@ -1312,7 +1329,12 @@ def trigger_online_reboot_once(
                 pass
         else:
             to = 2.5 if timeout_budget is None else max(0.5, min(2.5, timeout_budget))
-            res = _attempt_zte_webui_reboot_once(webui_password, host=webui_host, timeout=to)
+            try:
+                res = _attempt_zte_webui_reboot_once(webui_password, host=webui_host, timeout=to)
+            except WebUIDiscoveryIncomplete:
+                # Not yet proven to be the only F50 Pro, so no other channel may reboot anything either.
+                # Nothing was sent: the backup loop asks again on its next tick (#19).
+                return None
             if res is not None:
                 return res
 
@@ -1333,7 +1355,7 @@ def _describe_reboot_attempt(reboot_info: dict[str, Any] | None, *, webui_host: 
     model = ""
     try:
         if normalize_webui_host(webui_host) == "auto":
-            info = discover_zte_webui_host(require_mu3356=False).get("probe_info")
+            info = discover_zte_webui_host(require_mu3356=False, deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC).get("probe_info")
         else:
             probes = (probe_zte_webui_host(url) for url in candidate_explicit_webui_urls(webui_host))
             info = next((p for p in probes if p), None)

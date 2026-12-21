@@ -226,7 +226,7 @@ def test_missed_reboot_names_the_unsupported_model(monkeypatch: pytest.MonkeyPat
     """Issue #18: `find port failed` hid that no reboot was sent because the model is not MU3356."""
     import brom_backup as bb
 
-    monkeypatch.setattr(bb, "discover_zte_webui_host", lambda **k: {"probe_info": {"model_name": "MU3353"}} if k == {"require_mu3356": False} else {})
+    monkeypatch.setattr(bb, "discover_zte_webui_host", lambda **k: {"probe_info": {"model_name": "MU3353"}} if k.get("require_mu3356") is False else {})
     note = bb._describe_reboot_attempt(None, webui_host="auto")
     assert "unsupported model_name='MU3353'" in note
     assert diagnose_failure(f"spd_dump fatal error: find port failed ({note})")["code"] == "UNSUPPORTED_DEVICE_MODEL"

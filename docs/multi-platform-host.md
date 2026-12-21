@@ -99,6 +99,10 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
    .venv/bin/python scripts/kit.py backup --output-dir build/my-device/backup --spd-mode sudo --authorize-device-reboot --webui-password "<PW>"
    ```
 4. **macOS 网络服务精准关联与隔离**：`host_network.py` 通过 `networksetup -listnetworkserviceorder` 严格分离 `Hardware Port`、`BSD Device` 与用户重命名的 `Network Service` 并结合 `system_profiler SPUSBDataType` 校验 VID/PID，仅隔离真实 F50 Pro USB 接口 (`management` 模式配置 `192.168.77.12` 空网关，`internet-exit` 模式可放行路由)，并在多设备或用户自定义配置下拒绝盲目覆盖。
+5. **macOS 实测注意事项（来自 #14 用户实机反馈）**：
+   - **正式刷写建议整条命令用 `sudo`**：只给 `spd_dump` 提权（`--spd-mode sudo`）时，读回校验文件 `*_rb.bin` 归 `root` 所有，普通用户的 Python 随后读取会报 `Errno 13: Permission denied`。刷写阶段请改用 `sudo .venv/bin/python scripts/kit.py ... --spd-mode direct`。
+   - **首次连接 OpenWrt 的 USB 网络**：macOS 没有 RNDIS 驱动。如果 OpenWrt 首次启动后 USB 是 RNDIS，先连设备的 Wi-Fi，执行 `provision-openwrt` 时加 `--usb-net-mode ncm --usb-net-persist`，冷重启一次后即可用 USB 直连。
+   - **数据线**：用 USB-A 扩展坞加 A-to-C 线比较稳定，可避开 C-to-C 线重新枚举时的协商延迟。
 
 ---
 
