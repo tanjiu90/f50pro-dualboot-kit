@@ -940,7 +940,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--skip-openwrt-updater", action="store_true", help="Skip installing OpenWrt in-device patch updater")
     p_au.add_argument("--tools-dir", type=Path, default=DEFAULT_TOOLS_DIR)
     p_au.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    for p_spd in (p_bak, p_fl, p_rb, p_rs, p_au):
+        p_spd.add_argument(
+            "--confirm-mu3356",
+            action="store_true",
+            help="The label says MU3356: allow spd_dump when the stock WebUI cannot report the model",
+        )
     return parser
+
+
+def _apply_model_confirmation(args: argparse.Namespace) -> None:
+    """--confirm-mu3356: the user read MU3356 on the label, so spd_dump may start when the WebUI cannot tell."""
+    if getattr(args, "confirm_mu3356", False):
+        from brom_backup import CONFIRMED_MODEL_ENV
+
+        os.environ[CONFIRMED_MODEL_ENV] = "MU3356"
 
 
 def _merge_stdin_secrets(args: argparse.Namespace) -> None:
@@ -963,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _merge_stdin_secrets(args)
+    _apply_model_confirmation(args)
     cmd = args.command
     _FAILURE_CONTEXT.update(
         command=cmd,

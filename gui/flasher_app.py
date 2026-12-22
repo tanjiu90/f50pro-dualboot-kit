@@ -1476,6 +1476,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._failed_worker_output = ""
             self._last_failure: dict[str, Any] | None = None
             self._report_running = False
+            self._mu3356_confirmed_until = 0.0
             self.last_usb_state: dict[str, Any] = {"state": "unknown", "query_ok": True, "present_modes": [], "label": "正在检测 USB 设备...", "issues": []}
             self._last_drv_store: dict[str, Any] | None = None
             self._radar_running = False
@@ -2449,6 +2450,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             elif action == "focus_webui_password":
                 self.nb.select(self.tab_cfg)
                 self.webui_pw_entry.focus_set()
+            elif action == "confirm_mu3356":
+                self._confirm_mu3356()
             elif action == "refresh_radar":
                 self._trigger_radar_now()
             elif action == "repair_usb_network":
@@ -2479,12 +2482,35 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             else:
                 self._action_export_diag()
 
+        def _model_is_confirmed(self) -> bool:
+            """MU3356 is certain when the user confirmed the label recently, or only our OpenWrt is on the USB."""
+            if time.monotonic() < self._mu3356_confirmed_until:
+                return True
+            # Only MU3356 runs this kit's OpenWrt (1D6B:0104); a refresh unit enumerates as 19D2:1405.
+            return list(self.last_usb_state.get("present_modes") or []) == ["openwrt"]
+
+        def _confirm_mu3356(self) -> None:
+            if messagebox.askyesno(
+                "确认设备型号",
+                "请看机身标签上的型号。\n\n"
+                "只有标签写的是 MU3356 才能继续。MU3353 / MU5353（焕新版）进入刷机模式会直接变砖，请选「否」并拔掉设备。\n\n"
+                "标签上的型号是 MU3356 吗？",
+                icon="warning",
+            ):
+                self._mu3356_confirmed_until = time.monotonic() + 30 * 60
+                self.log_ui("[INFO] 已确认机身型号为 MU3356，30 分钟内不再询问。", "INFO")
+                messagebox.showinfo("已确认", "请重新点击刚才的操作。更换设备后请重新确认。")
+
         def _worker_env_from_cfg(self, cfg: dict[str, Any]) -> dict[str, str]:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["F50PRO_GUI_WORKER"] = "1"
+            if self._model_is_confirmed():
+                env["F50PRO_CONFIRMED_MODEL"] = "MU3356"
+            else:
+                env.pop("F50PRO_CONFIRMED_MODEL", None)
             env["F50PRO_ACTIVE_PATCH_ROOT"] = str(cfg["kit_root"])
             env["F50PRO_ACTIVE_PATCH_TAG"] = str(cfg["kit_version"])
             if cfg["kit_root"] != bundled_kit_root().resolve() and self.active_kit_sha256:

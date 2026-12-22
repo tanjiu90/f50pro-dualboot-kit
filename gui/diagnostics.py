@@ -1655,6 +1655,22 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
+    if "device model is unverified" in low:
+        return {
+            "code": "MODEL_UNVERIFIED",
+            "title": "没能确认设备型号，已停止操作，设备没有被改动",
+            "cause": (
+                "启动刷机程序前没能从原厂后台读到型号（设备没开机、后台地址改过，或设备已在刷机模式）。"
+                "MU3353 / MU5353（焕新版）只要进入刷机模式就会变砖，所以型号不确定时不会继续。"
+            ),
+            "steps": [
+                "看机身标签上的型号。如果是 MU3353 或 MU5353，请立即拔掉，不要继续。",
+                "确认是 MU3356 后，点击「确认是 MU3356」，再重新点刚才的操作。命令行版请加 --confirm-mu3356 重新运行。",
+            ],
+            "fix_action": "confirm_mu3356",
+            "fix_label": "确认是 MU3356",
+        }
+
     if "unsupported model_name=" in low or "non-mu3356 endpoint" in low or "refusing to start spd_dump" in low:
         return {
             "code": "UNSUPPORTED_DEVICE_MODEL",

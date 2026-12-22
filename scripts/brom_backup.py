@@ -776,7 +776,11 @@ def discover_zte_webui_host(
 ) -> dict[str, Any]:
     """Auto-discover stock ZTE F50 Pro (MU3356) WebUI URL with strict deadline, thread-safe VID_19D2 binding, and ambiguity check."""
     deadline = time.monotonic() + max(0.5, deadline_sec)
-    recs, enum_incomplete = _resolve_discovery_records_ex(timeout_sec=max(0.5, min(3.0, deadline - time.monotonic())))
+    # A cold PowerShell adapter scan alone can take 3-4 s on Windows (#19). Let it use the remaining budget,
+    # keeping a slice for the WebUI probes, instead of a fixed 3 s.
+    remaining = deadline - time.monotonic()
+    enum_budget = max(0.5, min(6.0, remaining - min(1.5, remaining * 0.25)))
+    recs, enum_incomplete = _resolve_discovery_records_ex(timeout_sec=enum_budget)
     vid_recs = [r for r in recs if r.get("source") != "default_fallback"]
     fallback_recs = [r for r in recs if r.get("source") == "default_fallback"]
     tried: list[str] = []
@@ -1358,6 +1362,10 @@ class UnsupportedDeviceModel(RuntimeError):
     """The connected ZTE device is not an MU3356, so spd_dump must not be started."""
 
 
+# Set to "MU3356" by `kit.py --confirm-mu3356` or the GUI once the user has read the model off the label.
+CONFIRMED_MODEL_ENV = "F50PRO_CONFIRMED_MODEL"
+
+
 def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
     """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link)."""
     try:
@@ -1391,9 +1399,17 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto") -> str:
             "this kit only supports MU3356."
         )
     if not model:
+        # A powered-off refresh unit plugged in while spd_dump waits is exactly how they brick, so an unknown
+        # model is never assumed to be safe.
+        if os.environ.get(CONFIRMED_MODEL_ENV, "").strip().upper() != "MU3356":
+            raise UnsupportedDeviceModel(
+                "Refusing to start spd_dump: the device model is unverified (the stock WebUI did not report it). "
+                "MU3353 / MU5353 (焕新版) brick as soon as they enter download mode. Read the model on the label; "
+                "only if it says MU3356, rerun with --confirm-mu3356 (GUI: 「确认是 MU3356」)."
+            )
         print(
-            "[WARN] 没能从原厂后台读到设备型号。如果这台设备是 MU3353（F50 Pro 焕新版）或 MU5353（U30 Pro 焕新版），"
-            "请立即拔掉，也不要在等待期间插电：进入刷机模式会直接变砖。",
+            "[WARN] 没能从原厂后台读到设备型号，按你的确认（机身标签为 MU3356）继续。"
+            "如果这台设备其实是 MU3353 / MU5353（焕新版），请立即拔掉：进入刷机模式会直接变砖。",
             file=sys.stderr,
             flush=True,
         )

@@ -32,14 +32,83 @@ def test_other_zte_models_are_refused_only_on_the_usb_link(monkeypatch: pytest.M
     assert real_guard() == "MF286R"
 
 
-def test_mu3356_passes_silently_and_an_unknown_model_warns(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_mu3356_passes_and_an_unreadable_model_stops_unless_confirmed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review item 01: plugging a powered-off refresh unit in while spd_dump waits bricks it."""
+    monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV, raising=False)
     _probe(monkeypatch, "MU3356")
     assert real_guard() == "MU3356"
     assert capsys.readouterr().err == ""
     _probe(monkeypatch, "", False)
+    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified") as err:
+        real_guard()
+    assert diagnose_failure(str(err.value))["code"] == "MODEL_UNVERIFIED"
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "mu3356")
     assert real_guard() == ""
     warning = capsys.readouterr().err
     assert "MU3353" in warning and "MU5353" in warning and "变砖" in warning
+    # A confirmation never overrides a refresh model that does answer.
+    _probe(monkeypatch, "MU3353")
+    with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
+        real_guard()
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "yes")
+    _probe(monkeypatch, "", False)
+    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified"):
+        real_guard()
+
+
+@pytest.mark.parametrize("command", [["backup", "--output-dir", "x"], ["flash", "--plan", "p"], ["rollback-a", "--plan", "p"], ["auto", "--profile", "3-dual-full"]])
+def test_cli_confirmation_flag_reaches_the_guard(monkeypatch: pytest.MonkeyPatch, command: list[str]) -> None:
+    import kit
+
+    monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV, raising=False)
+    args = kit.build_parser().parse_args([*command, "--confirm-mu3356"])
+    kit._apply_model_confirmation(args)
+    assert bb.os.environ[bb.CONFIRMED_MODEL_ENV] == "MU3356"
+    monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV)
+    kit._apply_model_confirmation(kit.build_parser().parse_args(command))
+    assert bb.CONFIRMED_MODEL_ENV not in bb.os.environ
+
+
+def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from test_gui_flasher import _run_gui_hook
+
+    def hook(app) -> None:
+        from tkinter import messagebox
+
+        cfg = app._snapshot_config()
+        app.last_usb_state = {"present_modes": []}
+        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        # Our OpenWrt alone on the USB is an MU3356; mixed with another ZTE device it is not proof.
+        app.last_usb_state = {"present_modes": ["openwrt"]}
+        assert app._worker_env_from_cfg(cfg)["F50PRO_CONFIRMED_MODEL"] == "MU3356"
+        app.last_usb_state = {"present_modes": ["openwrt", "stock_android"]}
+        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        monkeypatch.setattr(messagebox, "showinfo", lambda *_a, **_k: None)
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: False)
+        app._show_diag_banner(diagnose_failure("Refusing to start spd_dump: the device model is unverified"))
+        app._run_diag_fix()
+        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: True)
+        app._show_diag_banner(diagnose_failure("Refusing to start spd_dump: the device model is unverified"))
+        app._run_diag_fix()
+        assert app._worker_env_from_cfg(cfg)["F50PRO_CONFIRMED_MODEL"] == "MU3356"
+        app._mu3356_confirmed_until = 0.0
+        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_slow_adapter_scan_gets_the_remaining_discovery_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review item 06 / #19: a 3.5 s cold PowerShell scan no longer hits a fixed 3 s cap."""
+    seen: list[float] = []
+    monkeypatch.setattr(bb, "_resolve_discovery_records_ex", lambda timeout_sec: seen.append(timeout_sec) or ([], False))
+    monkeypatch.setattr(bb, "probe_zte_webui_host", lambda *_a, **_k: None)
+    bb.discover_zte_webui_host(timeout=1.2, deadline_sec=bb.WEBUI_DISCOVERY_DEADLINE_SEC)
+    assert seen[-1] >= 6.0
+    bb.discover_zte_webui_host(timeout=1.2, deadline_sec=4.0)
+    assert 2.9 <= seen[-1] <= 3.0, "short deadlines keep room for the WebUI probes"
 
 
 def test_probe_reads_the_model_without_logging_in(monkeypatch: pytest.MonkeyPatch) -> None:
