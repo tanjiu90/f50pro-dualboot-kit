@@ -1,0 +1,99 @@
+"""Regression tests for the v1.3.0 review (2026-12-23): items 02, 03, 04, 05, 07 and 09."""
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import provision_openwrt as po
+from provision_openwrt import _apply_usb_net_mode_transition, resolve_host_usb_net_plan
+
+USB_GET_TPL = '{{"ok":1,"net_current":"{cur}","net_mode":"rndis","net_scope":"once","net_next":"{nxt}","net_policy_error":{err}}}'
+
+
+def _once_switch(tmp_path: Path, *, live_after_set: str, saved_next: str, policy_error: int = 0, post_mode: str = "rndis"):
+    """Run a once-only ncm -> rndis switch against a firmware that applies modes at the next boot."""
+    plan = resolve_host_usb_net_plan(host_platform="win64", current_mode="ncm", requested_mode="rndis", persist_mode=False)
+    ssh_pre, ssh_post = MagicMock(name="pre"), MagicMock(name="post")
+    calls: list[tuple[str, str]] = []
+
+    def fake(client, cmd, *, check=True, timeout=60.0):
+        who = "post" if client is ssh_post else "pre"
+        calls.append((who, cmd))
+        if "device-usb set-net" in cmd:
+            return 0, "", ""
+        if "usb_get=" in cmd:
+            cur = post_mode if who == "post" else live_after_set
+            return 0, f"board_id=6\nusb_get={USB_GET_TPL.format(cur=cur, nxt=saved_next, err=policy_error)}\nhost_hash=h1\n", ""
+        if "device-usb get" in cmd:
+            return 0, USB_GET_TPL.format(cur=live_after_set, nxt=saved_next, err=policy_error) + "\n", ""
+        return 0, "", ""
+
+    with (
+        patch("provision_openwrt.ssh_run", side_effect=fake),
+        patch("provision_openwrt.wait_for_openwrt_ssh", return_value=ssh_post),
+        patch("provision_openwrt.time.sleep"),
+    ):
+        _ssh, intent = _apply_usb_net_mode_transition(
+            ssh_pre,
+            plan=plan,
+            pre_identity={"board_id": "6", "usb_mode": "ncm", "host_hash": "h1"},
+            openwrt_host="192.168.77.1",
+            pw_candidates=("",),
+            isolate_host=False,
+            target_iface=None,
+            usb_topology=None,
+            out_dir=tmp_path,
+        )
+    return intent, calls
+
+
+def test_once_only_usb_mode_is_applied_by_a_reboot(tmp_path: Path) -> None:
+    """Review item 03: set-net only saves the mode for the next boot, so the once-only switch needs a reboot."""
+    intent, calls = _once_switch(tmp_path, live_after_set="ncm", saved_next="rndis")
+    assert intent["scope"] == "once" and intent["applied_on_reboot"] is True
+    assert intent["reconnected"] is True and intent["post_usb_mode"] == "rndis"
+    assert any(w == "pre" and "reboot" in c and "setsid" in c for w, c in calls)
+    assert not any("uci set u30pro.usb.mode" in c for _w, c in calls), "a once-only mode is never persisted"
+
+
+def test_once_only_usb_mode_never_reboots_when_it_was_not_saved(tmp_path: Path) -> None:
+    for kwargs in ({"saved_next": "ncm"}, {"saved_next": "rndis", "policy_error": 1}):
+        with pytest.raises(RuntimeError, match="was not saved for the next boot"):
+            _once_switch(tmp_path, live_after_set="ncm", **kwargs)
+
+
+def test_once_only_usb_mode_that_switched_at_once_needs_no_reboot(tmp_path: Path) -> None:
+    intent, calls = _once_switch(tmp_path, live_after_set="rndis", saved_next="rndis")
+    assert "applied_on_reboot" not in intent and intent["post_usb_mode"] == "rndis"
+    assert not any("reboot" in c for _w, c in calls)
+
+
+@pytest.mark.parametrize("bad", ["short", "x" * 64, "密码密码密码密码"])
+def test_wifi_password_is_rejected_before_any_device_operation(tmp_path: Path, bad: str) -> None:
+    """Review item 04: a bad Wi-Fi key used to surface only after flashing, at the OpenWrt SSH step."""
+    import kit
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("must not reach the device")
+
+    args = kit.build_parser().parse_args(
+        ["auto", "--profile", "3-dual-full", "--work-dir", str(tmp_path / "w"), "--wifi-password", bad, "--execute"]
+    )
+    with (
+        patch.object(kit, "run_brom_backup", side_effect=forbidden),
+        patch.object(kit, "run_brom_backup_session", side_effect=forbidden),
+        patch.object(kit, "execute_flash", side_effect=forbidden),
+        patch.object(kit, "assert_preflight_ready", side_effect=forbidden),
+        pytest.raises(ValueError, match="8..63 printable ASCII"),
+    ):
+        kit.run_auto(args)
+    with (
+        patch.object(po, "wait_for_openwrt_ssh", side_effect=forbidden),
+        pytest.raises(ValueError, match="8..63 printable ASCII"),
+    ):
+        po.provision_openwrt(profile_id="2-dual-stock-openwrt", wifi_password=bad, allow_planless_dev=True, skip_openwrt_updater=True)
+    po.validate_openwrt_wifi_password(None)
+    po.validate_openwrt_wifi_password("")
+    po.validate_openwrt_wifi_password("goodpass1")

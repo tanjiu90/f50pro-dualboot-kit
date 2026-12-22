@@ -44,6 +44,7 @@ from provision_openwrt import (
     VALID_USB_NET_MODES,
     _assert_openwrt_updater_pubkey_ready,
     provision_openwrt,
+    validate_openwrt_wifi_password,
 )
 from rescue_tools import RESCUE_MODES, RESCUE_TARGETS, execute_rescue_slot, reconcile_workspace_state
 from verify_e2e import verify_environment
@@ -371,6 +372,9 @@ def run_auto(args: argparse.Namespace) -> dict[str, Any]:
     tools_dir = _rel(args.tools_dir)
     cache_dir = _rel(args.cache_dir)
 
+    if PROFILES[args.profile]["openwrt"]:
+        # Bad input must stop the run before the device is rebooted or written, not after flashing.
+        validate_openwrt_wifi_password(getattr(args, "wifi_password", None))
     if getattr(args, "expected_plan_sha256", None) and not args.reuse_backup:
         raise ValueError(
             "--expected-plan-sha256 requires --reuse-backup so execution binds to the approved offline dry-run plan."

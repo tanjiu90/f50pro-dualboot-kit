@@ -1829,6 +1829,26 @@ def _extract_ssh_host_key(ssh) -> str | None:
     return None
 
 
+def _read_saved_usb_net_policy(ssh) -> dict[str, Any]:
+    """Read the USB network mode the firmware will apply at the next boot (`device-usb get` net_next)."""
+    _, out, _ = ssh_run(ssh, "/usr/libexec/unisoc-modem/device-usb get 2>/dev/null", check=False, timeout=15)
+    for line in reversed((out or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return {
+                "net_next": str(data.get("net_next") or "").strip().lower(),
+                "net_scope": str(data.get("net_scope") or "").strip().lower(),
+                "net_policy_error": str(data.get("net_policy_error") or "0") not in ("0", "false", "False"),
+            }
+    return {}
+
+
 def _apply_usb_net_mode_transition(
     ssh,
     *,
@@ -1891,6 +1911,9 @@ def _apply_usb_net_mode_transition(
     # For `scope == "once"`, NEVER reboot (that would revert the once-only mode).
     if not intent["expected_disconnect_observed"]:
         if not plan["permanent"]:
+            # `device-usb set-net` only saves the policy: initramfs applies the mode at the next boot and consumes a
+            # once-only mode after that boot. So a reboot is what applies it; older firmware that switched at once
+            # needs none.
             time.sleep(2.0)
             try:
                 cur_chk = _probe_remote_identity_and_usb_mode(ssh)
@@ -1901,16 +1924,19 @@ def _apply_usb_net_mode_transition(
                     if out_dir is not None:
                         write_json(out_dir / "usb_net_transition.json", intent)
                     return ssh, intent
-                raise RuntimeError(
-                    f"Non-permanent ('once') USB network switch to {target_mode!r} did not take effect "
-                    f"(live mode={cur_m!r}; refusing reboot so once-only mode is not reverted)"
-                )
+                saved = _read_saved_usb_net_policy(ssh)
+                if saved.get("net_next") != target_mode or saved.get("net_policy_error"):
+                    raise RuntimeError(
+                        f"Once-only USB network mode {target_mode!r} was not saved for the next boot "
+                        f"(live mode={cur_m!r}, next boot={saved.get('net_next') or 'unknown'!r}); not rebooting"
+                    )
+                intent["applied_on_reboot"] = True
             except Exception as exc:
                 if _is_ssh_transport_drop(exc):
                     intent["expected_disconnect_observed"] = True
                 else:
                     raise
-        else:
+        if not intent["expected_disconnect_observed"]:
             try:
                 ssh_run(
                     ssh,
@@ -2404,6 +2430,14 @@ def _commit_openwrt_next_boot_verified(
     return post_bcab
 
 
+def validate_openwrt_wifi_password(wifi_password: str | None) -> None:
+    """Reject a Wi-Fi key OpenWrt cannot use before anything is written to the device."""
+    if wifi_password is None or wifi_password == "":
+        return
+    if not (8 <= len(wifi_password) <= 63) or any(not (32 <= ord(c) <= 126) for c in wifi_password):
+        raise ValueError("OpenWrt Wi-Fi password must be 8..63 printable ASCII characters.")
+
+
 def provision_openwrt(
     *,
     profile_id: str,
@@ -2436,6 +2470,7 @@ def provision_openwrt(
     """Configure OpenWrt after flashing, binding target backup/unit identity unless allow_planless_dev=True."""
     if profile_id not in PROFILES or not PROFILES[profile_id]["openwrt"]:
         raise ValueError(f"Profile {profile_id} does not include OpenWrt")
+    validate_openwrt_wifi_password(wifi_password)
     if generate_password and not root_password and out_dir is None and credentials_file is None:
         raise ValueError(
             "--generate-password requires --out-dir or --credentials-file so the generated OpenWrt root password can be persisted"
