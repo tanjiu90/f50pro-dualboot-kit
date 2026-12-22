@@ -1479,7 +1479,7 @@ def test_round2_hardening_gates(synthetic_env: dict[str, Path], tmp_path: Path) 
 
     fake_st = MagicMock()
     fake_st.st_file_attributes = 0x410  # FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
-    with patch("common.os.name", "nt"), patch("common.os.lstat", return_value=fake_st):
+    with patch("common._host_is_windows", return_value=True), patch("common.os.lstat", return_value=fake_st):
         assert is_link_or_reparse(sym_dir) is True
         assert _is_extracted_cache_valid(sym_dir, "a" * 64) is False
 

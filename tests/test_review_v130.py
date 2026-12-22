@@ -191,3 +191,82 @@ def test_interrupted_profile3_resumes_over_adb_instead_of_waiting_for_openwrt(sy
         pytest.raises(_ReachedOpenwrtStage),
     ):
         pa.provision_android(plan_path=plan_path, tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+
+
+def test_feedback_keeps_failed_checks_when_an_exit_envelope_follows() -> None:
+    """Review item 07: the worker's SystemExit envelope came last, so the failed checks were lost."""
+    import json
+
+    from gui.issue_report import failed_check_names
+
+    report = json.dumps({"verify": {"overall_status": "FAIL", "checks": {
+        "openwrt_luci": {"status": "FAIL", "detail": "secret"}, "openwrt_ssh": {"status": "PASS"}}}}, indent=2)
+    envelope = json.dumps({"worker_error": True, "error_type": "SystemExit", "message": "Worker exited with status 1", "where": ""})
+    assert failed_check_names(report) == ["openwrt_luci"]
+    assert failed_check_names(f"log\n{report}\n[ERR] SystemExit\n{envelope}\n") == ["openwrt_luci"]
+    older = json.dumps({"checks": {"android_adb": {"status": "FAIL"}}})
+    assert failed_check_names(f"{older}\n{report}\n{envelope}") == ["openwrt_luci"], "the latest report wins"
+    assert failed_check_names(envelope) == []
+
+
+def test_success_popup_describes_switching_for_the_flashed_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Review item 09: every profile was promised two-way 5 s switching, which only Profile 3 has."""
+    from test_gui_flasher import _run_gui_hook
+
+    def hook(app) -> None:
+        from tkinter import messagebox
+
+        shown: list[str] = []
+        monkeypatch.setattr(messagebox, "showinfo", lambda _t, msg, **_k: shown.append(msg))
+        for profile in ("1-android-ufi", "2-dual-stock-openwrt", "3-dual-full"):
+            app._show_success_credentials_popup(tmp_path, profile)
+        p1, p2, p3 = shown
+        assert "切换系统" not in p1
+        assert "切到原厂安卓" in p2 and "双向" not in p2
+        assert "双向切换" in p3
+
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def _bcab(slot: str, a: int, b: int, *, reserved: int = 0) -> bytes:
+    import struct
+    import zlib
+
+    blk = bytearray(32)
+    blk[0:4] = f"_{slot}".encode("ascii") + b"\x00\x00"
+    blk[4:8] = b"BCAB"
+    blk[8], blk[9], blk[11] = 1, 2, reserved
+    blk[12], blk[14] = a, b
+    struct.pack_into("<I", blk, 28, zlib.crc32(bytes(blk[:28])) & 0xFFFFFFFF)
+    return bytes(blk)
+
+
+@pytest.mark.parametrize(("android_slot", "openwrt_slot"), [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("reserved", [0, 1])
+def test_canonical_trial_block_passes_every_later_preimage_check(
+    tmp_path: Path, android_slot: str, openwrt_slot: str, reserved: int
+) -> None:
+    """Review item 02 / PR #20: mu300-next-boot leaves the canonical trial block, whatever the stock header said."""
+    from common import build_slot_bcab_block, build_trial_bcab
+
+    stock_android = 0xFF
+    stock = _bcab(android_slot, *((stock_android, 0x0F) if android_slot == "a" else (0x0F, stock_android)), reserved=reserved)
+    bdir = tmp_path / "backup"
+    bdir.mkdir()
+    (bdir / "misc").write_bytes(b"\x00" * 2048 + stock + b"\x00" * 2016)
+    trial = tmp_path / "misc_trial.bin"
+    trial.write_bytes(build_trial_bcab(stock, openwrt_slot, tries=3))
+    plan = {"backup_dir": str(bdir), "operations": [{"partition": "misc", "op": "wof", "file": str(trial)}]}
+    live = build_slot_bcab_block(openwrt_slot, trial=True, tries=6)
+    with patch.object(po, "_read_remote_misc_state", return_value={"bcab": live, "size": 4096}):
+        # The OpenWrt final commit and the later Android trial stage both re-check the same live block.
+        for label in ("OpenWrt SSH final", "OpenWrt->Android trial stage"):
+            res = po._verify_misc_bcab_preimage(None, expected_ow_slot=openwrt_slot, plan_obj=plan, context_label=label)
+            assert res["pre_bcab"] == live
+    tampered = bytearray(live)
+    tampered[-1] ^= 0xFF
+    with (
+        patch.object(po, "_read_remote_misc_state", return_value={"bcab": bytes(tampered), "size": 4096}),
+        pytest.raises(RuntimeError),
+    ):
+        po._verify_misc_bcab_preimage(None, expected_ow_slot=openwrt_slot, plan_obj=plan)

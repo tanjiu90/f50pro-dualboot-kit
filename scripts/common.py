@@ -407,6 +407,11 @@ PROFILE_ALLOWED_BROM_OPS: dict[str, dict[str, dict[str, Any]]] = {
 PROFILE_ALLOWED_OPENWRT_STAGE_OPS: frozenset[str] = allowed_openwrt_stage_ops("a")
 
 
+def _host_is_windows() -> bool:
+    """Single platform switch, so tests can simulate Windows without patching os.name (which breaks pathlib)."""
+    return os.name == "nt"
+
+
 def is_link_or_reparse(path: Path) -> bool:
     """Return True if path is a symlink, Windows NTFS directory junction, or reparse point."""
     try:
@@ -415,7 +420,7 @@ def is_link_or_reparse(path: Path) -> bool:
         isjunc = getattr(os.path, "isjunction", None)
         if callable(isjunc) and isjunc(path):
             return True
-        if os.name == "nt":
+        if _host_is_windows():
             st = os.lstat(path)
             attrs = getattr(st, "st_file_attributes", 0)
             if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
@@ -1432,7 +1437,7 @@ def win_no_window_kwargs() -> dict[str, Any]:
 
 def ensure_executable(path: Path) -> Path:
     """Ensure executable mode bits are set on POSIX binaries extracted from archives."""
-    if os.name != "nt" and path.is_file():
+    if not _host_is_windows() and path.is_file():
         mode = path.stat().st_mode
         if not (mode & stat.S_IXUSR):
             try:
@@ -1516,7 +1521,7 @@ def resolve_tool(
     which_names = [name]
     if name == "adb" and plat == "android-arm64":
         which_names = ["termux-adb", "adb"] if prefer_variant == "termux-adb" else ["adb", "termux-adb"]
-    if os.name == "nt":
+    if _host_is_windows():
         if not getattr(sys, "frozen", False):
             cwd_res = Path.cwd().resolve()
             raw_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip() and p.strip() != "."]

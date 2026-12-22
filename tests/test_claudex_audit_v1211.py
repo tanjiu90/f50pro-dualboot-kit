@@ -26,7 +26,7 @@ def test_resolve_tool_excludes_cwd_on_win32_and_frozen_path(monkeypatch: pytest.
     decoy = tmp_path / "spd_dump.exe"
     decoy.write_bytes(b"DECOY")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(common.os, "name", "nt")
+    monkeypatch.setattr(common, "_host_is_windows", lambda: True)
     monkeypatch.delenv("PATH", raising=False)
 
     with pytest.raises(FileNotFoundError, match="Tool 'spd_dump' not found"):

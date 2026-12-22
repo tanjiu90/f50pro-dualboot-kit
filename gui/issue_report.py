@@ -138,14 +138,38 @@ def parse_worker_failure(output: str) -> dict[str, str] | None:
     return None
 
 
+def _json_objects(text: str) -> list[dict[str, Any]]:
+    """Every top-level JSON object in mixed worker output, in order."""
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            return found
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        pos = end
+
+
 def failed_check_names(output: str) -> list[str]:
-    """List names of failed checks in the worker's final JSON report (names only, never their detail text)."""
-    parsed = _diag.extract_last_json_object(output or "") or {}
-    verdict = parsed.get("verify") if isinstance(parsed.get("verify"), dict) else parsed
-    checks = verdict.get("checks")
-    if not isinstance(checks, dict):
-        return []
-    return [k for k, v in checks.items() if _CHECK_NAME_RE.match(str(k)) and isinstance(v, dict) and v.get("status") == "FAIL"][:12]
+    """List failed check names from the last verification report (names only, never their detail text).
+
+    The worker prints its exit envelope after the report, so the report is not necessarily the last JSON object.
+    """
+    for obj in reversed(_json_objects(output or "")):
+        verdict = obj.get("verify") if isinstance(obj.get("verify"), dict) else obj
+        checks = verdict.get("checks")
+        if isinstance(checks, dict):
+            return [
+                k for k, v in checks.items() if _CHECK_NAME_RE.match(str(k)) and isinstance(v, dict) and v.get("status") == "FAIL"
+            ][:12]
+    return []
 
 
 def describe_failure(

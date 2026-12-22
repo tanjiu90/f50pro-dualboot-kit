@@ -4063,11 +4063,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
                 intent_path.unlink(missing_ok=True)
                 self.log_from_worker("[OK] 恭喜！一键刷机、自动配网与端到端验收全部通过！", "OK")
-                self._post_ui("call", lambda sdir=cfg["session_dir"]: self._show_success_credentials_popup(sdir))
+                self._post_ui(
+                    "call", lambda sdir=cfg["session_dir"], prof=cfg["profile"]: self._show_success_credentials_popup(sdir, prof)
+                )
 
             self._launch_bg_task("正在按已批准计划刷入与配网（窗口已锁定，切勿拔线）...", task, is_flash=True)
 
-        def _show_success_credentials_popup(self, session_dir: Path) -> None:
+        def _show_success_credentials_popup(self, session_dir: Path, profile: str = "") -> None:
             ow_cred = session_dir / "build" / "openwrt-credentials.json"
             and_cred = session_dir / "build" / "android-ttyd-credentials.json"
             lines = ["刷机与自动配网已全部完成！"]
@@ -4087,7 +4089,15 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     lines.append(f"\n• OpenWrt 凭据文件：{ow_cred}")
             if and_cred.is_file():
                 lines.append(f"\n• 安卓网页终端口令文件：{and_cred}")
-            lines.append("\n• 切换系统：长按机身实体按键 5 秒以上松手即可双向切换。")
+            switch_hint = {
+                "3-dual-full": "\n• 切换系统：长按机身实体按键 5 秒以上再松手，即可在 OpenWrt 和安卓之间双向切换。",
+                "2-dual-stock-openwrt": (
+                    "\n• 切换系统：在 OpenWrt 里长按机身按键 5 秒可切到原厂安卓。原厂安卓没有按键切回功能，"
+                    "回到 OpenWrt 需要用电脑重新激活 OpenWrt 槽（见 docs/profiles.md）。"
+                ),
+            }.get(profile)
+            if switch_hint:
+                lines.append(switch_hint)
             messagebox.showinfo("刷机全部完成", "\n".join(lines))
 
         def _action_show_credentials(self) -> None:
