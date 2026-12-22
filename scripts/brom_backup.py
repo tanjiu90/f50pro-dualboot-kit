@@ -1488,7 +1488,8 @@ def _ensure_clean_backup_dir(output_dir: Path) -> None:
     if stale:
         raise FileExistsError(
             f"Backup output directory {output_dir} already contains backup artifacts ({stale[:6]}); "
-            "use a fresh empty directory for a new backup or pass --reuse-backup."
+            "use a fresh empty directory for a new backup. To use this verified backup instead of backing up again, "
+            "run `kit.py auto --reuse-backup` with the same --work-dir, or `kit.py plan --backup-dir <this directory>`."
         )
 
 

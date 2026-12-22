@@ -1,6 +1,6 @@
 # 中兴 F50 Pro (MU3356) 双系统工具包 · 零基础小白保姆级使用教程
 
-> **适用工具版本**：`f50pro-dualboot-kit v1.1.5`
+> **适用工具版本**：`f50pro-dualboot-kit v1.3.0`
 >
 > **适用机型**：**中兴 F50 Pro（型号 `MU3356` / 展锐 `UMS9632` / 出厂 Android 15）**
 >
@@ -77,16 +77,16 @@
 ### 第 1 步：打开 PowerShell 并下载代码
 
 1. 按键盘 `Win + S`，搜索 **`PowerShell`**，右键选择 **“以管理员身份运行”**（因为第 3 步装 USB 驱动需要管理员权限）。
-2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.1.5`，勿直接拉取可变 `main` 分支）：
+2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.3.0`，勿直接拉取可变 `main` 分支）：
 
 ```powershell
 mkdir D:\f50pro-kit -Force
 cd D:\f50pro-kit
-git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 ```
 
-*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.1.5` 下载 `f50pro-dualboot-kit-v1.1.5-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
+*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.3.0` 下载 `f50pro-dualboot-kit-v1.3.0-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
 
 ### 第 2 步：运行一键引导脚本（创建 Python 环境 + 按需下载资源包）
 
@@ -204,7 +204,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ### 方法 B：单次会话零插拔极速一键（适合想一条命令跑完）
 
-如果你已经确认好备份空间和参数，不想分步敲命令，可以直接省略 `--reuse-backup` 并直接带上 `--execute`：
+如果你已经确认好备份空间和参数，不想分步敲命令，可以直接省略 `--reuse-backup` 并直接带上 `--execute`。**注意：方法 B 会自己做备份，必须换一个全新的空工作目录；如果已经按方法 A 备份过，请继续用 A3 的命令并保留 `--reuse-backup`，否则会报 `FileExistsError`（备份目录不是空的）。**
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py auto `
@@ -394,3 +394,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - **命令行版**：失败时会在最后打印一份整理好的报告和填好的链接，打开链接检查后提交即可。
 - **没有 GitHub 账号**：点「复制内容」，或用「导出脱敏诊断报告」保存成 txt，发给交流群或开发者。
 - 程序不会自动上传任何内容。密码、IMEI、序列号、Wi-Fi 名称和本机路径会自动隐藏，但 GitHub 上的内容所有人都能看到，提交前请自己再看一遍。
+
+### Q7：提示「没能确认设备型号」或 `the device model is unverified`，怎么办？
+- 这是保护措施，设备没有被改动。程序启动刷机前要从原厂后台读到型号是 `MU3356` 才会继续；设备没开机、改过后台地址，或者已经在刷机模式时会读不到。
+- **先看机身标签上的型号。** `MU3353`（F50 Pro 焕新版）和 `MU5353`（U30 Pro 焕新版）换成了展锐 V610 芯片，**进入刷机模式就会变砖**，请立即拔掉，不要用任何工具尝试。
+- 确认标签是 `MU3356` 后：图形版点「确认是 MU3356」，再重新点刚才的操作；命令行版在原命令后加 `--confirm-mu3356` 重新运行。

@@ -108,8 +108,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.1.5, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.3.0, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```
@@ -132,15 +132,33 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 .venv/bin/python scripts/kit.py plan --profile 3-dual-full --work-dir build/my-device --openclash
 # (Equivalent: running `kit.py auto --profile 3-dual-full --work-dir build/my-device` without `--execute`)
 
-# 5. Single-session zero-replug execution: captures backup, derives images, flashes & readback-verifies inside ONE SPRD4 session (WebUI / OpenWrt SSH / ADB auto-reboot; pass --reuse-backup only to skip BROM backup):
-.\.venv\Scripts\python.exe scripts\kit.py auto \
+# 5a. You ran step 3: reuse that verified backup. Without --reuse-backup, auto refuses to back up into the
+#     non-empty build/my-device/backup again (FileExistsError).
+.venv/bin/python scripts/kit.py auto \
   --profile 3-dual-full \
   --work-dir build/my-device \
+  --reuse-backup \
+  --webui-password "<YOUR_WEBUI_PASSWORD>" \
+  --generate-password \
+  --openclash \
+  --execute
+
+# 5b. Or skip steps 3-4: one single-session run that captures the backup, derives images, flashes and
+#     readback-verifies inside ONE SPRD4 session (WebUI / OpenWrt SSH / ADB auto-reboot). Use a new, empty --work-dir.
+.venv/bin/python scripts/kit.py auto \
+  --profile 3-dual-full \
+  --work-dir build/my-device-oneshot \
   --webui-password "<YOUR_WEBUI_PASSWORD>" \
   --generate-password \
   --openclash \
   --execute
 ```
+
+> Windows PowerShell: use `.\.venv\Scripts\python.exe` and end continued lines with a backtick `` ` `` instead of `\`.
+>
+> **Source checkout prerequisite:** `provision-openwrt` and `auto --execute` install the signed in-device patch updater and need the publisher key, which only the GUI build embeds. Set `F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058` (the same key as `pubkey.usign` in the Release; compare before use), or pass `--skip-openwrt-updater` to go without in-device updates.
+>
+> **`the device model is unverified`:** the kit will not start `spd_dump` when the stock WebUI cannot report the model (device off, WebUI address changed, already in download mode), because MU3353 / MU5353 brick on entering download mode. Read the model on the device label. Only if it says `MU3356`, rerun with `--confirm-mu3356`.
 
 > On macOS (or Linux without `udev` rules), pass `--spd-mode sudo` (use `assets/udev/99-unisoc-f50pro.rules` on Linux for non-root USB access instead of running Python as root). By default `provision-openwrt` preserves working USB modes (`ncm`/`ecm`/`rndis`) while recovering Win10 CDC-NCM driver failures over the `MI_02` serial console automatically, and uses `Asia/Shanghai` / `CST-8` unless `--zonename` / `--timezone` are customized; pass `--usb-net-mode rndis` (and optional `--usb-net-persist`) only when needed. On Rooted Android Termux pass `--spd-mode su`. Use `--profile 1-android-ufi` or `--profile 2-dual-stock-openwrt` to deploy the other two configurations (`fetch-assets --profile ...` skips unneeded bundles).
 

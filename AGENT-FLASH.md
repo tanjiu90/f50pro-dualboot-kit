@@ -16,13 +16,20 @@ This document defines the strict deterministic execution protocol for any AI cod
 
 ---
 
+## Model Gate: MU3356 Only
+
+- **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
+- If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement.
+- Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
+- After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
+
 ## Step 1: Pinned Clone, Bootstrap (Per-Platform Selectable) & Strict Preflight
 
 Pin an explicit Release tag (or verified commit SHA) — never pull mutable `main` unpinned in automated flashing — and select **only** the packs needed by the current host OS and requested profile *(note: `release-manifest.json` validates SHA-256 integrity, not cryptographic publisher signatures)*:
 
 - **Windows PC**:
   ```powershell
-  git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   .\scripts\bootstrap.ps1 -Profile <PROFILE_ID>  # add -SkipOpenClash if unused
   .\scripts\install_unisoc_drivers.bat           # Admin once: pre-installs & verifies 1782:4D00 / 1782:4D03 WinUSB (--force --all)
@@ -31,7 +38,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
   ```
 - **Linux (`x86_64` / `arm64`) / macOS (`Universal`) / Android Termux (`arm64`)**:
   ```bash
-  git clone --branch v1.1.5 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   bash scripts/bootstrap.sh --profile <PROFILE_ID>  # add --no-openclash if unused
   .venv/bin/python -m pytest -v
