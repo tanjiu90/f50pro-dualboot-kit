@@ -11,6 +11,7 @@ import shlex
 import socket
 import string
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -533,6 +534,46 @@ def _android_write_bcab_verified(
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
 
 
+def _detect_completed_slot_stage(
+    adb_exe: Path,
+    plan: dict[str, Any],
+    *,
+    serial: str | None,
+    android_slot: str,
+) -> dict[str, Any] | None:
+    """Evidence that this plan's OpenWrt-side stage already completed and the device now runs rooted Android on it.
+
+    A Profile 3 run interrupted after the trustos/init_boot write and the switch to Android used to wait for OpenWrt
+    SSH until it timed out. Resume only when every check passes: a single ADB device, the plan's Android slot, root,
+    and trustos/init_boot on that slot byte-identical to the plan's staged images. Anything else returns None and the
+    normal OpenWrt-side flow runs. Unit identity is still verified over ADB afterwards.
+    """
+    stage = plan.get("android_a_stage") or {}
+    verified: dict[str, str] = {}
+    try:
+        if _adb(adb_exe, ["get-state"], serial=serial, check=False, timeout=8).strip() != "device":
+            return None
+        slot = _adb(adb_exe, ["shell", "getprop", "ro.boot.slot_suffix"], serial=serial, check=False, timeout=8).strip()
+        if slot != f"_{android_slot}":
+            return None
+        if _su(adb_exe, "id -u", serial=serial, check=False, timeout=15).strip() != "0":
+            return None
+        for part in (f"trustos_{android_slot}", f"init_boot_{android_slot}"):
+            spec = stage.get(part) or {}
+            size = int(spec.get("size_bytes") or 0)
+            want = str(spec.get("sha256") or "").strip().lower()
+            if size <= 0 or len(want) != 64:
+                return None
+            out = _su(adb_exe, f"head -c {size} /dev/block/by-name/{part} | sha256sum", serial=serial, check=False, timeout=180)
+            got = (out.split() or [""])[0].strip().lower()
+            if got != want:
+                return None
+            verified[part] = got
+    except Exception:
+        return None
+    return {"slot": f"_{android_slot}", "verified_partitions": verified}
+
+
 def apply_slot_a_from_openwrt(
     plan: dict[str, Any],
     *,
@@ -853,7 +894,17 @@ def provision_android(
             "Profile '1-android-ufi' cannot provision Android without a boot-selector transition."
         )
     snap_path = out_dir / "host_network_snapshot.json"
+    resumed_stage: dict[str, Any] | None = None
     if dual_boot:
+        resumed_stage = _detect_completed_slot_stage(adb_exe, plan, serial=serial, android_slot=android_slot)
+        if resumed_stage is not None:
+            print(
+                f"[INFO] 设备已在安卓 {android_suffix} 槽运行，Root 正常，trustos / init_boot 与计划一致："
+                "跳过已完成的 OpenWrt 阶段，继续通过 ADB 配置。",
+                file=sys.stderr,
+                flush=True,
+            )
+    if dual_boot and resumed_stage is None:
         from_owrt_res = apply_slot_a_from_openwrt(
             plan,
             openwrt_host=ctx.host,
@@ -1246,6 +1297,7 @@ def provision_android(
             "hardened_ttyd_verified": hardened_ttyd_ok,
             "auth_context": ctx.to_public_metadata(),
             "from_openwrt_flash": from_owrt_res,
+            "resumed_after_slot_stage": resumed_stage,
             "cold_reboot_ports_verified": ports_ok,
             "usb_config": usb_cfg,
             "returned_to_openwrt": returned_to_openwrt,

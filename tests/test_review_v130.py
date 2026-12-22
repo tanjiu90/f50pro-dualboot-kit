@@ -97,3 +97,97 @@ def test_wifi_password_is_rejected_before_any_device_operation(tmp_path: Path, b
     po.validate_openwrt_wifi_password(None)
     po.validate_openwrt_wifi_password("")
     po.validate_openwrt_wifi_password("goodpass1")
+
+
+def _p3_plan(synthetic_env: dict[str, Path], tmp_path: Path) -> tuple[Path, dict]:
+    from build_images import build_profile
+
+    (synthetic_env["tools_dir"] / "openwrt-base" / "mu300-keys").write_bytes(b"KEYS")
+    out = tmp_path / "p3_resume"
+    plan = build_profile(
+        backup_dir=synthetic_env["backup_dir"],
+        profile_id="3-dual-full",
+        out_dir=out,
+        tools_dir=synthetic_env["tools_dir"],
+        adb_pubkey_path=synthetic_env["adb_pubkey"],
+    )
+    return out / "flash_plan.json", plan
+
+
+def _fake_android(stage: dict, *, slot: str = "_a", uid: str = "0", tamper: str | None = None):
+    def adb(_exe, args, **_k):
+        if args == ["get-state"]:
+            return "device\n"
+        if args[:3] == ["shell", "getprop", "ro.boot.slot_suffix"]:
+            return slot + "\n"
+        return ""
+
+    def su(_exe, script, **_k):
+        if script == "id -u":
+            return uid + "\n"
+        for part, spec in stage.items():
+            if isinstance(spec, dict) and f"/dev/block/by-name/{part} " in script:
+                digest = "0" * 64 if part == tamper else spec["sha256"]
+                return f"{digest}  -\n"
+        return ""
+
+    return adb, su
+
+
+def test_resume_detector_requires_rooted_target_slot_and_matching_images(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    """Review item 05: only a device that verifiably finished the OpenWrt-side stage may skip it."""
+    import provision_android as pa
+
+    _plan_path, plan = _p3_plan(synthetic_env, tmp_path)
+    stage = plan["android_a_stage"]
+    slot = plan["android_slot"]
+    cases = {
+        "ok": ({}, True),
+        "wrong slot": ({"slot": "_b" if slot == "a" else "_a"}, False),
+        "no root": ({"uid": "2000"}, False),
+        "trustos differs": ({"tamper": f"trustos_{slot}"}, False),
+        "init_boot differs": ({"tamper": f"init_boot_{slot}"}, False),
+    }
+    for name, (kw, expect) in cases.items():
+        adb, su = _fake_android(stage, slot=kw.get("slot", f"_{slot}"), uid=kw.get("uid", "0"), tamper=kw.get("tamper"))
+        with patch.object(pa, "_adb", side_effect=adb), patch.object(pa, "_su", side_effect=su):
+            res = pa._detect_completed_slot_stage(Path("adb"), plan, serial=None, android_slot=slot)
+        assert (res is not None) is expect, name
+    with patch.object(pa, "_adb", side_effect=OSError("adb missing")):
+        assert pa._detect_completed_slot_stage(Path("adb"), plan, serial=None, android_slot=slot) is None
+
+
+def test_interrupted_profile3_resumes_over_adb_instead_of_waiting_for_openwrt(synthetic_env: dict[str, Path], tmp_path: Path) -> None:
+    import provision_android as pa
+
+    plan_path, plan = _p3_plan(synthetic_env, tmp_path)
+    evidence = {"slot": f"_{plan['android_slot']}", "verified_partitions": {}}
+
+    class _ReachedAdbStage(Exception):
+        pass
+
+    def openwrt_stage(*_a, **_k):
+        raise AssertionError("the OpenWrt-side stage must be skipped")
+
+    def adb_stage(*_a, **_k):
+        raise _ReachedAdbStage()
+
+    with (
+        patch.object(pa, "resolve_tool", return_value=tmp_path / "adb"),
+        patch.object(pa, "_detect_completed_slot_stage", return_value=evidence),
+        patch.object(pa, "apply_slot_a_from_openwrt", side_effect=openwrt_stage),
+        patch.object(pa, "wait_for_adb_slot_a", side_effect=adb_stage),
+        pytest.raises(_ReachedAdbStage),
+    ):
+        pa.provision_android(plan_path=plan_path, tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
+
+    class _ReachedOpenwrtStage(Exception):
+        pass
+
+    with (
+        patch.object(pa, "resolve_tool", return_value=tmp_path / "adb"),
+        patch.object(pa, "_detect_completed_slot_stage", return_value=None),
+        patch.object(pa, "apply_slot_a_from_openwrt", side_effect=_ReachedOpenwrtStage()),
+        pytest.raises(_ReachedOpenwrtStage),
+    ):
+        pa.provision_android(plan_path=plan_path, tools_dir=synthetic_env["tools_dir"], return_to_openwrt=False)
