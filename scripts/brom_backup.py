@@ -1348,6 +1348,58 @@ def trigger_online_reboot_once(
     return _try_adb_reboot_once(tools_dir=tools_dir, adb_serial=adb_serial, timeout_budget=rem_budget)
 
 
+# The F50 Pro / U30 Pro "焕新版" refresh units moved to the Unisoc V610 and do not run Android. Their
+# bootloader erases SPL when spd_dump kicks them into download mode, so merely starting spd_dump while one is
+# plugged in or powered up bricks it (warned by the UFI-TOOLS author). This kit will never support them.
+BRICK_ON_KICK_MODELS: dict[str, str] = {"MU3353": "F50 Pro 焕新版", "MU5353": "U30 Pro 焕新版"}
+
+
+class UnsupportedDeviceModel(RuntimeError):
+    """The connected ZTE device is not an MU3356, so spd_dump must not be started."""
+
+
+def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
+    """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link)."""
+    try:
+        if normalize_webui_host(webui_host) == "auto":
+            disc = discover_zte_webui_host(require_mu3356=False, deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC)
+            info = disc.get("probe_info")
+            via_usb = str(disc.get("source") or "").startswith("vid_19d2")
+        else:
+            probes = (probe_zte_webui_host(url) for url in candidate_explicit_webui_urls(webui_host))
+            info = next((p for p in probes if p), None)
+            via_usb = True  # the user pointed the kit at this WebUI
+        return str((info or {}).get("model_name") or "").strip().upper(), via_usb
+    except Exception:
+        return "", False
+
+
+def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto") -> str:
+    """Run before every spd_dump launch. Returns the model seen, raises UnsupportedDeviceModel otherwise."""
+    model, via_usb = probe_connected_zte_model(webui_host)
+    name = BRICK_ON_KICK_MODELS.get(model)
+    if name:
+        raise UnsupportedDeviceModel(
+            f"Refusing to start spd_dump: the device reports model_name={model!r} ({name}, Unisoc V610, not Android). "
+            "Entering download mode erases its SPL and bricks it. This kit only supports MU3356."
+        )
+    # Elsewhere on the LAN (e.g. a ZTE home router at 192.168.0.1) a foreign model says nothing about the device.
+    if model and model != "MU3356" and via_usb:
+        shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
+        raise UnsupportedDeviceModel(
+            f"Refusing to start spd_dump: the USB-connected ZTE device reports model_name={shown!r}; "
+            "this kit only supports MU3356."
+        )
+    if not model:
+        print(
+            "[WARN] 没能从原厂后台读到设备型号。如果这台设备是 MU3353（F50 Pro 焕新版）或 MU5353（U30 Pro 焕新版），"
+            "请立即拔掉，也不要在等待期间插电：进入刷机模式会直接变砖。",
+            file=sys.stderr,
+            flush=True,
+        )
+    return model
+
+
 def _describe_reboot_attempt(reboot_info: dict[str, Any] | None, *, webui_host: str) -> str:
     """Explain, for the `find port failed` message only, whether a reboot was sent and which model answered."""
     if reboot_info is not None:
@@ -1827,6 +1879,7 @@ class SpdSession:
         log_mode: str = "w",
         popen_factory: Callable[..., Any] | None = None,
     ):
+        refuse_unsupported_model_before_spd_dump()
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_cwd = cwd or self.work_dir
@@ -2383,6 +2436,7 @@ def run_brom_backup(
             "Live BROM backup enters SPRD4:AutoD (optional WebUI REBOOT_DEVICE) and issues 'reset'; "
             "pass authorize_device_reboot=True / --authorize-device-reboot (or --verify-only for offline check)."
         )
+    refuse_unsupported_model_before_spd_dump(webui_host)
     _ensure_clean_backup_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / "spd_dump_backup.log"

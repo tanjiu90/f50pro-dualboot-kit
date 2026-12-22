@@ -1243,7 +1243,7 @@ def parse_pnp_usb_devices(
                 {
                     "code": "WRONG_DEVICE_MODEL",
                     "severity": "error",
-                    "message": f"危险拦截：检测到型号为 {model}，本工具只支持 F50 Pro 的 MU3356 型号（MU3353 暂不支持）！严禁跨型号刷机，否则可能变砖！",
+                    "message": f"危险拦截：检测到型号为 {model}，本工具只支持 F50 Pro 的 MU3356 型号！MU3353 / MU5353（焕新版）一旦进入刷机模式就会变砖，绝对不要尝试！",
                 }
             )
         elif not safe_web and not rndis_err:
@@ -1655,13 +1655,13 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
     text = log_text or ""
     low = text.lower()
 
-    if "unsupported model_name=" in low or "non-mu3356 endpoint" in low:
+    if "unsupported model_name=" in low or "non-mu3356 endpoint" in low or "refusing to start spd_dump" in low:
         return {
             "code": "UNSUPPORTED_DEVICE_MODEL",
             "title": "这台设备的型号不受支持，已停止操作",
-            "cause": "原厂后台返回的型号不是 MU3356。中兴 F50 Pro 有 MU3356 和 MU3353 两种型号，目前只支持 MU3356。其他型号没有验证过，强行继续可能导致无法开机。",
+            "cause": "原厂后台返回的型号不是 MU3356。MU3353（F50 Pro 焕新版）和 MU5353（U30 Pro 焕新版）换成了展锐 V610 芯片，不是安卓系统，进入刷机模式会直接变砖，本工具不支持，也不会支持。其他型号没有验证过，同样不能刷。",
             "steps": [
-                "请不要绕过型号检查，也不需要重装驱动或更换数据线，设备没有被改动。",
+                "设备没有被改动。请不要绕过型号检查，也不要拔插电源、短接或用其他刷机工具尝试进入刷机模式。",
                 "如果机身标签写的就是 MU3356，请拔掉其他中兴设备后再试一次。",
                 "点击「反馈问题」，把型号和固件版本告诉开发者。",
             ],

@@ -118,6 +118,14 @@ def make_synthetic_misc(active_slot: str = "_a", total_size: int = 0x100000) -> 
     return bytes(out)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_model_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never probe a real stock WebUI before a mocked spd_dump; test_unsupported_models.py covers the real guard."""
+    import brom_backup
+
+    monkeypatch.setattr(brom_backup, "refuse_unsupported_model_before_spd_dump", lambda *_a, **_k: "MU3356")
+
+
 @pytest.fixture()
 def synthetic_env(tmp_path: Path) -> dict[str, Path]:
     """Create isolated backup_dir, tools_dir, adbkey.pub, and out_dir for offline profile builds."""

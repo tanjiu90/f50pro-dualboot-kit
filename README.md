@@ -21,6 +21,10 @@ Designed for **one-click per-OS selective download & deployment** and **autonomo
 
 > Hardware identity note: Both versions are ZTE `MU3356` (`UMS9632`, Android 15). Upstream generic builds may display `U30Pro` in unconfigured defaults because the shared `mu300` platform driver supports the Unisoc 5G pocket-router family; this kit sets `F50Pro-OpenWrt` SSID and `f50pro` board detection automatically.
 
+> **Not supported, and never will be: `MU3353` / `MU5353`.** The F50 Pro and U30 Pro "焕新版" refresh units (`MU3353`, `MU5353`) use the Unisoc V610 and do not run Android. Their bootloader erases SPL when `spd_dump` kicks them, so entering download mode (including powering one up while `spd_dump` waits) bricks it. Check the model on the label or in the stock WebUI; the kit refuses to start `spd_dump` when it detects either model.
+>
+> **明确不支持（也不会支持）`MU3353` / `MU5353`**：F50 Pro 焕新版和 U30 Pro 焕新版换成了展锐 V610 芯片，不是安卓系统，进入刷机模式就会变砖。买之前请确认型号是 `MU3356`。
+
 ---
 
 ## Verification & Release Readiness Status (Honest Scope: 4 Tiers Separated)

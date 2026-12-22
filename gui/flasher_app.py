@@ -3683,7 +3683,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
         def _validate_common_form(self, *, require_wifi: bool = False) -> bool:
             if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
-                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！")
+                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！MU3353 / MU5353（焕新版）进入刷机模式会变砖。")
                 return False
             if not self._trusted_runtime_available or self.tools_dir is None:
                 messagebox.showerror("受保护运行目录不可用", f"安全存储区 ACL 校验未通过（{self._trusted_runtime_error}），已禁用刷机与外部工具执行。")
@@ -3726,7 +3726,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if self.webui_pw_var.get() == "":
                 if not messagebox.askyesno(
                     "未填原厂后台密码",
-                    "未填写原厂后台密码时，脚本无法自动触发重启进下载口（需出现 Waiting for boot_diag 时手动进下载口）。\n是否继续？",
+                    "未填写原厂后台密码时，脚本无法自动触发重启进下载口（需出现 Waiting for boot_diag 时手动进下载口）。\n请先确认机身标签上的型号是 MU3356：MU3353 / MU5353（焕新版）在等待期间插电会直接变砖。\n是否继续？",
                 ):
                     self.nb.select(self.tab_cfg)
                     return
@@ -4305,7 +4305,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         def _validate_device_and_runtime(self) -> bool:
             """Device/runtime gates shared by rescue actions (no Wi-Fi / root-password requirements)."""
             if any(i.get("code") == "WRONG_DEVICE_MODEL" for i in (self.last_usb_state.get("issues") or [])):
-                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！")
+                messagebox.showerror("危险拦截", "检测到型号不是 MU3356，已禁止操作！MU3353 / MU5353（焕新版）进入刷机模式会变砖。")
                 return False
             if not self._trusted_runtime_available or self.tools_dir is None:
                 messagebox.showerror(
