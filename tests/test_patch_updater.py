@@ -659,6 +659,14 @@ def test_pc_ed25519_patch_manager_build_patch_and_gui_bootstrap(
         applied = apply_online_patch_update(chk, kit_store_dir=store2, mirror_prefix="https://ghfast.top/", min_tag="v1.1.5", pubkey_hex=pub_hex)
         assert applied["tag"] == "v1.2.0"
 
+    # Fake hot patches must be newer than the bundled kit, whose version comes from the
+    # sealed beginner guide; an older patch is correctly refused by the version floor.
+    _bundled_sv = parse_semver(resolve_kit_version(REPO_ROOT))
+    assert _bundled_sv is not None
+    _hot_minor = f"v{_bundled_sv[0]}.{_bundled_sv[1] + 1}"
+    T121, T122, T124, T125, T126 = (f"{_hot_minor}.{n}" for n in (1, 2, 4, 5, 6))
+    assert parse_semver("v1.2.0") < parse_semver(T121)  # f50_p (v1.2.0) stays below the floor
+
     # 4. gui_bootstrap.py hot-loads patched root, exempts worker launches from crash strikes, enforces version floor, & quarantines crashes
     b_root = tmp_path / "bundled"
     for sub in ("gui", "scripts", "assets"):
@@ -711,19 +719,26 @@ def test_pc_ed25519_patch_manager_build_patch_and_gui_bootstrap(
     # Healthy hot-loaded patch + worker call does NOT increment boot_guard strikes!
     hit_marker = tmp_path / "hot_hit.txt"
     inst_121 = _seal_fake_patch(
-        "v1.2.1",
+        T121,
         f"from pathlib import Path\nimport os\ndef main(argv=None):\n    Path({str(hit_marker)!r}).write_text(os.environ.get('F50PRO_ACTIVE_PATCH_TAG', ''), encoding='utf-8')\n    return 0\n",
         boot_store,
     )
     for _ in range(3):
         rc_worker = gui_bootstrap.run_bootstrap(["--run-kit", str(inst_121["kit_root"])], bundled_root=b_root, kit_store_dir=boot_store, pubkey_hex=pub_hex)
         assert rc_worker == 0
-    assert "v1.2.1" not in read_bad_patches(boot_store)
+    assert T121 not in read_bad_patches(boot_store)
     guard_now = json.loads((boot_store / "boot_guard.json").read_text(encoding="utf-8"))
     assert int(guard_now.get("attempts") or 0) == 0
 
     rc_hot = gui_bootstrap.run_bootstrap([], bundled_root=b_root, kit_store_dir=boot_store, pubkey_hex=pub_hex)
-    assert rc_hot == 0 and hit_marker.read_text(encoding="utf-8") == "v1.2.1"
+    assert rc_hot == 0 and hit_marker.read_text(encoding="utf-8") == T121
+
+    # A signed patch OLDER than the bundled kit MUST be refused as a worker root (floor = bundled version).
+    old_store = tmp_path / "old-store"
+    inst_old = _seal_fake_patch("v1.1.0", "def main(argv=None):\n    return 0\n", old_store)
+    capsys.readouterr()
+    rc_old = gui_bootstrap.run_bootstrap(["--run-kit", str(inst_old["kit_root"])], bundled_root=b_root, kit_store_dir=old_store, pubkey_hex=pub_hex)
+    assert rc_old == 2 and "UntrustedKitRoot" in capsys.readouterr().err
 
     # Keyless build MUST NOT activate cached patches via mutable active_patch.json or github_direct_src hot-patching!
     keyless_sel = resolve_startup_kit_root(b_root, boot_store, bundled_version="v1.1.5", pubkey_hex="")
@@ -733,7 +748,7 @@ def test_pc_ed25519_patch_manager_build_patch_and_gui_bootstrap(
     assert resolve_kit_version(b_root) == resolve_kit_version(REPO_ROOT)
 
     # Worker launch crash/exception emits bootstrap worker envelope and MUST NOT quarantine an active signed patch!
-    inst_122 = _seal_fake_patch("v1.2.2", "def main(argv=None):\n    raise RuntimeError('worker transient error')\n", boot_store)
+    inst_122 = _seal_fake_patch(T122, "def main(argv=None):\n    raise RuntimeError('worker transient error')\n", boot_store)
     capsys.readouterr()
     rc_w_crash = gui_bootstrap.run_bootstrap(
         ["--run-kit", str(inst_122["kit_root"])],
@@ -744,40 +759,40 @@ def test_pc_ed25519_patch_manager_build_patch_and_gui_bootstrap(
     err_w_crash = capsys.readouterr().err
     assert rc_w_crash == 2
     assert '"worker_error": true' in err_w_crash and "worker transient error" in err_w_crash
-    assert "v1.2.2" not in read_bad_patches(boot_store)
+    assert T122 not in read_bad_patches(boot_store)
     # Corrupt attempts value in boot_guard.json degrades cleanly without TypeError
-    (boot_store / "boot_guard.json").write_text(json.dumps({"tag": "v1.2.2", "src_sha256": inst_122["src_sha256"], "attempts": "bad", "confirmed": False}), encoding="utf-8")
-    assert record_boot_attempt(boot_store, "v1.2.2", src_sha256=str(inst_122["src_sha256"])) == 1
+    (boot_store / "boot_guard.json").write_text(json.dumps({"tag": T122, "src_sha256": inst_122["src_sha256"], "attempts": "bad", "confirmed": False}), encoding="utf-8")
+    assert record_boot_attempt(boot_store, T122, src_sha256=str(inst_122["src_sha256"])) == 1
 
-    # Persisted version floor MUST reject installing v1.2.0 (< v1.2.2 floor) even when min_tag=bundled v1.1.5!
+    # Persisted version floor MUST reject installing v1.2.0 (< T122 floor) even when min_tag=v1.1.5!
     with pytest.raises(RuntimeError, match="拒绝降级"):
         install_signed_patch_archive(f50_p, kit_store_dir=boot_store, min_tag="v1.1.5", pubkey_hex=pub_hex)
 
     # Unconfirmed non-zero exit triggers quarantine & fallback
-    _seal_fake_patch("v1.2.4", "def main(argv=None):\n    return 22\n", boot_store)
+    _seal_fake_patch(T124, "def main(argv=None):\n    return 22\n", boot_store)
     rc_nonzero = gui_bootstrap.run_bootstrap([], bundled_root=b_root, kit_store_dir=boot_store, pubkey_hex=pub_hex)
-    assert rc_nonzero == 11 and any(k == "v1.2.4" or k.startswith("v1.2.4@") for k in read_bad_patches(boot_store))
+    assert rc_nonzero == 11 and any(k == T124 or k.startswith(T124 + "@") for k in read_bad_patches(boot_store))
 
     # Crashing patch is quarantined automatically and falls back to bundled_root (returns 11)
-    _seal_fake_patch("v1.2.5", "def main(argv=None):\n    raise RuntimeError('simulated startup crash')\n", boot_store)
+    _seal_fake_patch(T125, "def main(argv=None):\n    raise RuntimeError('simulated startup crash')\n", boot_store)
     rc_fallback = gui_bootstrap.run_bootstrap([], bundled_root=b_root, kit_store_dir=boot_store, pubkey_hex=pub_hex)
-    assert rc_fallback == 11 and any(k == "v1.2.5" or k.startswith("v1.2.5@") for k in read_bad_patches(boot_store))
+    assert rc_fallback == 11 and any(k == T125 or k.startswith(T125 + "@") for k in read_bad_patches(boot_store))
 
     # Boot-guard 2x unconfirmed crash trips automatically on third startup
-    inst_126 = _seal_fake_patch("v1.2.6", "def main(argv=None):\n    return 0\n", boot_store)
-    record_boot_attempt(boot_store, "v1.2.6", src_sha256=str(inst_126["src_sha256"]))
-    record_boot_attempt(boot_store, "v1.2.6", src_sha256=str(inst_126["src_sha256"]))
+    inst_126 = _seal_fake_patch(T126, "def main(argv=None):\n    return 0\n", boot_store)
+    record_boot_attempt(boot_store, T126, src_sha256=str(inst_126["src_sha256"]))
+    record_boot_attempt(boot_store, T126, src_sha256=str(inst_126["src_sha256"]))
     rc_guard = gui_bootstrap.run_bootstrap([], bundled_root=b_root, kit_store_dir=boot_store, pubkey_hex=pub_hex)
-    assert rc_guard == 11 and any(k == "v1.2.6" or k.startswith("v1.2.6@") for k in read_bad_patches(boot_store))
+    assert rc_guard == 11 and any(k == T126 or k.startswith(T126 + "@") for k in read_bad_patches(boot_store))
 
     # Restore real repo sys.modules & sys.path, then verify worker gate rejects keyless mode, quarantined patch, AND mismatched active generation!
     gui_bootstrap._purge_gui_modules(extra_root=b_root)
     with patch.dict(os.environ, {"F50PRO_KIT_STORE_DIR": str(boot_store), "F50PRO_PATCH_PUBKEY_HEX": pub_hex}):
         import gui.flasher_app as fa
 
-        bad_worker_tree = next(boot_store.glob("v1.2.5*")) / "f50pro-dualboot-kit-v1.2.5"
-        v121_tree = next(boot_store.glob("v1.2.1*")) / "f50pro-dualboot-kit-v1.2.1"
-        v122_tree = next(boot_store.glob("v1.2.2*")) / "f50pro-dualboot-kit-v1.2.2"
+        bad_worker_tree = next(boot_store.glob(f"{T125}*")) / f"f50pro-dualboot-kit-{T125}"
+        v121_tree = next(boot_store.glob(f"{T121}*")) / f"f50pro-dualboot-kit-{T121}"
+        v122_tree = next(boot_store.glob(f"{T122}*")) / f"f50pro-dualboot-kit-{T122}"
         assert fa._is_allowed_worker_kit_root(bad_worker_tree) is False
         with patch.dict(os.environ, {"F50PRO_ACTIVE_PATCH_ROOT": str(v122_tree)}):
             assert fa._is_allowed_worker_kit_root(v121_tree) is False

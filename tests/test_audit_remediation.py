@@ -1944,13 +1944,15 @@ def test_win64_unisoc_driver_all_flag_and_doc_sync(tmp_path: Path) -> None:
         assert r3["packs"]["host_tools_win64"]["status"] == "cached"
         assert b"--force --all" in bat_path.read_bytes()
 
-    # 3. Docs and bootstrap.ps1 stay aligned on v1.1.5 + --force --all
+    # 3. Docs and bootstrap.ps1 stay aligned on the shipped release tag + --force --all
     for rel in ("scripts/bootstrap.ps1", "docs/beginner-guide.md", "docs/recovery-and-safety.md", "AGENT-FLASH.md"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "--force --all" in txt, f"{rel} missing --force --all"
+    release_tag = json.loads((REPO_ROOT / "assets" / "release-manifest.json").read_text(encoding="utf-8"))["release_tag"]
     for rel in ("README.md", "AGENT-FLASH.md", "docs/beginner-guide.md"):
         txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "--branch v1.1.5" in txt, f"{rel} not updated to --branch v1.1.5"
+        pins = set(re.findall(r"--branch (v\d+\.\d+\.\d+)", txt))
+        assert pins == {release_tag}, f"{rel} clone pins {sorted(pins)} != release tag {release_tag}"
 
 
 def test_updater_pinned_openwrt_base_sha_matches_release_manifest() -> None:
