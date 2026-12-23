@@ -1008,6 +1008,12 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
     store_dir = tmp_path / "p3_store"
     ow_sha = json.loads((REPO_ROOT / "assets" / "release-manifest.json").read_text(encoding="utf-8"))["packs"]["openwrt_base"]["sha256"]
     worker_out = tmp_path / "worker_ran.txt"
+    # The worker floor is the bundled kit version (sealed beginner guide), so the
+    # fake +build patches follow it instead of a pinned release (next minor).
+    _p3_sv = upd.parse_semver(upd.resolve_kit_version(REPO_ROOT))
+    assert _p3_sv is not None
+    P3 = f"v{_p3_sv[0]}.{_p3_sv[1] + 1}.0"
+    P3_NEWER = f"v{_p3_sv[0]}.{_p3_sv[1] + 1}.2"  # a later patch in the same minor
 
     def _build_and_install_f50(ver_tag: str, marker: str, *, f50_name: str | None = None) -> tuple[Path, dict[str, str]]:
         stage = tmp_path / f"st_{f50_name or ver_tag}"
@@ -1045,18 +1051,18 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
         ins = pm.install_signed_patch_archive(out_p, kit_store_dir=store_dir, min_tag="v1.1.0", pubkey_hex=pub_hex)
         return out_p, ins
 
-    _, ins1 = _build_and_install_f50("v1.3.0+build.1", "GEN1")
+    _, ins1 = _build_and_install_f50(f"{P3}+build.1", "GEN1")
     kit1_root = Path(ins1["kit_root"]).resolve()
     sha1 = str(ins1["src_sha256"]).lower()
-    _, ins2 = _build_and_install_f50("v1.3.0+build.2", "GEN2")
+    _, ins2 = _build_and_install_f50(f"{P3}+build.2", "GEN2")
     kit2_root = Path(ins2["kit_root"]).resolve()
     sha2 = str(ins2["src_sha256"]).lower()
     assert sha1 != sha2
 
-    # Active GUI session pin allows launching v1.3.0+build.1 worker even after v1.3.0+build.2 replaced active_patch.json!
+    # Active GUI session pin allows launching the +build.1 worker even after +build.2 replaced active_patch.json!
     pin_p = store_dir / ".active_sessions" / f"{os.getppid()}.json"
     pin_p.parent.mkdir(parents=True, exist_ok=True)
-    pin_p.write_text(json.dumps({"pid": os.getppid(), "tag": "v1.3.0+build.1", "kit_root": str(kit1_root), "src_sha256": sha1}), encoding="utf-8")
+    pin_p.write_text(json.dumps({"pid": os.getppid(), "tag": f"{P3}+build.1", "kit_root": str(kit1_root), "src_sha256": sha1}), encoding="utf-8")
     try:
         with patch.dict("os.environ", {"F50PRO_ACTIVE_PATCH_ROOT": str(kit1_root), "F50PRO_ACTIVE_PATCH_SHA256": sha1, "F50PRO_KIT_STORE_DIR": str(store_dir), "F50PRO_PATCH_PUBKEY_HEX": pub_hex}):
             rc_pin = gui_bootstrap.run_bootstrap(["--run-kit", str(kit1_root)], bundled_root=b_root, kit_store_dir=store_dir, pubkey_hex=pub_hex)
@@ -1065,7 +1071,7 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
             import gui.flasher_app as fa
             assert fa._is_allowed_worker_kit_root(kit1_root) is True
             # Same-tag replacement installs to an immutable sibling content-addressed dir, leaving sha1 pin intact & readable!
-            _, ins1_repl = _build_and_install_f50("v1.3.0+build.1", "GEN1_REPLACED", f50_name="v1.3.0+build.1-repl")
+            _, ins1_repl = _build_and_install_f50(f"{P3}+build.1", "GEN1_REPLACED", f50_name=f"{P3}+build.1-repl")
             kit1_repl_root = Path(ins1_repl["kit_root"]).resolve()
             assert kit1_repl_root != kit1_root
             worker_out.unlink(missing_ok=True)
@@ -1078,7 +1084,7 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
         gui_bootstrap._purge_gui_modules()
 
     # Without a live .active_sessions/{ppid}.json pin, even a build-metadata sibling MUST be rejected when env pins forge it
-    _build_and_install_f50("v1.3.0+build.3", "GEN3")
+    _build_and_install_f50(f"{P3}+build.3", "GEN3")
     with patch.dict("os.environ", {"F50PRO_ACTIVE_PATCH_ROOT": str(kit2_root), "F50PRO_ACTIVE_PATCH_SHA256": sha2, "F50PRO_KIT_STORE_DIR": str(store_dir), "F50PRO_PATCH_PUBKEY_HEX": pub_hex}):
         assert gui_bootstrap.run_bootstrap(["--run-kit", str(kit2_root)], bundled_root=b_root, kit_store_dir=store_dir, pubkey_hex=pub_hex) == 2
         import gui.flasher_app as fa2
@@ -1088,13 +1094,13 @@ def test_pass3_remediation_invariants(synthetic_env: dict[str, Path], tmp_path: 
     # 4. Signed rollback error surfacing & legacy floor rollback on post-floor failure
     from gui import github_updater as upd, patch_manager as pm
 
-    f50_fail, _ = _build_and_install_f50("v1.3.2", "GOOD")
+    f50_fail, _ = _build_and_install_f50(P3_NEWER, "GOOD")
     orig_rmtree = shutil.rmtree
     with patch.object(upd, "verify_cached_kit_tree", return_value=None):
         with patch(
             "shutil.rmtree",
             side_effect=lambda p, *a, **k: (_ for _ in ()).throw(OSError("locked"))
-            if Path(p).name.startswith("v1.3.2") and store_dir in Path(p).parents
+            if Path(p).name.startswith(P3_NEWER) and store_dir in Path(p).parents
             else orig_rmtree(p, *a, **k),
         ):
             with pytest.raises(RuntimeError, match="回滚恢复异常"):
