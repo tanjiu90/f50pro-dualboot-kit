@@ -33,7 +33,7 @@ Designed for **one-click per-OS selective download & deployment** and **autonomo
 
 | Scope | Compilation / Packaging | Host CLI / Unit & Fault Tests | Live USB Comm | End-to-End Hardware | Notes / Explicit Limits |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Pure-Python builder, GUI Flasher & safety guards (`v1.1.5`)** | `PASS` | `PASS` (full `pytest` fault + audit + GUI + sanitization suite) | `N/A` *(offline)* | `UNVERIFIED` *(clean Win10/11 standard-user UAC, live B28/B15 USB flash/rollback, symmetric post-OTA `_b`-Android/`_a`-OpenWrt & target ucode runtime pending)* | Portable Windows GUI `F50Pro-Flasher-win64.zip` anchors startup to immutable bundled kit, enforces direct-GitHub digests + protocol/25.12.5 policy gates, auto-discovers custom stock WebUI IPs from `VID_19D2` gateway (plus editable GUI URL), detects post-OTA active Android slot (`_a` or `_b`) to avoid overwriting live Android and symmetrically retargets OpenWrt `initramfs` for slot `_a`, adds `0x8b wrong mode` FDL2 diagnostics, binds native tool launch to manifest zip SHA-256, requires dry-run `plan_sha256` approval, generates unique per-device Wi-Fi & root keys via `--secrets-stdin`, and exports allowlist-only structured diagnostics. |
+| **Pure-Python builder, GUI Flasher & safety guards (`v1.1.5`)** | `PASS` | `PASS` (full `pytest` fault + audit + GUI + sanitization suite) | `N/A` *(offline)* | `UNVERIFIED` *(clean Win10/11 standard-user UAC, live B28/B15 USB flash/rollback & target ucode runtime pending)*; symmetric post-OTA `_b`-Android/`_a`-OpenWrt: **user-reported on `B28` with `v1.3.0` (#1)** | Portable Windows GUI `F50Pro-Flasher-win64.zip` anchors startup to immutable bundled kit, enforces direct-GitHub digests + protocol/25.12.5 policy gates, auto-discovers custom stock WebUI IPs from `VID_19D2` gateway (plus editable GUI URL), detects post-OTA active Android slot (`_a` or `_b`) to avoid overwriting live Android and symmetrically retargets OpenWrt `initramfs` for slot `_a`, adds `0x8b wrong mode` FDL2 diagnostics, binds native tool launch to manifest zip SHA-256, requires dry-run `plan_sha256` approval, generates unique per-device Wi-Fi & root keys via `--secrets-stdin`, and exports allowlist-only structured diagnostics. |
 | **Windows x64 host toolkit (`v1.1.0` + P0)** | `PASS` | `PASS` (`win32` + CI `windows-latest`) | `PASS` *(upstream WinUSB)* | **`B28` VERIFIED *(upstream)*** / `UNVERIFIED` *(this CLI)* | Upstream `B28` verified full `_a`+`_b`+`5G NR SA`+Wi-Fi 6+OpenClash+5s roundtrip; refactored `kit.py` CLI awaiting authorized pilot. |
 | **`B15` (`board_id=1`, Built-in Dual eSIM)** | `PASS` *(image build parity)* | `PASS` *(DTB & offset fixture)* | `PASS` *(upstream dump)* | `PARTIAL` *(dual-boot roundtrip verified upstream)* | Upstream installed & roundtrip-switched `_b <-> _a`; **paid eSIM cellular WAN intentionally NOT tested per user decision (non-blocker)**. |
 | **Linux `x86_64` host** | `PASS` | `PASS` (CI `ubuntu-latest`) | `UNVERIFIED` *(live USB)* | `UNVERIFIED` | CI verifies `bootstrap.sh`, `preflight --strict`, offline `plan`, `spd_dump -h`, and `adb version`; physical USB flash/NCM isolation awaits live run. |
@@ -58,9 +58,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.3.0`)
+## Supported Host OSes & Selectable Downloads (`v1.4.0`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.3.0`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.0`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -71,7 +71,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.3.0`)
+### Selectable Release Packs (`v1.4.0`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -99,8 +99,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.3.0 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.3.0
-git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.4.0 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.0
+git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
@@ -108,8 +108,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.3.0, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.3.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.4.0, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```
