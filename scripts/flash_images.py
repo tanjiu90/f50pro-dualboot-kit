@@ -1016,6 +1016,7 @@ class _SpdSession(SpdSession):
         log_name: str = "spd_dump_flash.log",
         log_path: Path | None = None,
         log_mode: str = "w",
+        webui_host: str = "auto",
     ):
         super().__init__(
             spd_dump,
@@ -1029,6 +1030,7 @@ class _SpdSession(SpdSession):
             log_path=log_path,
             log_mode=log_mode,
             popen_factory=subprocess.Popen,
+            webui_host=webui_host,
         )
 
 

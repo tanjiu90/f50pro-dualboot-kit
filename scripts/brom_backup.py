@@ -1895,8 +1895,9 @@ class SpdSession:
         log_path: Path | None = None,
         log_mode: str = "w",
         popen_factory: Callable[..., Any] | None = None,
+        webui_host: str = "auto",
     ):
-        refuse_unsupported_model_before_spd_dump()
+        refuse_unsupported_model_before_spd_dump(webui_host)
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_cwd = cwd or self.work_dir
@@ -2318,6 +2319,7 @@ def open_sprd4_session(
             log_name=log_name,
             log_path=log_path,
             log_mode="w" if attempt == 1 else "a",
+            webui_host=webui_host,
         )
         try:
             rb = cand.wait_for_handshake(

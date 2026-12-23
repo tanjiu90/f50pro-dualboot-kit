@@ -151,3 +151,62 @@ def test_backup_and_every_spd_session_refuse_before_spawning(monkeypatch: pytest
     with pytest.raises(bb.UnsupportedDeviceModel):
         flash_images._SpdSession(tmp_path / "spd_dump", tmp_path / "work2")
     assert not (tmp_path / "work2").exists()
+
+
+def test_every_spd_session_reads_the_model_at_the_webui_host_the_user_gave(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """#23 follow-up: flash, rollback and rescue ignored --webui-host, so a moved WebUI always read as unverified."""
+    import flash_images
+
+    seen: list[str] = []
+
+    def guard(webui_host: str = "auto") -> str:
+        seen.append(webui_host)
+        raise bb.UnsupportedDeviceModel("stop before spawning")
+
+    monkeypatch.setattr(bb, "refuse_unsupported_model_before_spd_dump", guard)
+    monkeypatch.setattr(bb.subprocess, "Popen", _no_spawn)
+    for cls in (bb.SpdSession, flash_images._SpdSession):
+        with pytest.raises(bb.UnsupportedDeviceModel):
+            bb.open_sprd4_session(tmp_path / "spd_dump", tmp_path / "w", webui_host="192.168.10.1:8080", session_cls=cls)
+    assert seen == ["192.168.10.1:8080", "192.168.10.1:8080"]
+    with pytest.raises(bb.UnsupportedDeviceModel):
+        bb.SpdSession(tmp_path / "spd_dump", tmp_path / "w", popen_factory=_no_spawn)
+    assert seen[-1] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("message", "title", "report_wanted"),
+    [
+        ("Refusing to start spd_dump: the device model is unverified (the stock WebUI did not report it).", "没能确认设备型号", False),
+        ("Refusing to start spd_dump: the device reports model_name='MU3353' (F50 Pro 焕新版, Unisoc V610, not Android).", "型号不受支持", True),
+    ],
+)
+def test_cli_explains_a_model_stop_in_chinese(
+    capsys: pytest.CaptureFixture[str], message: str, title: str, report_wanted: bool
+) -> None:
+    """#23: the command line showed only English and filed a bug report for an unreadable model.
+
+    A model that answers but is not MU3356 still gets the report its diagnosis asks for.
+    """
+    import kit
+
+    try:
+        raise RuntimeError(message) from bb.UnsupportedDeviceModel(message)
+    except RuntimeError as exc:
+        kit._report_cli_failure(exc)
+    err = capsys.readouterr().err
+    assert title in err and message in err and "Traceback" not in err
+    assert ("/issues/new" in err) is report_wanted
+    if not report_wanted:
+        assert "--confirm-mu3356" in err and "Wi-Fi" in err and "--webui-host" in err
+
+
+def test_cli_still_offers_a_report_for_real_failures(capsys: pytest.CaptureFixture[str]) -> None:
+    import kit
+
+    try:
+        raise ValueError("Flash plan missing backup_dir")
+    except ValueError as exc:
+        kit._report_cli_failure(exc)
+    err = capsys.readouterr().err
+    assert "Traceback" in err and "ValueError" in err and "反馈问题" in err

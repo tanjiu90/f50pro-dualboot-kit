@@ -19,7 +19,7 @@ This document defines the strict deterministic execution protocol for any AI cod
 ## Model Gate: MU3356 Only
 
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
-- If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement.
+- If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. On macOS (no RNDIS driver) the kit can read the model itself once the Mac joins the device's Wi-Fi with the device booted into Android; a changed WebUI address needs `--webui-host`. Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement.
 - Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
 

@@ -1292,6 +1292,39 @@ def _print_failure_report(exc: Exception) -> None:
         pass  # The original traceback above matters more than this hint.
 
 
+# Stops the model check makes on purpose (MU3353 / MU5353 brick in download mode), explained like the GUI does.
+_MODEL_STOP_CODES = ("MODEL_UNVERIFIED", "UNSUPPORTED_DEVICE_MODEL")
+
+
+def _print_model_stop(exc: BaseException) -> str:
+    """Explain a model-check stop in Chinese. Returns the diagnosis code, or "" for any other failure."""
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from gui.diagnostics import diagnose_failure
+
+        diag = diagnose_failure(str(exc))
+    except Exception:
+        return ""
+    code = str(diag.get("code") or "")
+    if code not in _MODEL_STOP_CODES:
+        return ""
+    steps = "\n".join(f"{i}. {step}" for i, step in enumerate(diag.get("steps") or [], 1))
+    print(f"{exc}\n\n===== {diag['title']} =====\n{diag['cause']}\n{steps}", file=sys.stderr)
+    return code
+
+
+def _report_cli_failure(exc: Exception) -> None:
+    """After a failed command: explain a model stop, else show the traceback; offer a report unless it is #23's case."""
+    code = _print_model_stop(exc)
+    if code == "MODEL_UNVERIFIED":
+        return  # The kit worked as intended and the user only has to check the label: nothing to report (#23).
+    if not code:
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+    # A model that answers but is not MU3356 is worth telling the developer about, as the diagnosis asks.
+    _print_failure_report(exc)
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
@@ -1299,6 +1332,5 @@ if __name__ == "__main__":
         # The GUI reads the original exception from its worker and offers its own report dialog.
         if os.environ.get("F50PRO_GUI_WORKER") == "1" or getattr(sys, "frozen", False):
             raise
-        traceback.print_exc()
-        _print_failure_report(cli_exc)
+        _report_cli_failure(cli_exc)
         raise SystemExit(1) from None

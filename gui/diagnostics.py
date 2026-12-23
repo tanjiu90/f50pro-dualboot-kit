@@ -1665,6 +1665,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             ),
             "steps": [
                 "看机身标签上的型号。如果是 MU3353 或 MU5353，请立即拔掉，不要继续。",
+                "想让程序自己读到型号：设备要正常开机进安卓。苹果电脑（macOS）没有 RNDIS 驱动，只插 USB 线读不到，先让电脑连上设备的 Wi-Fi 再重试。原厂后台地址改过的，命令行版加 --webui-host <地址> 指定。",
                 "确认是 MU3356 后，点击「确认是 MU3356」，再重新点刚才的操作。命令行版请加 --confirm-mu3356 重新运行。",
             ],
             "fix_action": "confirm_mu3356",
@@ -1679,7 +1680,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "设备没有被改动。请不要绕过型号检查，也不要拔插电源、短接或用其他刷机工具尝试进入刷机模式。",
                 "如果机身标签写的就是 MU3356，请拔掉其他中兴设备后再试一次。",
-                "点击「反馈问题」，把型号和固件版本告诉开发者。",
+                "点击「反馈问题」（命令行版用最后打印的报告链接），把型号和固件版本告诉开发者。",
             ],
             "fix_action": "export_diag",
             "fix_label": "导出脱敏诊断报告",
