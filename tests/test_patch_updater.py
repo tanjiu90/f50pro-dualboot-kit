@@ -3341,11 +3341,14 @@ def test_pass9_remediations(tmp_path: Path, capsys) -> None:
 
     try:
         t0 = time.monotonic()
+        # Patch the module object under test. Earlier tests may purge and re-import gui.*,
+        # so a dotted target can resolve to a newer gui.diagnostics than diag_mod. That only
+        # shows on a non-admin host (Linux/macOS CI); Windows runners are already admin.
         with (
-            patch("gui.diagnostics.is_windows_admin", return_value=True),
-            patch("gui.diagnostics.check_native_tool_path_compat", return_value={"ok": True}),
+            patch.object(diag_mod, "is_windows_admin", return_value=True),
+            patch.object(diag_mod, "check_native_tool_path_compat", return_value={"ok": True}),
             patch("gui.diagnostics.subprocess.Popen", side_effect=_spawn_surviving_gc_driver),
-            patch("gui.diagnostics._kill_process_tree", side_effect=_kill_direct_only),
+            patch.object(diag_mod, "_kill_process_tree", side_effect=_kill_direct_only),
         ):
             r_drv_hang = diag_mod.install_unisoc_winusb_drivers(tools_p9, timeout_sec=0.3, log_cb=_cap_gc_log)
         elapsed_drv = time.monotonic() - t0
