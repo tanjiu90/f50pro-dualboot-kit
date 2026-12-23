@@ -948,6 +948,8 @@ def _build_modular_addon_archives(
             "bytes": arc_path.stat().st_size,
             "changelog": pack_manifest["changelog"],
             "requires_addons": pack_manifest["requires_addons"],
+            # Lets the store warn before an update restarts the network or redials.
+            "restart_services": pack_manifest["restart_services"],
         }
         if aid == "addon-ui":
             sample_arc = arc_path

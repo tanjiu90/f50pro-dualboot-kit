@@ -7250,6 +7250,13 @@ def test_unified_modular_openwrt_builder_and_provisioner(tmp_path: Path) -> None
     assert lat["optional_packs"] == []
     assert lat["addons"]["theme-f50v3"]["default_in_base"] is True
     assert lat["addons"]["addon-ui"]["default_in_base"] is True
+    # The store's update dialogs warn from the signed catalog, so each entry
+    # carries the services its pack restarts (cellular-core: redial only).
+    for aid, entry in lat["addons"].items():
+        with tarfile.open(Path(tmp_path / "dist" / entry["archive"]), "r:gz") as tf:
+            pman = json.loads(tf.extractfile("pack-manifest.json").read().decode("utf-8"))
+        assert entry["restart_services"] == pman["restart_services"], aid
+    assert lat["addons"]["cellular-core"]["restart_services"] == ["mu300-cellular-reload"]
     with tarfile.open(Path(tmp_path / "dist" / lat["addons"]["theme-f50v3"]["archive"]), "r:gz") as tf:
         tman = json.loads(tf.extractfile("pack-manifest.json").read().decode("utf-8"))
         assert tman["boot_only_services"] == ["f50pro-theme-f50v3"]
