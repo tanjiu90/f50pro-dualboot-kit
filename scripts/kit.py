@@ -954,11 +954,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _apply_model_confirmation(args: argparse.Namespace) -> None:
-    """--confirm-mu3356: the user read MU3356 on the label, so spd_dump may start when the WebUI cannot tell."""
-    if getattr(args, "confirm_mu3356", False):
-        from brom_backup import CONFIRMED_MODEL_ENV
+    """--confirm-mu3356: the user read MU3356 on the label, so spd_dump may start when the WebUI cannot tell.
 
+    Each command needs its own confirmation: a variable left in the shell may be about another device. Only the GUI
+    passes it through the environment, for the one operation it just asked about.
+    """
+    from brom_backup import CONFIRMED_MODEL_ENV
+
+    if getattr(args, "confirm_mu3356", False):
         os.environ[CONFIRMED_MODEL_ENV] = "MU3356"
+    elif os.environ.get("F50PRO_GUI_WORKER") != "1":
+        os.environ.pop(CONFIRMED_MODEL_ENV, None)
 
 
 def _merge_stdin_secrets(args: argparse.Namespace) -> None:
@@ -1293,7 +1299,7 @@ def _print_failure_report(exc: Exception) -> None:
 
 
 # Stops the model check makes on purpose (MU3353 / MU5353 brick in download mode), explained like the GUI does.
-_MODEL_STOP_CODES = ("MODEL_UNVERIFIED", "UNSUPPORTED_DEVICE_MODEL")
+_MODEL_STOP_CODES = ("MODEL_UNVERIFIED", "SEVERAL_USB_DEVICES", "UNSUPPORTED_DEVICE_MODEL")
 
 
 def _is_model_stop(exc: BaseException | None) -> bool:
@@ -1334,8 +1340,8 @@ def _print_model_stop(exc: BaseException) -> str:
 def _report_cli_failure(exc: Exception) -> None:
     """After a failed command: explain a model stop, else show the traceback; offer a report unless it is #23's case."""
     code = _print_model_stop(exc)
-    if code == "MODEL_UNVERIFIED":
-        return  # The kit worked as intended and the user only has to check the label: nothing to report (#23).
+    if code in ("MODEL_UNVERIFIED", "SEVERAL_USB_DEVICES"):
+        return  # The kit worked as intended; the user only has to check the label or unplug a device (#23).
     if not code:
         traceback.print_exception(type(exc), exc, exc.__traceback__)
     # A model that answers but is not MU3356 is worth telling the developer about, as the diagnosis asks.

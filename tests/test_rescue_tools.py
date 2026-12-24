@@ -17,6 +17,8 @@ import rescue_tools as rt
 from brom_backup import CORE_PARTITIONS
 from common import (
     F50PRO_VENDOR_BOOT_EXTRA_ARGS,
+    ZTECFG_RECORD_HEAD,
+    ZTECFG_RECORD_SIG,
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     parse_boot_control,
@@ -72,6 +74,7 @@ def _table() -> dict[str, int]:
     t["super"] = 64 * MIB
     t["misc"] = MIB
     t["userdata"] = 0
+    t.update(ztecfg=8192, persist=8192)  # the unit identity every rescue is bound to
     return t
 
 
@@ -105,6 +108,8 @@ def _make_device(*, a: dict[str, bytes], b: dict[str, bytes], super_parts: dict[
         "misc": _misc(bcab),
         "super": _make_liblp_super(super_parts),
         "fulldumpdb": _ext4_head() if ext4 else bytes(4096),
+        "ztecfg": b"UNIT-CFG" * 100,
+        "persist": b"UNIT-PERSIST" * 100,
     }
     for slot, role in (("a", a), ("b", b)):
         for base, data in role.items():
@@ -230,7 +235,8 @@ def test_classify_live_slots_factory_unit_empty_super_b_zero_writes(tmp_path: Pa
 
     # Lightweight: only 4 KiB heads + a 1 MiB super head (~1.03 MiB total), never full partitions, zero writes.
     assert rep["head_bytes_read"] == 8 * 4096 + MIB
-    assert all(size <= MIB for _p, size in dev.reads) and sum(s for _p, s in dev.reads) == 8 * 4096 + MIB
+    heads = [(p, size) for p, size in dev.reads if p not in rt.IDENTITY_PARTITIONS]
+    assert all(size <= MIB for _p, size in heads) and sum(s for _p, s in heads) == 8 * 4096 + MIB
     assert dev.writes == [] and not any(c[0] == "wof" for c in sess.cmds)
     assert not list(work.glob("rescue_head_*.bin")) and not (work / "super_head.bin").exists()
 
@@ -696,7 +702,10 @@ def test_reconcile_partial_write_requires_acknowledgement(tmp_path: Path) -> Non
     done = rt.reconcile_workspace_state(
         sd, clear_locks=True, expected_report_sha256=rep["report_sha256"], acknowledge_partial_write=True
     )
-    assert done["locks_cleared"] is True and done["acknowledged_failure_reports"] == ["flash-run/flash_failure_report.json"]
+    assert done["locks_cleared"] is True and done["acknowledged_failure_reports"] == [
+        "flash-run/flash_failure_report.json",
+        "flash-run/flash_state.json",
+    ]
     assert not (run / "active_write_intent.json").exists() and not (run / "flash_failure_report.json").exists()
     assert rt.reconcile_workspace_state(sd)["status"] == "clean"
 
@@ -779,8 +788,6 @@ def test_kit_cli_rescue_slot_and_reconcile_state(tmp_path: Path, capsys: pytest.
 def test_preview_of_one_unit_never_authorises_a_write_on_another(tmp_path: Path) -> None:
     """codex review P1: two units with the same slot layout used to be interchangeable between preview and execution."""
     dev_a, dev_b = _factory_device(), _factory_device()
-    for dev in (dev_a, dev_b):
-        dev.table.update(ztecfg=MIB, persist=MIB)
     dev_a.images.update(ztecfg=b"UNIT-A" * 100, persist=b"PERSIST-A" * 100)
     dev_b.images.update(ztecfg=b"UNIT-B" * 100, persist=b"PERSIST-A" * 100)
     work = tmp_path / "build"
@@ -814,9 +821,156 @@ def test_reconcile_sees_an_interrupted_android_stage(tmp_path: Path, with_lock: 
     assert "flash-run/android_stage_state.json" in done["acknowledged_failure_reports"]
     assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
 
-    # A finished stage, or a record left by an attempt before the current flash, is not a partial write.
+    # Only finishing the stage settles the record. Reflashing the OpenWrt slot later does not repair the Android slot.
     write_json(run / "android_stage_state.json", {**stage, "status": "ANDROID_STAGE_VERIFIED"})
     assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
     write_json(run / "android_stage_state.json", stage)
     os.utime(run / "android_stage_state.json", (1, 1))
-    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected"
+
+
+def test_a_value_android_rewrites_between_preview_and_rescue_is_still_the_same_unit(tmp_path: Path) -> None:
+    dev = _factory_device()
+    cfg = bytearray(b"UNIT-CFG" * 1024)
+    slot = len(cfg) - 0x80
+    cfg[slot:] = bytes(0x80)
+    for off, val in ((0, ZTECFG_RECORD_HEAD), (0x20, b"zte.sim.switch\x00"), (0x40, ZTECFG_RECORD_SIG), (0x60, b"1")):
+        cfg[slot + off : slot + off + len(val)] = val
+    dev.images["ztecfg"] = bytes(cfg)
+    prev, _ = _preview(dev, tmp_path)
+    cfg[slot + 0x60] = ord("2")
+    dev.images["ztecfg"] = b"X" + bytes(cfg[1:])
+    with pytest.raises(RuntimeError, match="NOT the previewed device"):
+        _execute(dev, tmp_path, prev, target="a")
+    dev.images["ztecfg"] = bytes(cfg)
+    res, _ = _execute(dev, tmp_path, prev, target="a")
+    assert res["status"] == "RESCUE_SLOT_VERIFIED"
+
+
+def test_an_unfinished_android_slot_is_never_offered_as_the_way_out(tmp_path: Path) -> None:
+    """codex review P1-3: the advice for a half-written Android slot used to be switching to that very slot."""
+    build = tmp_path / "build"
+    dev = _dual_boot_device()
+    prev, _ = _preview(dev, build)
+    write_json(build / "flash-run" / "flash_state.json", {"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True})
+    write_json(build / "flash-run" / "android_stage_state.json", {"status": "ANDROID_STAGE_WRITING", "pending_partitions": ["trustos_a"]})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["recommended_fault_scenario"] is None and rep["alternative_fault_scenarios"] == []
+    assert "不要切换到安卓" in rep["recommended_action"] and "不要用「故障 5" in rep["recommended_action"]
+
+    with pytest.raises(ValueError, match="Refusing to switch to Android"):
+        _execute(dev, build, prev, target="a", mode="auto")
+    assert dev.writes == []
+    res, _ = _execute(dev, build, prev, target="b", mode="auto")
+    assert res["status"] == "RESCUE_SLOT_VERIFIED", "going back to OpenWrt stays possible"
+
+    # The OpenWrt slot itself was cut off as well: the boot slot repair is offered, still without Android.
+    fail = {"status": "FLASH_FAILED", "device_mutated": True, "failed_stage": "write:boot_b"}
+    write_json(build / "flash-run" / "flash_state.json", fail)
+    write_json(build / "flash-run" / "flash_failure_report.json", fail)
+    both = rt.reconcile_workspace_state(tmp_path)
+    assert both["recommended_fault_scenario"] == "usb_bootloop" and both["alternative_fault_scenarios"] == []
+    assert "安卓槽也没有写完" in both["summary_zh"] and "只选 OpenWrt 槽" in both["recommended_action"]
+
+
+def test_rescue_needs_a_unit_identity_before_it_touches_the_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex review P0-5: two devices whose identity could not be read used to look like the same one."""
+    dev = _factory_device()
+    for part in rt.IDENTITY_PARTITIONS:
+        dev.images[part] = b""
+    prev, _ = _preview(dev, tmp_path)
+    assert prev["unit_identity"] == {}
+    monkeypatch.setattr(rt, "_open_rescue_session", lambda *_a, **_k: pytest.fail("must not reboot the device"))
+    with pytest.raises(RuntimeError, match="no unit identity"):
+        rt.execute_rescue_slot(
+            tmp_path,
+            target="a",
+            execute=True,
+            expected_preview_sha256=prev["preview_sha256"],
+            expected_bcab_sha256=_pick(prev, "a", "auto")["bcab_sha256"],
+        )
+    assert dev.writes == []
+
+
+def test_rescue_records_what_happened_even_when_it_is_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex review P1-5/P1-7: the record on disk says whether a write may have been sent, at every moment."""
+    dev = _factory_device()
+    work = tmp_path / "build"
+    prev, _ = _preview(dev, work)
+    state_path = work / "rescue-run" / "rescue_state.json"
+    kw = dict(
+        target="a",
+        execute=True,
+        expected_preview_sha256=prev["preview_sha256"],
+        expected_bcab_sha256=_pick(prev, "a", "auto")["bcab_sha256"],
+    )
+
+    def no_device(*_a: object, **_k: object) -> None:
+        raise RuntimeError("find port failed")
+
+    monkeypatch.setattr(rt, "_open_rescue_session", no_device)
+    with pytest.raises(RuntimeError, match="find port failed"):
+        rt.execute_rescue_slot(work, **kw)
+    assert json.loads(state_path.read_text(encoding="utf-8"))["device_mutated"] is False
+
+    class PowerCut(BaseException):
+        """The process is gone: no except block runs."""
+
+    class CutSess(FakeSess):
+        def cmd(self, args: list[object], ok: str, errs: tuple[str, ...] = (), timeout: int = 240) -> str:
+            raise PowerCut
+
+    with pytest.raises(PowerCut):
+        rt.execute_rescue_slot(work, active_session=CutSess(dev), **kw)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["status"] == "RESCUE_WRITING" and state["device_mutated"] is True
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected", "also without a GUI lock"
+
+    # The next try does not even reach the device: the earlier write is still unresolved.
+    with pytest.raises(RuntimeError, match="find port failed"):
+        rt.execute_rescue_slot(work, **kw)
+    assert json.loads(state_path.read_text(encoding="utf-8"))["device_mutated"] is True
+
+    write_json(state_path, state)
+    rep = rt.reconcile_workspace_state(tmp_path)
+    rt.reconcile_workspace_state(
+        tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"], acknowledge_partial_write=True
+    )
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean", "acknowledging it once is enough"
+
+
+def test_identity_dumps_do_not_stay_in_the_workspace(tmp_path: Path) -> None:
+    """codex review P2-4: when Windows kept a dump open for a moment, the per-unit partitions stayed on disk."""
+
+    class LeavesDumps(FakeSess):
+        def read_part(self, part: str, size: int, fname: str) -> bytes:
+            data = super().read_part(part, size, fname)
+            assert self.work_dir is not None
+            (self.work_dir / fname).write_bytes(data)
+            return data
+
+    work = tmp_path / "rescue-run"
+    work.mkdir()
+    sess = LeavesDumps(_factory_device())
+    rt.classify_live_slots(work, active_session=sess)
+    assert not list(work.glob("*.bin"))
+
+
+def test_unlocking_compares_the_digest_only_after_it_holds_the_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex review P1-6: another process could start writing between the comparison and the unlock."""
+    run = tmp_path / "build" / "flash-run"
+    started = time.time() - 5
+    write_json(run / "active_write_intent.json", {"state": "failed_reconcile_required", "started_epoch": started})
+    write_json(run / "flash_state.json", {"status": "FLASH_FAILED", "device_mutated": False})
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["status"] == "safe_to_clear"
+    real = rt._acquire_workspace_locks
+
+    def other_process_wrote_first(dirs: list[Path]) -> Any:
+        write_json(run / "flash_state.json", {"status": "FLASH_FAILED", "device_mutated": True})
+        return real(dirs)
+
+    monkeypatch.setattr(rt, "_acquire_workspace_locks", other_process_wrote_first)
+    with pytest.raises(ValueError, match="mismatch"):
+        rt.reconcile_workspace_state(tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"])
+    assert (run / "active_write_intent.json").is_file()

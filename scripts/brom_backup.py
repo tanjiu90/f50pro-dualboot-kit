@@ -787,6 +787,7 @@ def discover_zte_webui_host(
     recs, enum_incomplete = _resolve_discovery_records_ex(timeout_sec=enum_budget)
     vid_recs = [r for r in recs if r.get("source") != "default_fallback"]
     fallback_recs = [r for r in recs if r.get("source") == "default_fallback"]
+    usb_adapter_count = len({str(r.get("adapter_id") or r.get("local_ip")) for r in vid_recs})
     tried: list[str] = []
 
     def _probe_group(group: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
@@ -853,6 +854,7 @@ def discover_zte_webui_host(
             "source_ip": None,
             "probe_info": None,
             "candidates_tried": tried,
+            "usb_adapter_count": usb_adapter_count,
             "matched_hosts": [m["host"] for m in vid_matches],
             "matched_models": _match_models(vid_matches),
             "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
@@ -860,7 +862,7 @@ def discover_zte_webui_host(
     if len(vid_matches) == 1:
         if not vid_incomplete:
             vid_matches[0]["candidates_tried"] = tried
-            vid_matches[0]["usb_adapter_count"] = len({str(r.get("adapter_id") or r.get("local_ip")) for r in vid_recs})
+            vid_matches[0]["usb_adapter_count"] = usb_adapter_count
             return vid_matches[0]
         return {
             "found": False,
@@ -871,6 +873,7 @@ def discover_zte_webui_host(
             "source_ip": None,
             "probe_info": None,
             "candidates_tried": tried,
+            "usb_adapter_count": usb_adapter_count,
             "matched_hosts": [vid_matches[0]["host"]],
             "matched_models": _match_models(vid_matches),
             "detail": (
@@ -888,6 +891,7 @@ def discover_zte_webui_host(
             "source_ip": None,
             "probe_info": None,
             "candidates_tried": tried,
+            "usb_adapter_count": usb_adapter_count,
             "matched_hosts": [],
             "detail": "Discovery deadline expired before probing all correlated VID_19D2 adapters.",
         }
@@ -908,11 +912,14 @@ def discover_zte_webui_host(
             "source_ip": None,
             "probe_info": None,
             "candidates_tried": tried,
+            "usb_adapter_count": usb_adapter_count,
             "matched_hosts": [m["host"] for m in fb_matches],
+            "matched_models": _match_models(fb_matches),
             "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
         }
     if len(fb_matches) == 1 and not fb_incomplete:
         fb_matches[0]["candidates_tried"] = tried
+        fb_matches[0]["usb_adapter_count"] = usb_adapter_count
         return fb_matches[0]
     if fb_incomplete:
         fb_default_ip = str(recs[0]["gateway_ip"]) if recs else "192.168.0.1"
@@ -925,7 +932,9 @@ def discover_zte_webui_host(
             "source_ip": None,
             "probe_info": None,
             "candidates_tried": tried,
+            "usb_adapter_count": usb_adapter_count,
             "matched_hosts": [m["host"] for m in fb_matches],
+            "matched_models": _match_models(fb_matches),
             "detail": "Discovery deadline expired or adapter enumeration failed before completing fallback WebUI scan.",
         }
 
@@ -939,6 +948,7 @@ def discover_zte_webui_host(
         "source_ip": str(preferred["local_ip"]) if preferred.get("local_ip") else None,
         "probe_info": None,
         "candidates_tried": tried,
+        "usb_adapter_count": usb_adapter_count,
     }
 
 
@@ -1373,35 +1383,121 @@ class UnsupportedDeviceModel(RuntimeError):
 CONFIRMED_MODEL_ENV = "F50PRO_CONFIRMED_MODEL"
 
 
+SEVERAL_USB_DEVICES_MSG = (
+    "Refusing to start spd_dump: more than one device it could catch is plugged into this computer. The model that was "
+    "read, or the label you checked, may belong to another one. Unplug every other ZTE / OpenWrt device and retry; "
+    "--confirm-mu3356 does not skip this."
+)
+
+# Plugged-in devices spd_dump could catch: ZTE in any mode, this kit's OpenWrt, Unisoc download mode. Windows lists the
+# interfaces of a device separately (VID_19D2&PID_0246&MI_00), so only the device itself matches.
+_USB_DEVICE_PNP_RE = re.compile(r"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})\\", re.IGNORECASE)
+
+
+_SYS_USB_DEVICES = Path("/sys/bus/usb/devices")
+
+
+def _is_spd_candidate(vid: int, pid: int) -> bool:
+    return vid == 0x19D2 or (vid, pid) in ((0x1D6B, 0x0104), (0x1782, 0x4D00), (0x1782, 0x4D03))
+
+
+def _ioreg_usb_devices(plist_bytes: bytes) -> list[tuple[int, int]]:
+    found: dict[Any, tuple[int, int]] = {}
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            vid, pid = node.get("idVendor"), node.get("idProduct")
+            if isinstance(vid, int) and isinstance(pid, int):
+                found[node.get("locationID") or id(node)] = (vid, pid)  # a device behind a hub is listed twice
+            walk(node.get("IORegistryEntryChildren") or [])
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(plistlib.loads(plist_bytes))
+    return list(found.values())
+
+
+def _present_usb_pnp_ids() -> list[str]:
+    """Windows: ids of the USB devices plugged in now (cfgmgr32 answers in milliseconds, a cold CIM query in seconds)."""
+    import ctypes
+
+    cfgmgr = ctypes.WinDLL("cfgmgr32")
+    flags = 0x1 | 0x100  # CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
+    size = ctypes.c_ulong()
+    if cfgmgr.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "USB", flags) != 0:
+        raise OSError("CM_Get_Device_ID_List_SizeW failed")
+    buf = ctypes.create_unicode_buffer(size.value + 256)
+    if cfgmgr.CM_Get_Device_ID_ListW("USB", buf, len(buf), flags) != 0:
+        raise OSError("CM_Get_Device_ID_ListW failed")
+    return [item for item in buf[:].split("\0") if item]
+
+
+def spd_candidate_usb_devices() -> list[tuple[int, int]] | None:
+    """(VID, PID) of each plugged-in device spd_dump could catch, or None when this system cannot tell (e.g. Termux).
+
+    A refresh unit often has no working network driver (19D2:1405 on Windows), so the adapter scan never sees it.
+    """
+    plat = detect_host_platform()
+    try:
+        if plat == "win64":
+            matches = [m for m in map(_USB_DEVICE_PNP_RE.match, _present_usb_pnp_ids()) if m]
+            devices = [(int(m[1], 16), int(m[2], 16)) for m in matches]
+        elif plat == "macos":
+            res = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-a"], capture_output=True, timeout=5.0)
+            if res.returncode != 0:
+                return None
+            devices = _ioreg_usb_devices(res.stdout) if res.stdout.strip() else []
+        else:
+            devices = []
+            for dev in _SYS_USB_DEVICES.iterdir():
+                if (dev / "idVendor").is_file():
+                    vid, pid = (int((dev / name).read_text(encoding="ascii").strip(), 16) for name in ("idVendor", "idProduct"))
+                    devices.append((vid, pid))
+    except Exception:
+        return None
+    return [d for d in devices if _is_spd_candidate(*d)]
+
+
 def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
     """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link).
 
     spd_dump kicks whatever hangs on the USB cable, so only an answer through that cable proves the model. An
     address the user typed may belong to another device on the network: the USB scan always runs first and wins.
+    Raises UnsupportedDeviceModel when several ZTE USB adapters are present, whoever answered.
     """
     try:
         disc = discover_zte_webui_host(require_mu3356=False, deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC)
     except Exception:
         disc = {}  # still ask the typed address below: a refresh unit answering there must stop the run
+    several = [str(m) for m in disc.get("matched_models") or []]
+    model = str((disc.get("probe_info") or {}).get("model_name") or "").strip().upper()
+    from_usb = str(disc.get("source") or "").startswith("vid_19d2")
+    # A refresh unit that answered anywhere is decisive: nothing read later may replace it.
+    refresh = next((m for m in [*several, model] if m in BRICK_ON_KICK_MODELS), "")
+    if refresh:
+        return refresh, from_usb
+    if int(disc.get("usb_adapter_count") or 0) > 1:
+        raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
+    if several:
+        return "", False  # the scan was cut short, so another adapter may not have been asked
+    if model and from_usb:
+        # Without the adapter's own address the request was not bound to it and may have left through Wi-Fi.
+        return model, bool(disc.get("source_ip"))
     try:
-        # Several ZTE devices answered over USB: a refresh unit among them is decisive, anything else proves nothing.
-        several = [str(m) for m in disc.get("matched_models") or []]
-        if several:
-            return next((m for m in several if m in BRICK_ON_KICK_MODELS), ""), True
-        model = str((disc.get("probe_info") or {}).get("model_name") or "").strip().upper()
-        if model and str(disc.get("source") or "").startswith("vid_19d2"):
-            # A second ZTE device on the USB that did not answer could be the one spd_dump catches.
-            return model, not (model == "MU3356" and int(disc.get("usb_adapter_count") or 1) > 1)
         if normalize_webui_host(webui_host) != "auto":
-            for url in candidate_explicit_webui_urls(webui_host):
-                adapter = _lookup_vid19d2_adapter_for_ip(str(urllib.parse.urlsplit(url).hostname or ""))
-                src_ip = (adapter or {}).get("source_ip")
+            urls = candidate_explicit_webui_urls(webui_host)  # the same address on one or two ports
+            adapter = _lookup_vid19d2_adapter_for_ip(str(urllib.parse.urlsplit(urls[0]).hostname or ""), timeout_sec=6.0)
+            src_ip = (adapter or {}).get("source_ip")
+            for url in urls:
                 info = probe_zte_webui_host(url, **({"source_ip": src_ip} if src_ip else {}))
                 if info:
-                    return str(info.get("model_name") or "").strip().upper(), adapter is not None
-        return model, False
+                    # _BoundHTTPHandler only binds plain HTTP; an HTTPS request may leave through any adapter.
+                    typed_over_usb = bool(src_ip) and url.startswith("http://")
+                    return str(info.get("model_name") or "").strip().upper(), typed_over_usb
     except Exception:
-        return "", False
+        pass
+    return model, False
 
 
 def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checked_before: bool = False) -> str:
@@ -1410,6 +1506,11 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checke
     ``checked_before`` is for the quick relaunch after a missed download window inside one command: the device
     already passed and is rebooting, so silence is accepted, but a different model that answers still stops it.
     """
+    devices = spd_candidate_usb_devices()
+    if checked_before and devices is not None and len(devices) < 2 and not any(vid == 0x19D2 for vid, _ in devices):
+        # Still in download mode or between two states. That window lasts about 1.5 s and reading a WebUI takes longer,
+        # so ask again only once a ZTE system is back on the USB.
+        return ""
     model, via_usb = probe_connected_zte_model(webui_host)
     name = BRICK_ON_KICK_MODELS.get(model)
     if name:
@@ -1417,6 +1518,8 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checke
             f"Refusing to start spd_dump: the device reports model_name={model!r} ({name}, Unisoc V610, not Android). "
             "Entering download mode erases its SPL and bricks it. This kit only supports MU3356."
         )
+    if len(devices or []) > 1:
+        raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
     shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
     if model and model != "MU3356" and via_usb:
         raise UnsupportedDeviceModel(

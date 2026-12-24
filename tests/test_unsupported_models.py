@@ -1,13 +1,25 @@
 """MU3353 / MU5353 (F50 Pro / U30 Pro 焕新版, Unisoc V610) brick when spd_dump kicks them: never start spd_dump."""
 from __future__ import annotations
 
+import io
+import json
+import plistlib
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import brom_backup as bb
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard  # bound before conftest stubs it
+from brom_backup import spd_candidate_usb_devices as _real_usb_devices
 from gui.diagnostics import diagnose_failure, parse_pnp_usb_devices
+
+
+@pytest.fixture(autouse=True)
+def _one_usb_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never look at what is plugged into the PC running the tests."""
+    monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda: [(0x19D2, 0x0246)])
 
 
 def _probe(monkeypatch: pytest.MonkeyPatch, model: str, via_usb: bool = True) -> None:
@@ -39,17 +51,27 @@ def test_only_an_answer_over_the_usb_link_proves_the_model(monkeypatch: pytest.M
         monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV)
 
 
-def _world(monkeypatch: pytest.MonkeyPatch, adapters: list[tuple[str, str]], answers: dict[str, str]) -> None:
-    """``adapters``: (adapter id, gateway) of ZTE USB adapters; ``answers``: address -> model, on USB or anywhere else."""
+def _world(
+    monkeypatch: pytest.MonkeyPatch, adapters: list[tuple[str, str]], answers: dict[str, str], *, has_ip: bool = True
+) -> None:
+    """``adapters``: (adapter id, gateway) of ZTE USB adapters; ``answers``: address[:port] -> model, on USB or anywhere else."""
     recs = [
-        {"adapter_id": a, "gateway_ip": gw, "source": "vid_19d2_gateway", "local_ip": None, "networks": []} for a, gw in adapters
+        {
+            "adapter_id": a,
+            "gateway_ip": gw,
+            "source": "vid_19d2_gateway",
+            "local_ip": gw.rsplit(".", 1)[0] + ".100" if has_ip else None,
+            "networks": [],
+        }
+        for a, gw in adapters
     ]
     fallback = {"adapter_id": "fb", "gateway_ip": "192.168.0.1", "source": "default_fallback", "local_ip": None, "networks": []}
     monkeypatch.setattr(bb, "_resolve_discovery_records_ex", lambda timeout_sec=4.0: (recs or [fallback], False))
     monkeypatch.setattr(bb, "_discover_zte_adapter_records", lambda timeout_sec=4.0: recs)
 
     def answer(url: str, **_k: object) -> dict | None:
-        model = answers.get(url.split("//")[1].split(":")[0]) if ":8080" in url else None
+        address = url.split("//")[1]
+        model = answers.get(address) or (answers.get(address.split(":")[0]) if address.endswith(":8080") else None)
         return {"model_name": model} if model else None
 
     monkeypatch.setattr(bb, "probe_zte_webui_host", answer)
@@ -86,12 +108,162 @@ def test_a_failed_usb_scan_still_asks_the_typed_address(monkeypatch: pytest.Monk
 def test_a_second_zte_device_on_the_usb_is_never_assumed_harmless(monkeypatch: pytest.MonkeyPatch) -> None:
     two = [("one", "192.168.0.1"), ("two", "192.168.1.1")]
     _world(monkeypatch, two, {"192.168.0.1": "MU3356"})
-    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified"):
-        real_guard()
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")  # the label of one device says nothing about the other
+    for relaunch in (False, True):
+        with pytest.raises(bb.UnsupportedDeviceModel, match="more than one device") as err:
+            real_guard(checked_before=relaunch)
+    assert diagnose_failure(str(err.value))["code"] == "SEVERAL_USB_DEVICES"
+    # The WebUI of one was moved to a port only --webui-host knows (codex review 2, P0-01).
+    _world(monkeypatch, two, {"192.168.0.1:9000": "MU3356"})
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    with pytest.raises(bb.UnsupportedDeviceModel, match="more than one device"):
+        real_guard("192.168.0.1:9000")
     _world(monkeypatch, two, {"192.168.0.1": "MU3356", "192.168.1.1": "MU3353"})
     monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
     with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
         real_guard()
+
+
+def test_a_second_device_without_a_network_adapter_is_noticed_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refresh unit (19D2:1405) has no network driver on Windows, so only the USB device list shows it."""
+    _world(monkeypatch, [("usb", "192.168.0.1")], {"192.168.0.1": "MU3356"})
+    monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda: [(0x19D2, 0x0246), (0x19D2, 0x1405)])
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    for relaunch in (False, True):
+        with pytest.raises(bb.UnsupportedDeviceModel, match="more than one device"):
+            real_guard(checked_before=relaunch)
+    for unknown in (None, []):
+        monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda d=unknown: d)
+        assert real_guard() == "MU3356", "a system that cannot list USB devices is not locked out"
+
+
+def test_a_relaunch_inside_the_download_window_does_not_wait_for_a_webui(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy review P1-1: the window lasts about 1.5 s, and scanning for a WebUI took 4 s or more."""
+    scans: list[str] = []
+    monkeypatch.setattr(bb, "probe_connected_zte_model", lambda host="auto": scans.append(host) or ("MU3353", True))
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    for in_window in ([(0x1782, 0x4D00)], []):
+        monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda d=in_window: d)
+        assert real_guard(checked_before=True) == "" and scans == []
+        with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
+            real_guard()
+        scans.clear()
+    # A ZTE system is back on the USB, or this system cannot tell: read the model again.
+    for back in ([(0x19D2, 0x0246)], None):
+        monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda d=back: d)
+        with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
+            real_guard(checked_before=True)
+
+
+def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    listed = _real_usb_devices
+    stock = (0x19D2, 0x0246)
+    ids = [
+        r"USB\VID_19D2&PID_0246\MF1234",
+        r"USB\VID_19D2&PID_0246&MI_00\6&1&0&0000",
+        r"USB\VID_19D2&PID_0246&MI_02\6&1&0&0002",
+        r"USB\VID_1782&PID_4021\an-unrelated-unisoc-phone",
+        r"USB\ROOT_HUB30\4&1",
+        r"USB\VID_046D&PID_C52B\mouse",
+    ]
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "win64")
+    monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: ids)
+    assert listed() == [stock]
+    for vid, pid in ((0x19D2, 0x1405), (0x1D6B, 0x0104), (0x1782, 0x4D00)):
+        monkeypatch.setattr(bb, "_present_usb_pnp_ids", lambda: [*ids, rf"USB\VID_{vid:04X}&PID_{pid:04X}\x"])  # noqa: B023
+        assert listed() == [stock, (vid, pid)]
+
+    def broken() -> list[str]:
+        raise OSError("no cfgmgr32")
+
+    monkeypatch.setattr(bb, "_present_usb_pnp_ids", broken)
+    assert listed() is None
+
+    monkeypatch.setattr(bb, "detect_host_platform", lambda: "linux-x86_64")
+    for name, vid, pid in (("usb1", "1d6b", "0002"), ("1-1", "19d2", "0246"), ("1-2", "1d6b", "0104")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "idVendor").write_text(vid + "\n", encoding="ascii")
+        (tmp_path / name / "idProduct").write_text(pid + "\n", encoding="ascii")
+    (tmp_path / "1-1_1.0").mkdir()  # an interface has no idVendor
+    monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path)
+    assert sorted(listed()) == [stock, (0x1D6B, 0x0104)], "root hubs are 1D6B as well"
+    monkeypatch.setattr(bb, "_SYS_USB_DEVICES", tmp_path / "missing")
+    assert listed() is None
+
+    zte = {"idVendor": 0x19D2, "idProduct": 0x0246, "locationID": 7}
+    hub = {"idVendor": 0x05E3, "idProduct": 1, "locationID": 1, "IORegistryEntryChildren": [zte]}
+    assert bb._ioreg_usb_devices(plistlib.dumps([hub, zte])) == [(0x05E3, 1), stock]
+    assert bb._ioreg_usb_devices(plistlib.dumps([hub, {**zte, "locationID": 8}])) == [(0x05E3, 1), stock, stock]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows device list")
+def test_usb_device_list_is_read_from_the_real_system() -> None:
+    ids = bb._present_usb_pnp_ids()
+    assert all(i.upper().startswith("USB\\") for i in ids)
+    assert isinstance(_real_usb_devices(), list)
+
+
+def test_an_answer_not_bound_to_the_usb_adapter_proves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex review P0-1: without the adapter's address, or over HTTPS, the request may leave through Wi-Fi."""
+    usb = [("usb", "192.168.0.1")]
+    _world(monkeypatch, usb, {"192.168.0.1": "MU3356"}, has_ip=False)
+    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified"):
+        real_guard()
+    _world(monkeypatch, usb, {"192.168.0.1:9000": "MU3356"}, has_ip=False)
+    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified"):
+        real_guard("192.168.0.1:9000")
+    _world(monkeypatch, usb, {"192.168.0.1:443": "MU3356", "192.168.0.1:9000": "MU3356"})
+    with pytest.raises(bb.UnsupportedDeviceModel, match="model is unverified"):
+        real_guard("https://192.168.0.1")
+    assert real_guard("192.168.0.1:9000") == "MU3356"
+
+
+@pytest.mark.parametrize("typed", ["MU3356", "MF286R", ""])
+@pytest.mark.parametrize("relaunch", [False, True])
+def test_a_refresh_unit_seen_once_is_never_forgotten(monkeypatch: pytest.MonkeyPatch, typed: str, relaunch: bool) -> None:
+    """codex review 2, P0-03: the answer of the typed address used to replace the model already read."""
+    _world(monkeypatch, [], {"192.168.0.1": "MU3353", "192.168.10.1": typed})
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    for host in ("192.168.10.1", "not a host"):
+        with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
+            real_guard(host, checked_before=relaunch)
+
+
+def test_the_real_session_checks_every_launch_and_never_starts_next_to_a_refresh_unit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """codex review P2-5: through the production SpdSession, only the process and the network are fake."""
+    monkeypatch.setattr(bb, "refuse_unsupported_model_before_spd_dump", real_guard)
+    _world(monkeypatch, [("usb", "192.168.0.1")], {"192.168.0.1": "MU3356"})
+    launched: list[list[str]] = []
+
+    class _Missed:
+        """spd_dump that loses the port right away, as on a missed download window."""
+
+        def __init__(self, cmd: list[str], **_k: object) -> None:
+            launched.append(cmd)
+            self.stdout = io.StringIO("Waiting for boot_diag\nConnection failed\n")
+            self.stdin = io.StringIO()
+            self.returncode = 1
+            if len(launched) == 2:  # the user swaps the device while the tool retries
+                _world(monkeypatch, [("usb", "192.168.0.1")], {"192.168.0.1": "MU3353"})
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+        def kill(self) -> None:
+            return None
+
+        terminate = kill
+
+    monkeypatch.setattr(bb.subprocess, "Popen", _Missed)
+    monkeypatch.setattr(bb.time, "sleep", lambda _s: None)
+    with pytest.raises(bb.UnsupportedDeviceModel, match="焕新版"):
+        bb.open_sprd4_session(tmp_path / "spd_dump", tmp_path / "w")
+    assert len(launched) == 2
 
 
 def test_a_relaunch_after_a_missed_window_checks_again(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -125,6 +297,42 @@ def test_a_relaunch_after_a_missed_window_checks_again(monkeypatch: pytest.Monke
     assert launches == [False, True, True, True]
 
 
+def test_a_backup_grabs_the_port_again_without_scanning_the_network(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review P1-1, through run_brom_backup: the relaunch must fit into the open download window."""
+    monkeypatch.setattr(bb, "refuse_unsupported_model_before_spd_dump", real_guard)
+    scans: list[str] = []
+    monkeypatch.setattr(bb, "probe_connected_zte_model", lambda host="auto": scans.append(host) or ("MU3356", True))
+    monkeypatch.setattr(bb, "build_spd_invocation", lambda _t, args, **_k: (["spd_dump", *args], {"mode": "direct"}))
+    monkeypatch.setattr(bb, "trigger_online_reboot_once", lambda **_k: None, raising=False)
+    launched: list[int] = []
+
+    class _Missed:
+        returncode = 1
+
+        def __init__(self, *_a: object, **_k: object) -> None:
+            launched.append(1)
+            monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda: [(0x1782, 0x4D00)])
+            self.stdout = io.StringIO("Waiting for dl_diag\nConnection failed\n")
+            self.stdin = io.StringIO()
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+        def kill(self) -> None:
+            return None
+
+        terminate = kill
+
+    monkeypatch.setattr(bb.subprocess, "Popen", _Missed)
+    monkeypatch.setattr(bb.time, "sleep", lambda _s: None)
+    with pytest.raises(Exception, match="(?i)connection failed|spd_dump"):
+        bb.run_brom_backup(tmp_path / "bak", tools_dir=tmp_path / "tools", authorize_device_reboot=True)
+    assert len(launched) == 4 and len(scans) == 1
+
+
 def test_mu3356_passes_and_an_unreadable_model_stops_unless_confirmed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -151,7 +359,7 @@ def test_mu3356_passes_and_an_unreadable_model_stops_unless_confirmed(
         real_guard()
 
 
-@pytest.mark.parametrize("command", [["backup", "--output-dir", "x"], ["flash", "--plan", "p"], ["rollback-a", "--plan", "p"], ["auto", "--profile", "3-dual-full"]])
+@pytest.mark.parametrize("command", [["backup", "--output-dir", "x"], ["flash", "--plan", "p"], ["rollback-a", "--plan", "p"], ["auto", "--profile", "3-dual-full"], ["rescue-slot", "--work-dir", "w"]])
 def test_cli_confirmation_flag_reaches_the_guard(monkeypatch: pytest.MonkeyPatch, command: list[str]) -> None:
     import kit
 
@@ -162,6 +370,31 @@ def test_cli_confirmation_flag_reaches_the_guard(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv(bb.CONFIRMED_MODEL_ENV)
     kit._apply_model_confirmation(kit.build_parser().parse_args(command))
     assert bb.CONFIRMED_MODEL_ENV not in bb.os.environ
+    # A confirmation left in the shell was about whatever was plugged in then; only the GUI may hand one over.
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    monkeypatch.delenv("F50PRO_GUI_WORKER", raising=False)
+    kit._apply_model_confirmation(kit.build_parser().parse_args(command))
+    assert bb.CONFIRMED_MODEL_ENV not in bb.os.environ
+    monkeypatch.setenv(bb.CONFIRMED_MODEL_ENV, "MU3356")
+    monkeypatch.setenv("F50PRO_GUI_WORKER", "1")
+    kit._apply_model_confirmation(kit.build_parser().parse_args(command))
+    assert bb.os.environ[bb.CONFIRMED_MODEL_ENV] == "MU3356"
+
+
+class _Inline:
+    """threading.Thread that runs its target at once."""
+
+    def __init__(self, target, daemon=False) -> None:
+        self._target = target
+
+    def start(self) -> None:
+        self._target()
+
+
+def _run_gui_task(app, fn, **kw) -> None:
+    app._launch_bg_task("t", fn, **kw)
+    app._drain_ui_queue()
+    app._set_busy(False, "")
 
 
 def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -170,66 +403,146 @@ def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPat
     def hook(app) -> None:
         from tkinter import messagebox
 
-        cfg = app._snapshot_config()
-        app.last_usb_state = {"present_modes": []}
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
-        # Our OpenWrt alone on the USB is an MU3356; mixed with another ZTE device it is not proof.
-        app.last_usb_state = {"present_modes": ["openwrt"]}
-        assert app._worker_env_from_cfg(cfg)["F50PRO_CONFIRMED_MODEL"] == "MU3356"
-        app.last_usb_state = {"present_modes": ["openwrt", "stock_android"]}
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        import gui.flasher_app as fa
+
+        app._refresh_env_cards_async = lambda *_a, **_k: None  # would inspect the drivers of the PC running the tests
+        monkeypatch.setattr(fa.threading, "Thread", _Inline)
+        live: dict = {"present_modes": []}
+        monkeypatch.setattr(fa, "detect_usb_device_state", lambda **_k: live)
+        asked: list[str] = []
+        answers = {"yes": True}
+        monkeypatch.setattr(messagebox, "askyesno", lambda _t, msg, **_k: asked.append(msg) or answers["yes"])
         monkeypatch.setattr(messagebox, "showinfo", lambda *_a, **_k: None)
-        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: False)
-        app._show_diag_banner(diagnose_failure("Refusing to start spd_dump: the device model is unverified"))
-        app._run_diag_fix()
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        seen: list[str | None] = []
+
+        def run(**kw) -> None:
+            _run_gui_task(app, lambda c: seen.append(app._worker_env_from_cfg(c).get("F50PRO_CONFIRMED_MODEL")), **kw)
+
+        # Our OpenWrt alone on the USB is an MU3356, but only as plugged in now: the radar's picture may be old.
+        app.last_usb_state = {"present_modes": ["openwrt"]}
+        run(uses_spd_dump=True)
+        assert seen == [None]
+        live["present_modes"] = ["openwrt"]
+        run(uses_spd_dump=True)
+        assert seen[-1] == "MU3356" and asked == []
+        run()
+        assert seen[-1] is None, "an offline task gets no confirmation"
         # A refresh unit (19D2:1405) next to our OpenWrt must not be vouched for by it.
-        radar = parse_pnp_usb_devices([
+        both = parse_pnp_usb_devices([
             {"PNPDeviceID": r"USB\VID_1D6B&PID_0104\1", "Name": "OpenWrt"},
             {"PNPDeviceID": r"USB\VID_19D2&PID_1405\2", "Name": "ZTE"},
         ])
-        app.last_usb_state = radar
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
+        live["present_modes"] = both["present_modes"]
+        run(uses_spd_dump=True)
+        assert seen[-1] is None
 
-        asked: list[str] = []
-        monkeypatch.setattr(messagebox, "askyesno", lambda _t, msg, **_k: asked.append(msg) or True)
+        # The model could not be read: from now on every operation asks about the device plugged in at that moment.
+        app.last_usb_state = {"present_modes": []}
         app._show_diag_banner(diagnose_failure("Refusing to start spd_dump: the device model is unverified"))
         app._run_diag_fix()
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg), "nothing runs yet"
+        assert asked == [], "asked when the operation starts, not before a device may be swapped"
+        run()
+        assert seen[-1] is None and asked == []
+        for n in (1, 2):
+            run(uses_spd_dump=True)
+            assert seen[-1] == "MU3356" and len(asked) == n and "MU3353" in asked[-1]
+            assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(app._snapshot_config())
+        answers["yes"] = False
+        done = len(seen)
+        run(uses_spd_dump=True)
+        assert len(seen) == done, "answering no does not start the operation"
 
-        # codex review P0-3: one confirmation covers one operation, not whatever is plugged in for 30 minutes.
-        seen: list[str | None] = []
+    _run_gui_hook(monkeypatch, tmp_path, hook)
 
-        class _Inline:
-            def __init__(self, target, daemon=False) -> None:
-                self._target = target
 
-            def start(self) -> None:
-                self._target()
+@pytest.mark.parametrize("earlier_lock", [False, True])
+def test_gui_keeps_the_write_lock_unless_nothing_was_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, earlier_lock: bool
+) -> None:
+    """codex review P1-7: stopping to ask for the model used to lock the user out of the retry it had just asked for."""
+    from test_gui_flasher import _run_gui_hook
+
+    plan = tmp_path / "s" / "build" / "flash_plan.json"
+    run_dir = plan.parent / "rollback-run"
+    run_dir.mkdir(parents=True)
+    lock = run_dir / "active_write_intent.json"
+    old = json.dumps({"attempt_id": "earlier", "state": "in_progress", "started_epoch": time.time() - 900})
+
+    def hook(app) -> None:
+        from tkinter import messagebox
 
         import gui.flasher_app as fa
 
+        app._refresh_env_cards_async = lambda *_a, **_k: None
         monkeypatch.setattr(fa.threading, "Thread", _Inline)
+        monkeypatch.setattr(fa, "detect_usb_device_state", lambda **_k: {"present_modes": []})
+        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: True)
+        state: dict = {}
 
-        app._refresh_env_cards_async = lambda *_a, **_k: None  # would inspect the drivers of the PC running the tests
+        def worker(*_a, **_k) -> tuple[int, str]:
+            assert json.loads(lock.read_text(encoding="utf-8"))["state"] == "in_progress"
+            if state:
+                (run_dir / "rollback_state.json").write_text(json.dumps(state), encoding="utf-8")
+            return 1, "Refusing to start spd_dump: the device model is unverified"
 
-        def run(**kw) -> None:
-            app._launch_bg_task("t", lambda c: seen.append(app._worker_env_from_cfg(c).get("F50PRO_CONFIRMED_MODEL")), **kw)
+        app._run_subprocess_streaming = worker
+
+        def rollback() -> None:
+            if earlier_lock:
+                lock.write_text(old, encoding="utf-8")
+            else:
+                lock.unlink(missing_ok=True)
+            app._execute_controlled_rollback(plan, expected_plan_sha="a" * 64, expected_rollback_sha="b" * 64)
             app._drain_ui_queue()
             app._set_busy(False, "")
+            assert app.last_diag["code"] == "MODEL_UNVERIFIED"
 
-        run()
-        assert seen == [None] and app._mu3356_confirm_pending, "an offline task neither gets nor uses it up"
-        run(uses_spd_dump=True)
-        assert seen[-1] == "MU3356" and len(asked) == 1
-        assert "F50PRO_CONFIRMED_MODEL" not in app._worker_env_from_cfg(cfg)
-        run(uses_spd_dump=True)
-        assert seen[-1] == "MU3356" and len(asked) == 2, "asked again for the device plugged in now"
-        monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: False)
-        run(uses_spd_dump=True)
-        assert len(seen) == 3, "answering no does not start the operation"
+        def nothing_written() -> bool:
+            if earlier_lock:
+                return lock.read_text(encoding="utf-8") == old  # the earlier unfinished write is still unresolved
+            return not lock.exists()
+
+        def kept() -> bool:
+            return json.loads(lock.read_text(encoding="utf-8"))["state"] == "failed_reconcile_required"
+
+        rollback()  # no record at all: the worker stopped before it could have written anything
+        assert nothing_written()
+        state.update(status="ROLLBACK_WRITING", device_mutated=True)
+        rollback()
+        assert kept()
+        state.update(status="ROLLBACK_STARTED", device_mutated=False)
+        rollback()
+        assert nothing_written()
+        (run_dir / "android_stage_state.json").write_text('{"status": "ANDROID_STAGE_WRITING", "device_mutated": true}', encoding="utf-8")
+        rollback()
+        assert kept(), "a half-written Android slot next to it is not forgotten either"
 
     _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_radar_does_not_blame_the_device_for_a_router_that_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex review P2-2: a ZTE home router at 192.168.0.1 disabled every button for a real MU3356."""
+    stock = [{"PNPDeviceID": r"USB\VID_19D2&PID_0246\1", "Name": "F50 Pro"}]
+
+    def codes(model: str, correlated: bool) -> list[str]:
+        info = {"model_name": model, "webui_host": "http://192.168.0.1:8080", "webui_usb_correlated": correlated}
+        return [i["code"] for i in parse_pnp_usb_devices(stock, webui_info=info)["issues"]]
+
+    assert codes("MF286R", False) == ["WEBUI_NOT_REACHABLE_YET"]
+    assert codes("MF286R", True) == codes("MU3353", True) == codes("MU5353", False) == ["WRONG_DEVICE_MODEL"]
+    assert codes("MU3356", True) == codes("MU3356", False) == []
+
+
+def test_a_missing_usb_port_is_not_reported_as_an_unsupported_model() -> None:
+    """codex review P2-3: the message quotes whichever WebUI answered."""
+    text = "find port failed (no reboot command was sent: unsupported model_name='{}', only MU3356 is supported)"
+    assert diagnose_failure(text.format("MF286R"))["code"] == "BROM_HANDSHAKE_FAILED"
+    assert diagnose_failure(text.format("MU3353"))["code"] == "UNSUPPORTED_DEVICE_MODEL"
+    for swapped in ("Connected hardware is NOT the previewed device", "Rescue preview has no unit identity; re-run"):
+        assert diagnose_failure(swapped)["code"] == "RESCUE_PREVIEW_STALE"
+    assert diagnose_failure("connected hardware is NOT the backup source device")["code"] == "DEVICE_IDENTITY_MISMATCH"
+    refusal = "Refusing to start spd_dump: the USB-connected ZTE device reports model_name='MU5358'; "
+    assert diagnose_failure(refusal + "find port failed")["code"] == "UNSUPPORTED_DEVICE_MODEL"
 
 
 def test_slow_adapter_scan_gets_the_remaining_discovery_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -313,6 +626,7 @@ def test_every_spd_session_reads_the_model_at_the_webui_host_the_user_gave(monke
     [
         ("Refusing to start spd_dump: the device model is unverified (the stock WebUI did not report it).", "没能确认设备型号", False),
         ("Refusing to start spd_dump: the device reports model_name='MU3353' (F50 Pro 焕新版, Unisoc V610, not Android).", "型号不受支持", True),
+        (bb.SEVERAL_USB_DEVICES_MSG, "不止一台", False),
     ],
 )
 def test_cli_explains_a_model_stop_in_chinese(
@@ -331,7 +645,7 @@ def test_cli_explains_a_model_stop_in_chinese(
     err = capsys.readouterr().err
     assert title in err and message in err and "Traceback" not in err
     assert ("/issues/new" in err) is report_wanted
-    if not report_wanted:
+    if "unverified" in message:
         assert "--confirm-mu3356" in err and "标签" in err and "--webui-host" in err
 
 

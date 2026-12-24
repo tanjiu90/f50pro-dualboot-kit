@@ -276,6 +276,38 @@ def _format_reconcile_summary(report: dict[str, Any] | None) -> str:
     return f"{verdict}：{report.get('summary_zh') or ''}\n建议：{report.get('recommended_action') or ''}\n核查摘要：{sha[:16]}..."
 
 
+def _settle_failed_write_intent(
+    intent_path: Path, state_path: Path, record: dict[str, Any], *, previous: bytes | None
+) -> bool:
+    """After a failed write operation the lock stays, unless this attempt sent no write to the device.
+
+    The worker puts ``device_mutated: true`` on disk before its first write, so no record from this attempt means it
+    stopped earlier (preflight, plan check). ``previous`` is a lock an earlier attempt left behind: this one did not
+    repair it, so it goes back. Returns True when no lock is left.
+    """
+
+    def wrote(path: Path, *, any_age: bool = False) -> bool:
+        try:
+            if not any_age and path.stat().st_mtime < float(record["started_epoch"]) - 0.5:
+                return False
+            state = json.loads(path.read_text(encoding="utf-8"))
+            return state.get("device_mutated") is not False and not (any_age and state.get("status") == "ANDROID_STAGE_VERIFIED")
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, AttributeError):
+            return True
+
+    wrote_nothing = not wrote(state_path) and not wrote(intent_path.with_name("android_stage_state.json"), any_age=True)
+    if wrote_nothing and previous is None:
+        intent_path.unlink(missing_ok=True)
+        return True
+    if wrote_nothing and previous is not None:
+        intent_path.write_bytes(previous)
+    else:
+        intent_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return False
+
+
 def _abort_walk_error(exc: OSError) -> None:
     raise exc
 
@@ -1476,7 +1508,6 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._failed_worker_output = ""
             self._last_failure: dict[str, Any] | None = None
             self._report_running = False
-            self._mu3356_confirm_pending = False  # the user just confirmed the label for the next device operation
             self._mu3356_ask_each_time = False  # the model could not be read once, so ask before every operation
             self._op_model_confirmed = False  # valid for the running operation only
             self.last_usb_state: dict[str, Any] = {"state": "unknown", "query_ok": True, "present_modes": [], "label": "正在检测 USB 设备...", "issues": []}
@@ -2484,12 +2515,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             else:
                 self._action_export_diag()
 
-        def _model_is_confirmed(self) -> bool:
-            """MU3356 is certain when the user confirmed the label for this operation, or only our OpenWrt is on the USB."""
-            if self._op_model_confirmed:
-                return True
-            # Only MU3356 runs this kit's OpenWrt (1D6B:0104); a refresh unit enumerates as 19D2:1405.
-            return list(self.last_usb_state.get("present_modes") or []) == ["openwrt"]
+        @staticmethod
+        def _only_our_openwrt(usb_state: dict[str, Any]) -> bool:
+            """Only MU3356 runs this kit's OpenWrt (1D6B:0104); a refresh unit enumerates as 19D2:1405."""
+            return list(usb_state.get("present_modes") or []) == ["openwrt"]
 
         def _ask_label_is_mu3356(self) -> bool:
             return bool(messagebox.askyesno(
@@ -2502,17 +2531,16 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             ))
 
         def _confirm_mu3356(self) -> None:
-            if self._ask_label_is_mu3356():
-                self._mu3356_confirm_pending = self._mu3356_ask_each_time = True
-                self.log_ui("[INFO] 已确认机身型号为 MU3356，仅对下一次操作有效。", "INFO")
-                messagebox.showinfo("已确认", "请重新点击刚才的操作。这次确认只用于下一次操作，之后每次操作前都会再问一遍。")
+            # Asked when the operation starts, not here: another device may be plugged in before that.
+            self._mu3356_ask_each_time = True
+            messagebox.showinfo(
+                "对照标签确认型号",
+                "请重新点击刚才的操作。开始之前会请你对照机身标签确认型号，每次操作都会问一遍，确认是 MU3356 才会继续。",
+            )
 
         def _take_model_confirmation(self) -> bool | None:
-            """Consume the label confirmation for one operation. None means the user said it is not an MU3356."""
-            if self._mu3356_confirm_pending:
-                self._mu3356_confirm_pending = False
-                return True
-            if self._mu3356_ask_each_time and not self._model_is_confirmed():
+            """Ask for the label of the device plugged in now. None means the user said it is not an MU3356."""
+            if self._mu3356_ask_each_time and not self._only_our_openwrt(self.last_usb_state):
                 return True if self._ask_label_is_mu3356() else None
             return False
 
@@ -2522,7 +2550,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["F50PRO_GUI_WORKER"] = "1"
-            if self._model_is_confirmed():
+            if self._op_model_confirmed:
                 env["F50PRO_CONFIRMED_MODEL"] = "MU3356"
             else:
                 env.pop("F50PRO_CONFIRMED_MODEL", None)
@@ -2887,6 +2915,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 result: Any = None
                 redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
                 try:
+                    if uses_spd_dump and not confirmed:
+                        # Look at the USB now: the radar's last picture may be of a device unplugged since.
+                        self._op_model_confirmed = self._only_our_openwrt(detect_usb_device_state(probe_network=False))
                     result = fn(cfg)
                     succeeded = True
                 except _DiagnosedTaskError as dexc:
@@ -3930,6 +3961,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             ``repair`` operations (rollback, slot rescue) are how an unfinished write gets fixed: they may
             continue after a confirmation, and the locks stay until the fault center has checked them.
             """
+            if self.busy:
+                messagebox.showwarning("任务进行中", "当前已有任务在执行，请等待完成。")
+                return False
             pending: list[tuple[Path, str, dict[str, Any]]] = []
             for sub in ("flash-run", "rollback-run", "rescue-run"):
                 ip = session_dir / "build" / sub / "active_write_intent.json"
@@ -3954,8 +3988,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return bool(
                     messagebox.askyesno(
                         "上一次写入没有完成",
-                        msg + "这次操作可以用来修复它，会先重新核对设备再写入。写入记录会保留，修好后请到"
-                        "「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁。\n继续吗？",
+                        msg + "这次操作可以用来修复它，会先重新核对设备再写入。修好后请到"
+                        "「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查，还有写入锁时在那里解锁。\n继续吗？",
                         icon="warning",
                     )
                 )
@@ -4062,6 +4096,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr_path.unlink(missing_ok=True)
                 intent_path = run_dir / "active_write_intent.json"
+                previous = intent_path.read_bytes() if intent_path.is_file() else None
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
@@ -4088,10 +4123,14 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             fail_rep = json.loads(fr_path.read_text(encoding="utf-8"))
                         except Exception:
                             pass
-                    intent_path.write_text(
-                        json.dumps({"attempt_id": attempt_id, "operation": "auto_flash", "state": "failed_reconcile_required", "rc": rc, "has_failure_report": fail_rep is not None, "started_epoch": started_epoch}, indent=2) + "\n",
-                        encoding="utf-8",
+                    released = _settle_failed_write_intent(
+                        intent_path,
+                        run_dir / "flash_state.json",
+                        {"attempt_id": attempt_id, "operation": "auto_flash", "state": "failed_reconcile_required", "rc": rc, "has_failure_report": fail_rep is not None, "started_epoch": started_epoch},
+                        previous=previous,
                     )
+                    if released:
+                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(f"刷机流程中断（exit={rc}）：{diag['title']}", diag)
 
@@ -4325,6 +4364,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr.unlink(missing_ok=True)
                 intent_path = rb_run_dir / "active_write_intent.json"
+                previous = intent_path.read_bytes() if intent_path.is_file() else None
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
@@ -4347,10 +4387,14 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             fail_rep = json.loads(fr.read_text(encoding="utf-8"))
                         except Exception:
                             pass
-                    intent_path.write_text(
-                        json.dumps({"attempt_id": attempt_id, "operation": "rollback_a", "state": "failed_reconcile_required", "rc": rc, "status": parsed.get("status"), "reset_sent": parsed.get("reset_sent"), "started_epoch": started_epoch}, indent=2) + "\n",
-                        encoding="utf-8",
+                    released = _settle_failed_write_intent(
+                        intent_path,
+                        rb_run_dir / "rollback_state.json",
+                        {"attempt_id": attempt_id, "operation": "rollback_a", "state": "failed_reconcile_required", "rc": rc, "status": parsed.get("status"), "reset_sent": parsed.get("reset_sent"), "started_epoch": started_epoch},
+                        previous=previous,
                     )
+                    if released:
+                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"受控回退未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
@@ -4567,6 +4611,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr.unlink(missing_ok=True)
                 intent_path = run_dir / "active_write_intent.json"
+                previous = intent_path.read_bytes() if intent_path.is_file() else None
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
@@ -4600,22 +4645,22 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                             fail_rep = json.loads(fr.read_text(encoding="utf-8"))
                         except Exception:
                             pass
-                    intent_path.write_text(
-                        json.dumps(
-                            {
-                                "attempt_id": attempt_id,
-                                "operation": "rescue_slot",
-                                "state": "failed_reconcile_required",
-                                "rc": rc,
-                                "status": parsed.get("status"),
-                                "reset_sent": parsed.get("reset_sent"),
-                                "started_epoch": started_epoch,
-                            },
-                            indent=2,
-                        )
-                        + "\n",
-                        encoding="utf-8",
+                    released = _settle_failed_write_intent(
+                        intent_path,
+                        run_dir / "rescue_state.json",
+                        {
+                            "attempt_id": attempt_id,
+                            "operation": "rescue_slot",
+                            "state": "failed_reconcile_required",
+                            "rc": rc,
+                            "status": parsed.get("status"),
+                            "reset_sent": parsed.get("reset_sent"),
+                            "started_epoch": started_epoch,
+                        },
+                        previous=previous,
                     )
+                    if released:
+                        self.log_from_worker("[INFO] 这次在写入前就停止了，设备没有被改动，写入锁已自动解除。", "INFO")
                     diag = diagnose_failure(out, failure_report=fail_rep)
                     raise _DiagnosedTaskError(
                         f"启动槽位修复未完成或重启指令未确认（exit={rc}, status={parsed.get('status')}, reset_sent={parsed.get('reset_sent')}）：{diag['title']}",
@@ -4688,17 +4733,18 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return
             partial = rep.get("status") == "partial_write_detected"
             if partial:
+                boot_slot = rep.get("recommended_fault_scenario") == "usb_bootloop"
                 ok = messagebox.askyesno(
-                    "⚠️ 检测到部分写入，强烈建议先修复启动槽位",
-                    f"{rep.get('summary_zh')}\n\n"
-                    "设备可能处于写了一半的状态。强烈建议先到「1. 疯狂跳 USB 连接（启动槽位急救）」只读检测并修复启动槽位，"
-                    "或在保留原厂备份时使用「5. 受控切回原厂安卓」，确认设备能正常开机后再解锁。\n\n"
-                    "仍要确认「我已知晓设备可能被部分写入」并立即解锁吗？（选「否」将打开启动槽位急救）",
+                    "⚠️ 检测到部分写入，请先修复再解锁",
+                    f"{rep.get('summary_zh')}\n\n{rep.get('recommended_action')}\n\n"
+                    "仍要确认「我已知晓设备可能被部分写入」并立即解锁吗？"
+                    + ("（选「否」将打开启动槽位急救）" if boot_slot else ""),
                     icon="warning",
                     default="no",
                 )
                 if not ok:
-                    self._open_fault_center("usb_bootloop")
+                    if boot_slot:
+                        self._open_fault_center("usb_bootloop")
                     return
             elif not messagebox.askyesno(
                 "确认安全解锁",

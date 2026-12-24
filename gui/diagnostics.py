@@ -1243,6 +1243,9 @@ def parse_pnp_usb_devices(
         stock_adapter_pnp_id = str((webui_info or {}).get("stock_adapter_pnp_id") or "") if webui_usb_correlated else ""
         model = str((safe_web or {}).get("model_name") or "")
         ver = str((safe_web or {}).get("cr_version") or "")
+        if not webui_usb_correlated and model.upper() not in ("", "MU3356", "MU3353", "MU5353"):
+            # Another ZTE device on the network answered, e.g. a home router at 192.168.0.1: not the one on the cable.
+            safe_web, model, ver, detected_host = None, "", "", ""
         if model and model.upper() != "MU3356":
             issues.append(
                 {
@@ -1665,20 +1668,57 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "code": "MODEL_UNVERIFIED",
             "title": "没能确认设备型号，已停止操作，设备没有被改动",
             "cause": (
-                "启动刷机程序前没能通过 USB 线从原厂后台读到型号（设备没开机、已在刷机模式，或电脑没有它的 USB 网卡）。"
+                "启动刷机程序前没能通过 USB 线从原厂后台读到型号。以下情况都读不到，属于正常现象：设备没开机、已在刷机模式、"
+                "正在运行 OpenWrt、方案 3 的安卓（默认关闭 USB 网卡），以及在苹果电脑或安卓手机（Termux）上操作。"
                 "通过 Wi-Fi 或局域网读到的型号可能来自另一台设备，不能作为依据。"
                 "MU3353 / MU5353（焕新版）只要进入刷机模式就会变砖，所以型号不确定时不会继续。"
             ),
             "steps": [
                 "看机身标签上的型号。如果是 MU3353 或 MU5353，请立即拔掉，不要继续。",
-                "想让程序自己读到型号：设备要正常开机进安卓，并用 USB 线连接。原厂后台地址改过的，命令行版加 --webui-host <地址> 指定。苹果电脑（macOS）没有 RNDIS 驱动，读不到，只能看标签确认。",
-                "确认是 MU3356 后，点击「确认是 MU3356」，再重新点刚才的操作。命令行版请加 --confirm-mu3356 重新运行。",
+                "确认是 MU3356 后，点击「确认是 MU3356」，再重新点刚才的操作，开始前会请你对照标签确认。命令行版在原命令后加 --confirm-mu3356，每次运行都要加。",
+                "原厂安卓想让程序自己读到型号：等设备完全开机，并用 USB 线连接。原厂后台地址改过的，命令行版加 --webui-host <地址> 指定（用 http，不要用 https）。",
             ],
             "fix_action": "confirm_mu3356",
             "fix_label": "确认是 MU3356",
         }
 
-    if "unsupported model_name=" in low or "non-mu3356 endpoint" in low or "refusing to start spd_dump" in low:
+    if "more than one device it could catch" in low:
+        return {
+            "code": "SEVERAL_USB_DEVICES",
+            "title": "电脑上插着不止一台中兴 / OpenWrt 设备，已停止操作，设备没有被改动",
+            "cause": (
+                "刷机程序会抓住 USB 上任意一台符合的设备，读到的型号或你看的标签可能属于另一台。"
+                "如果抓到的是 MU3353 / MU5353（焕新版），它会直接变砖，所以这时不会继续。"
+            ),
+            "steps": [
+                "拔掉其他中兴设备（随身 WiFi、上网卡、手机）和其他 OpenWrt 设备，只留下要刷的这一台。",
+                "等顶部状态刷新后，重新点刚才的操作。命令行版重新运行原来的命令，加 --confirm-mu3356 也不能跳过这项检查。",
+            ],
+            "fix_action": "refresh_radar",
+            "fix_label": "重新检测 USB 设备",
+        }
+
+    if "the last android slot write was interrupted" in low:
+        return {
+            "code": "ANDROID_STAGE_INTERRUPTED",
+            "title": "安卓槽没有写完，已拒绝切换到安卓，设备没有被改动",
+            "cause": "上次写入安卓槽时中断，安卓槽可能只写了一部分，现在切换过去会无法开机。",
+            "steps": [
+                "先继续使用 OpenWrt，不要切换到安卓。",
+                "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，按核查结果里的建议处理。",
+            ],
+            "fix_action": "open_fault_interrupted_lock",
+            "fix_label": "打开中断核查与安全解锁",
+        }
+
+    # "find port failed" quotes whichever WebUI answered, maybe a home router: unless it names a refresh unit, the USB
+    # port is what failed.
+    usb_port_failed = "find port failed" in low and not any(f"model_name='{m}'" in low for m in ("mu3353", "mu5353"))
+    if (
+        ("unsupported model_name=" in low and not usb_port_failed)
+        or "non-mu3356 endpoint" in low
+        or "refusing to start spd_dump" in low
+    ):
         return {
             "code": "UNSUPPORTED_DEVICE_MODEL",
             "title": "这台设备的型号不受支持，已停止操作",
@@ -1703,7 +1743,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "steps": [
                 "打开「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」，先点「① 只读核查中断锁与写入状态」。",
                 "核查结果为「可安全解锁」时直接点「② 按核查结果安全解锁」；",
-                "若提示「检测到部分写入」，请先用「1. 疯狂跳 USB 连接（启动槽位急救）」修复启动槽位，再回来解锁。",
+                "若提示「检测到部分写入」，请先按核查结果里的建议修复，再回来解锁。",
             ],
             "fix_action": "open_fault_interrupted_lock",
             "fix_label": "打开中断核查与安全解锁",
@@ -1725,11 +1765,19 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "打开启动槽位急救",
         }
 
-    if "live misc changed unexpectedly" in low or "rescue preview sha-256 mismatch" in low:
+    if any(
+        k in low
+        for k in (
+            "live misc changed unexpectedly",
+            "rescue preview sha-256 mismatch",
+            "not the previewed device",
+            "rescue preview has no unit identity",
+        )
+    ):
         return {
             "code": "RESCUE_PREVIEW_STALE",
             "title": "启动槽位急救已拦截：设备状态与只读检测结果不一致",
-            "cause": "从只读检测到执行修复之间，设备的 misc 启动控制块或检测结果发生了非预期变化，工具拒绝按过期结果写入（0 字节写入）。",
+            "cause": "从只读检测到执行修复之间，设备的 misc 启动控制块或检测结果发生了非预期变化，或者连接的不是同一台设备，工具拒绝按过期结果写入（0 字节写入）。",
             "steps": [
                 "回到「④ 故障修复与急救中心 → 1. 疯狂跳 USB 连接」，重新点「① 只读检测当前槽位」获取最新结果。",
                 "确认列表后立即执行修复，期间不要切换设备或拔线。",
@@ -1901,7 +1949,7 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键安装/修复展锐驱动",
         }
 
-    if "target unit identity mismatch" in low or ("unit_identity" in low and "mismatch" in low):
+    if "not the backup source device" in low or "target unit identity mismatch" in low or ("unit_identity" in low and "mismatch" in low):
         return {
             "code": "DEVICE_IDENTITY_MISMATCH",
             "title": "安全锁拦截：备份目录与当前设备不匹配",

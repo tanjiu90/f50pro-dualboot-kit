@@ -535,6 +535,22 @@ def _android_write_bcab_verified(
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
 
 
+def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pending: list[str]) -> None:
+    """Let `reconcile-state` see a write that stopped here: flash_state.json only covers the OpenWrt slot."""
+    state_dir = Path(str(plan.get("out_dir") or Path(plan["backup_dir"]).parent)) / "flash-run"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_json(
+        state_dir / ANDROID_STAGE_STATE,
+        {
+            "status": status,
+            "failed_stage": "android_stage_write" if pending else None,
+            "device_mutated": True,
+            "completed_partitions": done,
+            "pending_partitions": pending,
+        },
+    )
+
+
 def _detect_completed_slot_stage(
     adb_exe: Path,
     plan: dict[str, Any],
@@ -688,21 +704,6 @@ def apply_slot_a_from_openwrt(
             credentials_file=credentials_file,
         )
 
-        def record_stage(status: str, done: list[str], pending: list[str]) -> None:
-            """Let `reconcile-state` see a write that stopped here: flash_state.json only covers the OpenWrt slot."""
-            state_dir = Path(str(plan.get("out_dir") or bdir.parent)) / "flash-run"
-            state_dir.mkdir(parents=True, exist_ok=True)
-            write_json(
-                state_dir / ANDROID_STAGE_STATE,
-                {
-                    "status": status,
-                    "failed_stage": "android_stage_write" if pending else None,
-                    "device_mutated": True,
-                    "completed_partitions": done,
-                    "pending_partitions": pending,
-                },
-            )
-
         results: dict[str, Any] = {}
         to_write: list[tuple[str, dict[str, Any], bytes]] = []
         dirty_parts: list[tuple[str, str, int, str, str]] = []
@@ -790,7 +791,7 @@ def apply_slot_a_from_openwrt(
             for idx, (part, spec, remote_img) in enumerate(staged_remote):
                 dev = f"/dev/block/by-name/{part}"
                 part_sz = int(spec["size_bytes"])
-                record_stage("ANDROID_STAGE_WRITING", [p for p, _, _ in staged_remote[:idx]], [p for p, _, _ in staged_remote[idx:]])
+                _record_android_stage(plan, "ANDROID_STAGE_WRITING", [p for p, _, _ in staged_remote[:idx]], [p for p, _, _ in staged_remote[idx:]])
                 ssh_run(ssh, f"dd if={remote_img} of={dev} bs=65536 conv=fsync && sync", timeout=90)
                 _, rb_sha, _ = ssh_run(ssh, f"head -c {part_sz} {dev} | sha256sum | cut -d' ' -f1")
                 rb_sha = rb_sha.strip().lower()
@@ -801,8 +802,8 @@ def apply_slot_a_from_openwrt(
                     part_res["dirty_target_overwritten"] = True
                     part_res["pre_overwrite_snapshot"] = dirty_snapshots[part]
                 results[part] = part_res
-            if staged_remote:
-                record_stage("ANDROID_STAGE_VERIFIED", [p for p, _, _ in staged_remote], [])
+            # Also when everything was already in place: that settles an earlier interrupted record.
+            _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", list(results), [])
         finally:
             if remote_tmp_cleanup:
                 rm_targets = " ".join(remote_tmp_cleanup)
@@ -978,6 +979,9 @@ def provision_android(
         confirm_weak_identity=confirm_weak_identity,
         context_label="Android ADB",
     )
+    if resumed_stage is not None:
+        # Both partitions were just compared with the plan: that settles an earlier interrupted record.
+        _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", sorted(resumed_stage["verified_partitions"]), [])
     # Pause any failsafe timer during active provisioning AND clear any stale completion marker from an
     # earlier run so the upcoming cold boot MUST pass.
     _su(

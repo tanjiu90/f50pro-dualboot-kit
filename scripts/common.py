@@ -528,11 +528,23 @@ def plan_identity_matches_backup(identity: dict[str, Any], backup_dir: Path) -> 
     Plans made before v1.2.10 hashed ztecfg whole, later ones mask its runtime value slots, so the digests of an old
     plan and of today's code differ for the same backup.
     """
+    specs = identity.get("unit_identity_partitions")
+    if not isinstance(specs, dict) or not set(specs) <= set(IDENTITY_PARTITIONS):
+        return False
     records: dict[str, dict[str, Any]] = {}
-    for part, spec in (identity.get("unit_identity_partitions") or {}).items():
-        if part not in IDENTITY_PARTITIONS or not (backup_dir / part).is_file():
+    for part in IDENTITY_PARTITIONS:
+        path = backup_dir / part
+        if is_link_or_reparse(path):
             return False
-        raw = (backup_dir / part).read_bytes()
+        raw = path.read_bytes() if path.is_file() else b""
+        if not any(raw):
+            if part in specs:
+                return False
+            continue
+        spec = specs.get(part)
+        # Only ztecfg has value slots that change at runtime.
+        if not isinstance(spec, dict) or (part != "ztecfg" and spec.get("volatile_mask")):
+            return False
         digest, _ = hash_identity_partition_bytes(part, raw, volatile_mask=spec.get("volatile_mask"))
         records[part] = {"size_bytes": len(raw), "sha256": digest}
         if digest != spec.get("sha256"):
@@ -896,6 +908,34 @@ def read_verified_json(path: Path) -> Any:
 
 def read_json(path: Path) -> Any:
     return json.loads(read_verified_asset_bytes(path, allow_unauthenticated_external=True).decode("utf-8"))
+
+
+def refuse_interrupted_android_stage(out_dir: Path) -> None:
+    """Switching to an Android slot that was only partly written leaves a device that cannot boot."""
+    try:
+        record = read_json(out_dir / "flash-run" / ANDROID_STAGE_STATE)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        record = None
+    if not isinstance(record, dict) or record.get("status") != "ANDROID_STAGE_VERIFIED":
+        raise ValueError(
+            "拒绝切换到安卓：上次写入安卓槽时中断，安卓槽可能只写了一部分，切换后会无法开机。请先到「4. 刷到一半断电或断线」查看处理方法 / "
+            "Refusing to switch to Android: the last Android slot write was interrupted; run `kit.py reconcile-state` for the next step."
+        )
+
+
+def write_left_unresolved(state_path: Path) -> bool:
+    """The session recorded here sent a write and never finished: a later attempt that stops early must keep saying so."""
+    try:
+        state = read_json(state_path)
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(state, dict)
+        and state.get("device_mutated") is True
+        and str(state.get("status")).endswith(("_STARTED", "_WRITING", "_FAILED"))
+    )
 
 
 def write_json(path: Path, obj: Any) -> None:

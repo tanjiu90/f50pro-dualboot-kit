@@ -62,6 +62,7 @@ from common import (
     parse_avb_footer,
     parse_boot_control,
     plan_identity_matches_backup,
+    refuse_interrupted_android_stage,
     parse_newc_cpio,
     read_json,
     repack_boot_v4_with_avb,
@@ -74,6 +75,7 @@ from common import (
     session_heartbeat,
     sha256_file,
     write_json,
+    write_left_unresolved,
 )
 
 
@@ -1278,6 +1280,7 @@ def execute_flash(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse flash-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
+        earlier_write = write_left_unresolved(run_dir / "flash_state.json")
         stage_dir = _make_private_stage_dir(run_dir, prefix=".stage-")
         fr_run_res = run_dir / "flash_result.json"
         if is_link_or_reparse(fr_run_res):
@@ -1350,6 +1353,7 @@ def execute_flash(
                     "profile": plan["profile"],
                     "failed_stage": "connect_sprd4",
                     "error": str(exc) or "Failed to connect to F50 Pro SPRD4/BROM port",
+                    "device_mutated": earlier_write,
                     "reset_sent": False,
                     "slot_switched": False,
                     "auto_rollback_attempted": False,
@@ -1386,6 +1390,25 @@ def execute_flash(
 
         def _op_key(o: dict[str, Any]) -> tuple[str, str, int]:
             return (o["op"], o["partition"], int(o.get("offset", 0)))
+
+        def _write_starts() -> None:
+            """On disk before the first write: from here on "no record of a write" really means that none was sent."""
+            nonlocal any_write_attempted
+            if not any_write_attempted:
+                write_json(
+                    run_dir / "flash_state.json",
+                    {
+                        "status": "FLASH_WRITING",
+                        "profile": plan["profile"],
+                        "failed_stage": failed_stage,
+                        "device_mutated": True,
+                        "pending_operations": [
+                            {"op": o["op"], "partition": o["partition"], "offset": o.get("offset", 0), "size_bytes": o["size_bytes"]}
+                            for o in ordered_ops
+                        ],
+                    },
+                )
+            any_write_attempted = True
 
         try:
             before_tbl = sess.table("before.xml")
@@ -1730,7 +1753,7 @@ def execute_flash(
                     # FDL2 stalls (LIBUSB_ERROR_PIPE -> NO_DEVICE) on the last packet of an all-zero 'w' to signed /
                     # coprocessor partitions: every all-zero target is zeroed with fenced 'e' + full zero readback.
                     failed_stage = f"write:{part}"
-                    any_write_attempted = True
+                    _write_starts()
                     erase_partition_fenced(sess, part)
                     failed_stage = f"readback:{part}"
                     rb_sha, rb_zero = read_partition_digest(sess, part, sz, "erase_rb", tmp_dir=run_dir)
@@ -1748,7 +1771,7 @@ def execute_flash(
                                 pass
 
                         failed_stage = f"write:{part}"
-                        any_write_attempted = True
+                        _write_starts()
                         if op["op"] == "w_force":
                             sess.cmd(["w_force", part, str(staged_img)], f"Force Write {part} Done", timeout=300)
                             failed_stage = f"gpt_recheck_after_force:{part}"
@@ -1867,7 +1890,7 @@ def execute_flash(
                         except OSError:
                             pass
                     failed_stage = f"offset_write:{part}+{offset}"
-                    any_write_attempted = True
+                    _write_starts()
                     sess.cmd(["wof", part, offset, str(staged_wof)], "w_mem_to_part_offset: wrote to", timeout=60)
                     failed_stage = f"offset_readback:{part}+{offset}"
                     after_full = sess.read_part(part, len(before_full), f"{part}_after.bin")
@@ -1933,7 +1956,7 @@ def execute_flash(
                 "profile": plan["profile"],
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted),
+                "device_mutated": bool(any_write_attempted or earlier_write),
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "slot_switched": None if failed_stage.startswith(("offset_write:", "offset_readback:")) else False,
@@ -2047,6 +2070,7 @@ def execute_rollback_a(
         raise ValueError("Refusing symlink/reparse backup_dir or out_dir during rollback")
     if _has_unsafe_link(plan_path.parent):
         raise ValueError(f"Refusing symlink/reparse plan directory: {plan_path.parent}")
+    refuse_interrupted_android_stage(out_dir)
     ws_locks = _acquire_workspace_locks([plan_path.parent, out_dir]) if execute else []
     rb_stage_dir: Path | None = None
     sess: Any = None
@@ -2080,11 +2104,12 @@ def execute_rollback_a(
         plan_uid = plan_identity.get("unit_identity_sha256")
         hw_uid = (hw_rb.get("device_identity") or {}).get("unit_identity_sha256")
         live_plan = plan
-        if plan_uid and hw_uid and plan_uid != hw_uid:
-            if not plan_identity_matches_backup(plan_identity, backup_dir):
+        if plan_uid and hw_uid:
+            if plan_uid != hw_uid and not plan_identity_matches_backup(plan_identity, backup_dir):
                 raise ValueError("Rollback plan device identity mismatches verified backup")
             # A plan made before v1.2.10 hashed ztecfg whole; its own device no longer matches that digest once
             # Android has updated a runtime slot, so compare the device with the backup's identity as computed today.
+            # Also when both digests agree: slots still empty in the backup hash the same with and without the mask.
             live_plan = {**plan, "device_identity": hw_rb["device_identity"]}
         if execute and (not plan_uid or not hw_uid):
             raise ValueError("Refusing rollback execute without verified plan and backup device identities")
@@ -2158,11 +2183,12 @@ def execute_rollback_a(
         if _has_unsafe_link(run_dir):
             raise ValueError(f"Refusing symlink/reparse rollback-run directory: {run_dir}")
         run_dir.mkdir(parents=True, exist_ok=True)
+        earlier_write = write_left_unresolved(run_dir / "rollback_state.json")
         write_json(
             run_dir / "rollback_state.json",
             {
                 "status": "ROLLBACK_STARTED",
-                "device_mutated": False,
+                "device_mutated": earlier_write,
                 "target_slot": target_suffix,
             },
         )
@@ -2260,6 +2286,17 @@ def execute_rollback_a(
                             pass
                     failed_stage = "offset_write:misc+2048"
                     any_write_attempted = True
+                    # On disk before the write: a power cut here must not read as "nothing was written".
+                    write_json(
+                        run_dir / "rollback_state.json",
+                        {
+                            "status": "ROLLBACK_WRITING",
+                            "failed_stage": failed_stage,
+                            "device_mutated": True,
+                            "pending_partitions": ["misc+2048"],
+                            "target_slot": target_suffix,
+                        },
+                    )
                     sess.cmd(["wof", "misc", 2048, str(staged)], "w_mem_to_part_offset: wrote to", timeout=60)
                     failed_stage = "offset_readback:misc+2048"
                     after_full = sess.read_part("misc", len(before_full), "misc_after.bin")
@@ -2298,7 +2335,7 @@ def execute_rollback_a(
                 "status": "ROLLBACK_FAILED",
                 "failed_stage": failed_stage,
                 "error": str(exc),
-                "device_mutated": bool(any_write_attempted),
+                "device_mutated": bool(any_write_attempted or earlier_write),
                 "safe_abort_reboot": bool(safe_abort_reboot),
                 "reset_sent": bool(abort_reset_sent),
                 "diagnostic_channel": diag,
