@@ -556,6 +556,19 @@ def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pe
     )
 
 
+def _settle_android_slot_record(plan: dict[str, Any], done: list[str]) -> None:
+    """The slot was just verified. A boot flag write that was cut off stays on record until that write succeeds."""
+    record = Path(str(plan.get("out_dir") or Path(plan["backup_dir"]).parent)) / "flash-run" / ANDROID_STAGE_STATE
+    try:
+        if read_json(record).get("status") == "ANDROID_BOOT_FLAG_WRITING":
+            return
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return  # damaged: it may have been that record
+    _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", done, [])
+
+
 def _detect_completed_slot_stage(
     adb_exe: Path,
     plan: dict[str, Any],
@@ -808,7 +821,7 @@ def apply_slot_a_from_openwrt(
                     part_res["pre_overwrite_snapshot"] = dirty_snapshots[part]
                 results[part] = part_res
             # Also when everything was already in place: that settles an earlier interrupted record.
-            _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", list(results), [])
+            _settle_android_slot_record(plan, list(results))
         finally:
             if remote_tmp_cleanup:
                 rm_targets = " ".join(remote_tmp_cleanup)
@@ -986,7 +999,7 @@ def provision_android(
     )
     if resumed_stage is not None:
         # Both partitions were just compared with the plan: that settles an earlier interrupted record.
-        _record_android_stage(plan, "ANDROID_STAGE_VERIFIED", sorted(resumed_stage["verified_partitions"]), [])
+        _settle_android_slot_record(plan, sorted(resumed_stage["verified_partitions"]))
     # Pause any failsafe timer during active provisioning AND clear any stale completion marker from an
     # earlier run so the upcoming cold boot MUST pass.
     _su(

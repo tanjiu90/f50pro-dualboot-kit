@@ -520,7 +520,7 @@ def test_gui_keeps_the_write_lock_unless_nothing_was_written(
 
 def test_an_unfinished_write_keeps_the_lock_whatever_its_file_time(tmp_path: Path) -> None:
     """agy review P1-3: FAT32 rounds file times down to 2 s, which made a record written just now look like an old one."""
-    from gui.flasher_app import _settle_failed_write_intent
+    from gui.flasher_app import _earlier_unfinished_attempt, _settle_failed_write_intent
 
     run = tmp_path / "flash-run"
     run.mkdir()
@@ -544,6 +544,26 @@ def test_an_unfinished_write_keeps_the_lock_whatever_its_file_time(tmp_path: Pat
         assert not released("FLASH_AND_READBACK_VERIFIED", True, 3600)
     stage.write_text(json.dumps({"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True}), encoding="utf-8")
     assert released("FLASH_FAILED", False, 0)
+
+    # A repair that never reached the device: the earlier lock and its record go back together (a v1.4.0 record here,
+    # which does not prove that nothing was written).
+    def left_behind(path: Path, text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (started - 900, started - 900))
+
+    lock_text, old_record = '{"state": "in_progress"}', '{"status": "ROLLBACK_STARTED", "device_mutated": false}'
+    for had_record in (True, False):
+        left_behind(lock, lock_text)
+        state.unlink()
+        if had_record:
+            left_behind(state, old_record)
+        previous = _earlier_unfinished_attempt(lock, state)
+        state.write_text('{"status": "ROLLBACK_STARTED", "device_mutated": false, "write_recorded_first": true}', encoding="utf-8")
+        assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=previous)
+        assert lock.read_text(encoding="utf-8") == lock_text and abs(lock.stat().st_mtime - (started - 900)) < 3
+        assert state.exists() is had_record and (not had_record or state.read_text(encoding="utf-8") == old_record)
+    lock.unlink()
+    assert _earlier_unfinished_attempt(lock, state) is None
     state.write_text('{"status": "FLASH_WR', encoding="utf-8")
     assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
 

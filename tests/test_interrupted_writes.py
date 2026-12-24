@@ -187,6 +187,8 @@ class _OpenWrt:
         out = ""
         self.commands.append(cmd)
         if "MISC_BCAB=" in cmd:
+            if self.cut_at == "probe":
+                raise PowerCut
             misc = self.dev.parts["misc"]
             head, tail = sha256_bytes(misc[:2048]), sha256_bytes(misc[2080:])
             out = (
@@ -258,6 +260,11 @@ def test_a_half_written_android_slot_blocks_switching_to_it_until_it_is_finished
     assert rep["status"] == "partial_write_detected" and rep["runs"][0]["pending_partitions"] == ["misc+2048"]
     assert rep["recommended_fault_scenario"] == "usb_bootloop" and "启动标记" in rep["summary_zh"]
     assert fi.execute_rollback_a(plan_path)["dry_run"] is True, "the Android slot is complete, switching to it is a way out"
+    # agy review 3: a retry that stops before it writes those bytes again settles nothing.
+    ow.cut_at = "probe"
+    with pytest.raises(PowerCut):
+        stage()
+    assert reconcile_workspace_state(tmp_path / "s")["runs"][0]["pending_partitions"] == ["misc+2048"]
     ow.cut_at = ""
     assert stage()["init_boot_a"]["status"] == "already_written" and dev.writes == []
     assert parse_boot_control(dev.parts["misc"])["suffix"] == "_a" and ow.commands[-1] == "reboot"

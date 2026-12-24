@@ -287,13 +287,20 @@ def _unfinished_write(path: Path) -> bool:
         return True
 
 
+def _earlier_unfinished_attempt(intent_path: Path, state_path: Path) -> dict[Path, tuple[bytes, float]] | None:
+    """The lock an earlier attempt left behind, with the record that belongs to it. None when there is no lock."""
+    if not intent_path.is_file():
+        return None
+    return {p: (p.read_bytes(), p.stat().st_mtime) for p in (intent_path, state_path) if p.is_file()}
+
+
 def _settle_failed_write_intent(
-    intent_path: Path, state_path: Path, record: dict[str, Any], *, previous: bytes | None
+    intent_path: Path, state_path: Path, record: dict[str, Any], *, previous: dict[Path, tuple[bytes, float]] | None
 ) -> bool:
     """After a failed write operation the lock stays, unless this attempt sent no write to the device.
 
     The worker puts ``device_mutated: true`` on disk before its first write, so no record from this attempt means it
-    stopped earlier (preflight, plan check). ``previous`` is a lock an earlier attempt left behind: this one did not
+    stopped earlier (preflight, plan check). ``previous`` is what an earlier attempt left behind: this one did not
     repair it, so it goes back. Returns True when no lock is left.
     """
 
@@ -314,7 +321,11 @@ def _settle_failed_write_intent(
         intent_path.unlink(missing_ok=True)
         return True
     if wrote_nothing and previous is not None:
-        intent_path.write_bytes(previous)
+        # Both files: next to the old lock, this attempt's "nothing written" would pass for evidence about the old one.
+        state_path.unlink(missing_ok=True)
+        for path, (data, mtime) in previous.items():
+            path.write_bytes(data)
+            os.utime(path, (mtime, mtime))
     else:
         intent_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return False
@@ -4121,7 +4132,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr_path.unlink(missing_ok=True)
                 intent_path = run_dir / "active_write_intent.json"
-                previous = intent_path.read_bytes() if intent_path.is_file() else None
+                previous = _earlier_unfinished_attempt(intent_path, run_dir / "flash_state.json")
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
@@ -4389,7 +4400,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr.unlink(missing_ok=True)
                 intent_path = rb_run_dir / "active_write_intent.json"
-                previous = intent_path.read_bytes() if intent_path.is_file() else None
+                previous = _earlier_unfinished_attempt(intent_path, rb_run_dir / "rollback_state.json")
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
@@ -4636,7 +4647,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     except OSError:
                         fr.unlink(missing_ok=True)
                 intent_path = run_dir / "active_write_intent.json"
-                previous = intent_path.read_bytes() if intent_path.is_file() else None
+                previous = _earlier_unfinished_attempt(intent_path, run_dir / "rescue_state.json")
                 attempt_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + _secrets.token_hex(4)
                 started_epoch = time.time()
                 intent_path.write_text(
