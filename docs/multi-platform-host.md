@@ -11,7 +11,7 @@
 
 ---
 
-## 1. 按需自主选择下载 (`v1.4.0`)
+## 1. 按需自主选择下载 (`v1.4.1`)
 
 不必下载全量 150+ MB 资源包；可通过以下 **3 种方式**任意组合下载：
 
@@ -116,6 +116,8 @@ python3 scripts/kit.py fetch-assets --packs host_tools_macos host_tools_linux_x6
 | :--- | :--- | :---: | :---: | :--- |
 | **Rooted Android (Magisk / KernelSU / APatch)** | `bin/spd_dump-su` (静态 Linux `arm64` musl v251) | **支持**（`su` 直通 `/dev/bus/usb` + Netlink 热插拔） | 完整（使用 `--spd-mode su`） | USB OTG (`adb`) 或无线 (`192.168.0.1:5555`) |
 | **Non-Root Android (原生 Termux + Termux:API)** | `bin/spd_dump-termux-usb` (NDK `__ANDROID__` `--usb-fd`) | **不支持**（设备需**事先处于 `1782:4d00` `autodloader` 模式**并已完成 USB 弹窗授权） | **实验性 (`EXPERIMENTAL`)**（`--spd-mode termux-usb`） | `termux-adb` (`nohajc/termux-adb`) 或 `--adb-serial 192.168.0.1:5555` |
+
+**备份和刷机前先看机身标签**：在 Termux 上读不到 USB 线那头的设备型号，涉及刷机模式的命令（`backup` / `flash` / `auto` / `rollback-a` / `rescue-slot`）都会停在 `the device model is unverified`。标签写的是 `MU3356` 才能加 `--confirm-mu3356` 继续；`MU3353` / `MU5353`（焕新版）一进刷机模式就变砖。
 
 ### Termux 初始化命令
 ```bash

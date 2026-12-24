@@ -58,9 +58,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.4.0`)
+## Supported Host OSes & Selectable Downloads (`v1.4.1`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.0`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.1`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -71,7 +71,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; raw USB requires `sudo` (`--spd-mode sudo`) + `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.4.0`)
+### Selectable Release Packs (`v1.4.1`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -99,8 +99,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.4.0 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.0
-git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.4.1 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.1
+git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
@@ -108,8 +108,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.4.0, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.4.1, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```
@@ -158,7 +158,9 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 >
 > **Source checkout prerequisite:** `provision-openwrt` and `auto --execute` install the signed in-device patch updater and need the publisher key, which only the GUI build embeds. Set `F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058` (the same key as `pubkey.usign` in the Release; compare before use), or pass `--skip-openwrt-updater` to go without in-device updates.
 >
-> **`the device model is unverified`:** the kit will not start `spd_dump` unless the stock WebUI reports `MU3356` over the USB cable (it cannot when the device is off or already in download mode), because MU3353 / MU5353 brick on entering download mode. A model read over Wi-Fi or the LAN does not count, because it may belong to another device. If the WebUI address was changed, pass `--webui-host`. macOS has no RNDIS driver and cannot read the model over USB. In that case read the model on the device label. Only if it says `MU3356`, rerun with `--confirm-mu3356`.
+> **`the device model is unverified`:** the kit will not start `spd_dump` unless the stock WebUI reports `MU3356` over the USB cable, because MU3353 / MU5353 brick on entering download mode. It cannot be read when the device is off, already in download mode, running OpenWrt, or running Profile 3 Android (its USB network is off by default), nor from macOS (no RNDIS driver) or Termux. A model read over Wi-Fi, the LAN or HTTPS does not count, because it may belong to another device. If the WebUI address was changed, pass `--webui-host`. Otherwise read the model on the device label. Only if it says `MU3356`, rerun with `--confirm-mu3356`; every command needs its own confirmation.
+>
+> **`more than one device it could catch is plugged into this computer`:** `spd_dump` may grab any ZTE, OpenWrt or download-mode device on the USB. Unplug every other one; `--confirm-mu3356` does not skip this.
 
 > On macOS (or Linux without `udev` rules), pass `--spd-mode sudo` (use `assets/udev/99-unisoc-f50pro.rules` on Linux for non-root USB access instead of running Python as root). By default `provision-openwrt` preserves working USB modes (`ncm`/`ecm`/`rndis`) while recovering Win10 CDC-NCM driver failures over the `MI_02` serial console automatically, and uses `Asia/Shanghai` / `CST-8` unless `--zonename` / `--timezone` are customized; pass `--usb-net-mode rndis` (and optional `--usb-net-persist`) only when needed. On Rooted Android Termux pass `--spd-mode su`. Use `--profile 1-android-ufi` or `--profile 2-dual-stock-openwrt` to deploy the other two configurations (`fetch-assets --profile ...` skips unneeded bundles).
 

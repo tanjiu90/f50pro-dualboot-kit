@@ -19,7 +19,8 @@ This document defines the strict deterministic execution protocol for any AI cod
 ## Model Gate: MU3356 Only
 
 - **`MU3353` (F50 Pro 焕新版) and `MU5353` (U30 Pro 焕新版) are never supported.** They use the Unisoc V610, do not run Android, and brick when `spd_dump` kicks them into download mode. Never start `spd_dump` next to one, never relax the model check, and never retry with other flashing tools.
-- If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. macOS has no RNDIS driver, so there the label is the only way. A changed WebUI address needs `--webui-host`. Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement.
+- If the kit stops with `the device model is unverified`, ask the human to read the model on the device label. The kit accepts only a model read over the USB cable from a device booted into Android; a model read over Wi-Fi or the LAN may belong to another device. The label is the only way on macOS and Termux, and when the device runs OpenWrt or Profile 3 Android, or is already in download mode. A changed WebUI address needs `--webui-host` (HTTP, not HTTPS). Pass `--confirm-mu3356` **only** after they confirm it says `MU3356`; never on your own judgement, and ask again for every command after a device may have been swapped.
+- If it stops with `more than one device it could catch`, have the human unplug every other ZTE / OpenWrt device. There is no flag to skip this.
 - Source checkouts need `F50PRO_PATCH_PUBKEY_HEX` (the Release `pubkey.usign` key) for `provision-openwrt` / `auto --execute`, or `--skip-openwrt-updater`.
 - After a standalone `kit.py backup`, continue with `kit.py auto --reuse-backup` on the same `--work-dir`; `auto` without it refuses to back up into a non-empty directory.
 
@@ -29,7 +30,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
 
 - **Windows PC**:
   ```powershell
-  git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   .\scripts\bootstrap.ps1 -Profile <PROFILE_ID>  # add -SkipOpenClash if unused
   .\scripts\install_unisoc_drivers.bat           # Admin once: pre-installs & verifies 1782:4D00 / 1782:4D03 WinUSB (--force --all)
@@ -38,7 +39,7 @@ Pin an explicit Release tag (or verified commit SHA) — never pull mutable `mai
   ```
 - **Linux (`x86_64` / `arm64`) / macOS (`Universal`) / Android Termux (`arm64`)**:
   ```bash
-  git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+  git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
   cd f50pro-dualboot-kit
   bash scripts/bootstrap.sh --profile <PROFILE_ID>  # add --no-openclash if unused
   .venv/bin/python -m pytest -v

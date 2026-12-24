@@ -1,6 +1,6 @@
 # 中兴 F50 Pro (MU3356) 双系统工具包 · 零基础小白保姆级使用教程
 
-> **适用工具版本**：`f50pro-dualboot-kit v1.4.0`
+> **适用工具版本**：`f50pro-dualboot-kit v1.4.1`
 >
 > **适用机型**：**中兴 F50 Pro（型号 `MU3356` / 展锐 `UMS9632` / 出厂 Android 15）**
 >
@@ -77,16 +77,16 @@
 ### 第 1 步：打开 PowerShell 并下载代码
 
 1. 按键盘 `Win + S`，搜索 **`PowerShell`**，右键选择 **“以管理员身份运行”**（因为第 3 步装 USB 驱动需要管理员权限）。
-2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.4.0`，勿直接拉取可变 `main` 分支）：
+2. 依次复制执行以下命令（新建工作目录并拉取固定发布标签 `v1.4.1`，勿直接拉取可变 `main` 分支）：
 
 ```powershell
 mkdir D:\f50pro-kit -Force
 cd D:\f50pro-kit
-git clone --branch v1.4.0 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.4.1 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 ```
 
-*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.4.0` 下载 `f50pro-dualboot-kit-v1.4.0-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
+*(提示：如果之前没装 Git，也可以用浏览器打开 `https://github.com/tanjiu90/f50pro-dualboot-kit/releases/tag/v1.4.1` 下载 `f50pro-dualboot-kit-v1.4.1-src.tar.gz` 解压到 `D:\f50pro-kit\f50pro-dualboot-kit`，再 `cd` 进去。)*
 
 ### 第 2 步：运行一键引导脚本（创建 Python 环境 + 按需下载资源包）
 
@@ -396,7 +396,11 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 - 程序不会自动上传任何内容。密码、IMEI、序列号、Wi-Fi 名称和本机路径会自动隐藏，但 GitHub 上的内容所有人都能看到，提交前请自己再看一遍。
 
 ### Q7：提示「没能确认设备型号」或 `the device model is unverified`，怎么办？
-- 这是保护措施，设备没有被改动。程序启动刷机前要**通过 USB 线**从原厂后台读到型号是 `MU3356` 才会继续；设备没开机，或者已经在刷机模式时会读不到。通过 Wi-Fi 或局域网读到的型号可能是另一台设备的，不能作为依据。
+- 这是保护措施，设备没有被改动。程序启动刷机前要**通过 USB 线**从原厂后台读到型号是 `MU3356` 才会继续。设备没开机、已在刷机模式、正在运行 OpenWrt，或在方案 3 的安卓里（默认关闭 USB 网卡）都会读不到；用苹果电脑或安卓手机（Termux）操作也读不到。这些都是正常现象。通过 Wi-Fi 或局域网读到的型号可能是另一台设备的，不能作为依据。
 - **先看机身标签上的型号。** `MU3353`（F50 Pro 焕新版）和 `MU5353`（U30 Pro 焕新版）换成了展锐 V610 芯片，**进入刷机模式就会变砖**，请立即拔掉，不要用任何工具尝试。
-- 想让程序自己读到型号：设备要正常开机进安卓，并用 USB 线连接；改过原厂后台地址的，命令行版加 `--webui-host <地址>`。苹果电脑（macOS）没有 RNDIS 驱动，通过 USB 线读不到，只能看标签确认。
-- 确认标签是 `MU3356` 后：图形版点「确认是 MU3356」，再重新点刚才的操作（每次确认只对一次操作有效，换设备后要重新看标签）；命令行版在原命令后加 `--confirm-mu3356` 重新运行。
+- 确认标签是 `MU3356` 后：图形版点「确认是 MU3356」，再重新点刚才的操作，开始前会请你对照标签确认，之后每次操作都会问；命令行版在原命令后加 `--confirm-mu3356` 重新运行，每次运行都要加。
+- 原厂安卓想让程序自己读到型号：等设备完全开机，并用 USB 线连接；改过原厂后台地址的，命令行版加 `--webui-host <地址>`（用 http，不要用 https）。
+
+### Q8：提示「电脑上插着不止一台中兴 / OpenWrt 设备」，怎么办？
+- 刷机程序会抓住 USB 上任意一台符合的设备。如果抓到的是焕新版，它会直接变砖，所以这时不会继续，设备也没有被改动。
+- 拔掉其他中兴设备（随身 WiFi、上网卡、手机）和其他 OpenWrt 设备，只留下要刷的这一台，再重新操作。加 `--confirm-mu3356` 也不能跳过这项检查。
