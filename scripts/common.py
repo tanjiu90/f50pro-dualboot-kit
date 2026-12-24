@@ -83,6 +83,9 @@ FORBIDDEN_PARTITIONS = frozenset({
     "l_cali",
 })
 
+# Profile 3 writes the Android slot from the running OpenWrt, after flash_state.json already says "verified".
+ANDROID_STAGE_STATE = "android_stage_state.json"
+
 BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
     "uboot",
     "sml",
@@ -517,6 +520,24 @@ def compute_unit_identity_digest(part_records: dict[str, dict[str, Any]]) -> dic
         "unit_identity_sha256": sha256_bytes(canonical),
         "partitions": part_records,
     }
+
+
+def plan_identity_matches_backup(identity: dict[str, Any], backup_dir: Path) -> bool:
+    """Recompute the plan's unit identity from the backup the way the plan recorded it.
+
+    Plans made before v1.2.10 hashed ztecfg whole, later ones mask its runtime value slots, so the digests of an old
+    plan and of today's code differ for the same backup.
+    """
+    records: dict[str, dict[str, Any]] = {}
+    for part, spec in (identity.get("unit_identity_partitions") or {}).items():
+        if part not in IDENTITY_PARTITIONS or not (backup_dir / part).is_file():
+            return False
+        raw = (backup_dir / part).read_bytes()
+        digest, _ = hash_identity_partition_bytes(part, raw, volatile_mask=spec.get("volatile_mask"))
+        records[part] = {"size_bytes": len(raw), "sha256": digest}
+        if digest != spec.get("sha256"):
+            return False
+    return bool(records) and compute_unit_identity_digest(records)["unit_identity_sha256"] == identity.get("unit_identity_sha256")
 
 
 def build_backup_identity_record(

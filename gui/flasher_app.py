@@ -1476,7 +1476,9 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             self._failed_worker_output = ""
             self._last_failure: dict[str, Any] | None = None
             self._report_running = False
-            self._mu3356_confirmed_until = 0.0
+            self._mu3356_confirm_pending = False  # the user just confirmed the label for the next device operation
+            self._mu3356_ask_each_time = False  # the model could not be read once, so ask before every operation
+            self._op_model_confirmed = False  # valid for the running operation only
             self.last_usb_state: dict[str, Any] = {"state": "unknown", "query_ok": True, "present_modes": [], "label": "正在检测 USB 设备...", "issues": []}
             self._last_drv_store: dict[str, Any] | None = None
             self._radar_running = False
@@ -2175,7 +2177,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 f1,
                 "适用：刷机后或切换系统后设备反复重启、电脑上 USB 设备不停地出现又消失。\n"
                 "无需原厂备份或 flash_plan.json，不重刷 system / boot / rootfs 和用户数据，只改 misc+2048 共 32 字节的启动控制块。\n"
-                "步骤：① 只读检测 —— 设备会在下一次重启经过下载口时被自动抓住，读取约 1 MiB 分区头判断 _a / _b 哪个能启动；"
+                "步骤：① 只读检测 —— 设备会在下一次重启经过下载口时被自动抓住，读取分区头和本机身份分区来判断 _a / _b 哪个能启动；"
                 "② 从列表中选择标记为「有效」的槽位再执行修复（空槽/不可启动的槽位无法选择）。",
             )
             r1 = tk.Frame(f1, bg=PALETTE["card"])
@@ -2483,23 +2485,36 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 self._action_export_diag()
 
         def _model_is_confirmed(self) -> bool:
-            """MU3356 is certain when the user confirmed the label recently, or only our OpenWrt is on the USB."""
-            if time.monotonic() < self._mu3356_confirmed_until:
+            """MU3356 is certain when the user confirmed the label for this operation, or only our OpenWrt is on the USB."""
+            if self._op_model_confirmed:
                 return True
             # Only MU3356 runs this kit's OpenWrt (1D6B:0104); a refresh unit enumerates as 19D2:1405.
             return list(self.last_usb_state.get("present_modes") or []) == ["openwrt"]
 
-        def _confirm_mu3356(self) -> None:
-            if messagebox.askyesno(
+        def _ask_label_is_mu3356(self) -> bool:
+            return bool(messagebox.askyesno(
                 "确认设备型号",
                 "请看机身标签上的型号。\n\n"
                 "只有标签写的是 MU3356 才能继续。MU3353 / MU5353（焕新版）进入刷机模式会直接变砖，请选「否」并拔掉设备。\n\n"
-                "标签上的型号是 MU3356 吗？",
+                "现在连接的这台设备，标签上的型号是 MU3356 吗？",
                 icon="warning",
-            ):
-                self._mu3356_confirmed_until = time.monotonic() + 30 * 60
-                self.log_ui("[INFO] 已确认机身型号为 MU3356，30 分钟内不再询问。", "INFO")
-                messagebox.showinfo("已确认", "请重新点击刚才的操作。更换设备后请重新确认。")
+                default="no",
+            ))
+
+        def _confirm_mu3356(self) -> None:
+            if self._ask_label_is_mu3356():
+                self._mu3356_confirm_pending = self._mu3356_ask_each_time = True
+                self.log_ui("[INFO] 已确认机身型号为 MU3356，仅对下一次操作有效。", "INFO")
+                messagebox.showinfo("已确认", "请重新点击刚才的操作。这次确认只用于下一次操作，之后每次操作前都会再问一遍。")
+
+        def _take_model_confirmation(self) -> bool | None:
+            """Consume the label confirmation for one operation. None means the user said it is not an MU3356."""
+            if self._mu3356_confirm_pending:
+                self._mu3356_confirm_pending = False
+                return True
+            if self._mu3356_ask_each_time and not self._model_is_confirmed():
+                return True if self._ask_label_is_mu3356() else None
+            return False
 
         def _worker_env_from_cfg(self, cfg: dict[str, Any]) -> dict[str, str]:
             env = os.environ.copy()
@@ -2847,6 +2862,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             fn: Callable[[dict[str, Any]], Any],
             *,
             is_flash: bool = False,
+            uses_spd_dump: bool = False,
             on_success: Callable[[Any], None] | None = None,
         ) -> None:
             if self.busy:
@@ -2857,6 +2873,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             except Exception as exc:
                 messagebox.showerror("配置无效", str(exc))
                 return
+            confirmed = self._take_model_confirmation() if uses_spd_dump else False
+            if confirmed is None:
+                return
+            self._op_model_confirmed = confirmed
             self._hide_diag_banner()
             self._failed_worker_output = ""
             self._set_busy(True, title, is_flash=is_flash)
@@ -2882,6 +2902,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     self._post_ui("call", lambda: self._show_diag_banner(diag))
                 finally:
                     def finish() -> None:
+                        self._op_model_confirmed = False
                         self._set_busy(False, "就绪")
                         self._refresh_env_cards_async()
                         if succeeded and on_success is not None:
@@ -3794,7 +3815,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     lambda d=bdir, msg=scope: messagebox.showinfo("原厂分区备份已校验", f"{msg}\n路径：{d}\n下一步请点击「② 生成并核对干跑预览」。"),
                 )
 
-            self._launch_bg_task("正在备份原厂分区（切勿拔线）...", task)
+            self._launch_bg_task("正在备份原厂分区（切勿拔线）...", task, uses_spd_dump=True)
 
         def _action_dry_run_plan(self) -> None:
             if not self._validate_common_form():
@@ -3903,8 +3924,12 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
             self._launch_bg_task("正在生成并核对离线干跑预览...", task)
 
-        def _check_reconcile_write_intent(self, session_dir: Path) -> bool:
-            """Block new flash/rollback/rescue attempts if any previous write intent did not finish cleanly until all locks are confirmed or reconciled."""
+        def _check_reconcile_write_intent(self, session_dir: Path, *, repair: bool = False) -> bool:
+            """Stop a new flash while an earlier write did not finish. The locks are only ever cleared by the fault center.
+
+            ``repair`` operations (rollback, slot rescue) are how an unfinished write gets fixed: they may
+            continue after a confirmation, and the locks stay until the fault center has checked them.
+            """
             pending: list[tuple[Path, str, dict[str, Any]]] = []
             for sub in ("flash-run", "rollback-run", "rescue-run"):
                 ip = session_dir / "build" / sub / "active_write_intent.json"
@@ -3922,16 +3947,25 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 for _, sub, rec in pending
             )
             msg = (
-                "安全拦截：检测到上一次写入/回退/急救会话尚未闭环：\n\n"
+                "检测到上一次写入没有正常结束：\n\n"
                 f"{items_txt}\n\n"
-                "建议先到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」做只读核查，确认设备没有被部分写入。\n"
-                "确认设备状态已核查完毕、允许一次性清除以上未闭环锁并继续新的写入吗？"
             )
-            if not messagebox.askyesno("未闭环写入状态核查", msg, icon="warning"):
-                return False
-            for ip, _, _ in pending:
-                ip.unlink(missing_ok=True)
-            return True
+            if repair:
+                return bool(
+                    messagebox.askyesno(
+                        "上一次写入没有完成",
+                        msg + "这次操作可以用来修复它，会先重新核对设备再写入。写入记录会保留，修好后请到"
+                        "「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」核查并解锁。\n继续吗？",
+                        icon="warning",
+                    )
+                )
+            if messagebox.askyesno(
+                "上一次写入没有完成",
+                msg + "为避免在写了一半的设备上继续刷，需要先做只读核查，再按核查结果解锁。\n现在打开核查页面吗？",
+                icon="warning",
+            ):
+                self._open_fault_center("interrupted_lock")
+            return False
 
         def _action_execute_auto(self) -> None:
             if not self._validate_common_form(require_wifi=True):
@@ -4067,7 +4101,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     "call", lambda sdir=cfg["session_dir"], prof=cfg["profile"]: self._show_success_credentials_popup(sdir, prof)
                 )
 
-            self._launch_bg_task("正在按已批准计划刷入与配网（窗口已锁定，切勿拔线）...", task, is_flash=True)
+            self._launch_bg_task("正在按已批准计划刷入与配网（窗口已锁定，切勿拔线）...", task, is_flash=True, uses_spd_dump=True)
 
         def _show_success_credentials_popup(self, session_dir: Path, profile: str = "") -> None:
             ow_cred = session_dir / "build" / "openwrt-credentials.json"
@@ -4259,7 +4293,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             expected_plan_sha: str,
             expected_rollback_sha: str,
         ) -> None:
-            if not self._check_reconcile_write_intent(plan_path.parents[1]):
+            if not self._check_reconcile_write_intent(plan_path.parents[1], repair=True):
                 return
 
             def task(cfg: dict[str, Any]) -> None:
@@ -4333,7 +4367,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     ),
                 )
 
-            self._launch_bg_task("正在执行受控切回原厂安卓（窗口已锁定，切勿拔线）...", task, is_flash=True)
+            self._launch_bg_task("正在执行受控切回原厂安卓（窗口已锁定，切勿拔线）...", task, is_flash=True, uses_spd_dump=True)
 
         # ------------------------------------------------------------------
         # Tab ④ Fault Repair & Rescue Center
@@ -4435,7 +4469,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     args.append("--secrets-stdin")
                     secrets_payload = {"webui_password": cfg["webui_pw"]}
                 self.log_from_worker(
-                    "开始只读检测启动槽位（仅读取约 1 MiB 分区头，不写任何数据）；设备在下一次重启经过下载口时会被自动抓住，请勿拔线...",
+                    "开始只读检测启动槽位（只读取分区头和本机身份分区，不写任何数据）；设备在下一次重启经过下载口时会被自动抓住，请勿拔线...",
                     "INFO",
                 )
                 rc, out = self._run_subprocess_streaming(
@@ -4456,7 +4490,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 )
                 return parsed
 
-            self._launch_bg_task("正在只读检测启动槽位（不改数据）...", task, on_success=self._apply_rescue_preview)
+            self._launch_bg_task("正在只读检测启动槽位（不改数据）...", task, uses_spd_dump=True, on_success=self._apply_rescue_preview)
 
         def _action_rescue_execute(self) -> None:
             if not self._trusted_runtime_available:
@@ -4473,7 +4507,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if not self._validate_device_and_runtime():
                 return
             session_dir = Path(self.session_dir_var.get())
-            if not self._check_reconcile_write_intent(session_dir):
+            if not self._check_reconcile_write_intent(session_dir, repair=True):
                 return
             tgt = dict(choice["target"])
             slot = str(tgt["slot"])
@@ -4607,7 +4641,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                     f"写前的 misc 已保存在 rescue-run/pre_rescue_misc.bin。请等待约 30 秒观察顶部 USB 雷达。",
                 )
 
-            self._launch_bg_task("正在执行启动槽位修复（仅写 32 字节，窗口已锁定，切勿拔线）...", task, is_flash=True, on_success=on_done)
+            self._launch_bg_task("正在执行启动槽位修复（仅写 32 字节，窗口已锁定，切勿拔线）...", task, is_flash=True, uses_spd_dump=True, on_success=on_done)
 
         def _apply_reconcile_preview(self, report: dict[str, Any] | None) -> None:
             self._reconcile_preview = report if isinstance(report, dict) else None

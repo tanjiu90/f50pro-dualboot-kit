@@ -768,6 +768,10 @@ def probe_zte_webui_host(
     return None
 
 
+def _match_models(matches: list[dict[str, Any]]) -> list[str]:
+    return [str((m.get("probe_info") or {}).get("model_name") or "").strip().upper() for m in matches]
+
+
 def discover_zte_webui_host(
     *,
     timeout: float = 1.2,
@@ -850,11 +854,13 @@ def discover_zte_webui_host(
             "probe_info": None,
             "candidates_tried": tried,
             "matched_hosts": [m["host"] for m in vid_matches],
+            "matched_models": _match_models(vid_matches),
             "detail": f"Multiple ZTE WebUI endpoints responded ({hosts_str}); unplug extra device or specify --webui-host explicitly.",
         }
     if len(vid_matches) == 1:
         if not vid_incomplete:
             vid_matches[0]["candidates_tried"] = tried
+            vid_matches[0]["usb_adapter_count"] = len({str(r.get("adapter_id") or r.get("local_ip")) for r in vid_recs})
             return vid_matches[0]
         return {
             "found": False,
@@ -866,6 +872,7 @@ def discover_zte_webui_host(
             "probe_info": None,
             "candidates_tried": tried,
             "matched_hosts": [vid_matches[0]["host"]],
+            "matched_models": _match_models(vid_matches),
             "detail": (
                 f"Discovery deadline expired before probing all correlated VID_19D2 adapters "
                 f"(partial match {vid_matches[0]['host']}); unplug extra device or specify --webui-host explicitly."
@@ -1367,23 +1374,42 @@ CONFIRMED_MODEL_ENV = "F50PRO_CONFIRMED_MODEL"
 
 
 def probe_connected_zte_model(webui_host: str = "auto") -> tuple[str, bool]:
-    """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link)."""
+    """Read model_name from the stock WebUI without logging in: (MODEL or "", answered over the USB link).
+
+    spd_dump kicks whatever hangs on the USB cable, so only an answer through that cable proves the model. An
+    address the user typed may belong to another device on the network: the USB scan always runs first and wins.
+    """
     try:
-        if normalize_webui_host(webui_host) == "auto":
-            disc = discover_zte_webui_host(require_mu3356=False, deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC)
-            info = disc.get("probe_info")
-            via_usb = str(disc.get("source") or "").startswith("vid_19d2")
-        else:
-            probes = (probe_zte_webui_host(url) for url in candidate_explicit_webui_urls(webui_host))
-            info = next((p for p in probes if p), None)
-            via_usb = True  # the user pointed the kit at this WebUI
-        return str((info or {}).get("model_name") or "").strip().upper(), via_usb
+        disc = discover_zte_webui_host(require_mu3356=False, deadline_sec=WEBUI_DISCOVERY_DEADLINE_SEC)
+    except Exception:
+        disc = {}  # still ask the typed address below: a refresh unit answering there must stop the run
+    try:
+        # Several ZTE devices answered over USB: a refresh unit among them is decisive, anything else proves nothing.
+        several = [str(m) for m in disc.get("matched_models") or []]
+        if several:
+            return next((m for m in several if m in BRICK_ON_KICK_MODELS), ""), True
+        model = str((disc.get("probe_info") or {}).get("model_name") or "").strip().upper()
+        if model and str(disc.get("source") or "").startswith("vid_19d2"):
+            # A second ZTE device on the USB that did not answer could be the one spd_dump catches.
+            return model, not (model == "MU3356" and int(disc.get("usb_adapter_count") or 1) > 1)
+        if normalize_webui_host(webui_host) != "auto":
+            for url in candidate_explicit_webui_urls(webui_host):
+                adapter = _lookup_vid19d2_adapter_for_ip(str(urllib.parse.urlsplit(url).hostname or ""))
+                src_ip = (adapter or {}).get("source_ip")
+                info = probe_zte_webui_host(url, **({"source_ip": src_ip} if src_ip else {}))
+                if info:
+                    return str(info.get("model_name") or "").strip().upper(), adapter is not None
+        return model, False
     except Exception:
         return "", False
 
 
-def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto") -> str:
-    """Run before every spd_dump launch. Returns the model seen, raises UnsupportedDeviceModel otherwise."""
+def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checked_before: bool = False) -> str:
+    """Run before every spd_dump launch. Returns the model seen, raises UnsupportedDeviceModel otherwise.
+
+    ``checked_before`` is for the quick relaunch after a missed download window inside one command: the device
+    already passed and is rebooting, so silence is accepted, but a different model that answers still stops it.
+    """
     model, via_usb = probe_connected_zte_model(webui_host)
     name = BRICK_ON_KICK_MODELS.get(model)
     if name:
@@ -1391,29 +1417,31 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto") -> str:
             f"Refusing to start spd_dump: the device reports model_name={model!r} ({name}, Unisoc V610, not Android). "
             "Entering download mode erases its SPL and bricks it. This kit only supports MU3356."
         )
-    # Elsewhere on the LAN (e.g. a ZTE home router at 192.168.0.1) a foreign model says nothing about the device.
+    shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
     if model and model != "MU3356" and via_usb:
-        shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
         raise UnsupportedDeviceModel(
             f"Refusing to start spd_dump: the USB-connected ZTE device reports model_name={shown!r}; "
             "this kit only supports MU3356."
         )
-    if not model:
-        # A powered-off refresh unit plugged in while spd_dump waits is exactly how they brick, so an unknown
-        # model is never assumed to be safe.
-        if os.environ.get(CONFIRMED_MODEL_ENV, "").strip().upper() != "MU3356":
-            raise UnsupportedDeviceModel(
-                "Refusing to start spd_dump: the device model is unverified (the stock WebUI did not report it). "
-                "MU3353 / MU5353 (焕新版) brick as soon as they enter download mode. Read the model on the label; "
-                "only if it says MU3356, rerun with --confirm-mu3356 (GUI: 「确认是 MU3356」)."
-            )
-        print(
-            "[WARN] 没能从原厂后台读到设备型号，按你的确认（机身标签为 MU3356）继续。"
-            "如果这台设备其实是 MU3353 / MU5353（焕新版），请立即拔掉：进入刷机模式会直接变砖。",
-            file=sys.stderr,
-            flush=True,
+    if (model == "MU3356" and via_usb) or checked_before:
+        return model
+    # A powered-off refresh unit plugged in while spd_dump waits is exactly how they brick, so an unknown model is
+    # never assumed to be safe. Whatever answers elsewhere on the network (a ZTE home router at 192.168.0.1, another
+    # F50 Pro on Wi-Fi) says nothing about the device on the cable.
+    if os.environ.get(CONFIRMED_MODEL_ENV, "").strip().upper() != "MU3356":
+        seen = f"model_name={shown!r} answered, but not provably from the device on this USB cable" if model else "the stock WebUI did not report it"
+        raise UnsupportedDeviceModel(
+            f"Refusing to start spd_dump: the device model is unverified ({seen}). "
+            "MU3353 / MU5353 (焕新版) brick as soon as they enter download mode. Read the model on the label; "
+            "only if it says MU3356, rerun with --confirm-mu3356 (GUI: 「确认是 MU3356」)."
         )
-    return model
+    print(
+        "[WARN] 没能通过 USB 从原厂后台读到设备型号，按你的确认（机身标签为 MU3356）继续。"
+        "如果这台设备其实是 MU3353 / MU5353（焕新版），请立即拔掉：进入刷机模式会直接变砖。",
+        file=sys.stderr,
+        flush=True,
+    )
+    return model if model == "MU3356" else ""
 
 
 def _describe_reboot_attempt(reboot_info: dict[str, Any] | None, *, webui_host: str) -> str:
@@ -1896,8 +1924,12 @@ class SpdSession:
         log_mode: str = "w",
         popen_factory: Callable[..., Any] | None = None,
         webui_host: str = "auto",
+        model_checked_before: bool = False,
     ):
-        refuse_unsupported_model_before_spd_dump(webui_host)
+        if model_checked_before:
+            refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
+        else:
+            refuse_unsupported_model_before_spd_dump(webui_host)
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_cwd = cwd or self.work_dir
@@ -2320,6 +2352,7 @@ def open_sprd4_session(
             log_path=log_path,
             log_mode="w" if attempt == 1 else "a",
             webui_host=webui_host,
+            model_checked_before=attempt > 1,
         )
         try:
             rb = cand.wait_for_handshake(
@@ -2481,6 +2514,8 @@ def run_brom_backup(
     rc = -1
     reboot_info: dict[str, Any] | None = None
     for attempt in range(1, 5):
+        if attempt > 1:
+            refuse_unsupported_model_before_spd_dump(webui_host, checked_before=True)
         proc = subprocess.Popen(
             cmd,
             cwd=output_dir,

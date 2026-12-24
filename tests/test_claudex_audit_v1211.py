@@ -347,10 +347,15 @@ def test_gui_atomic_multi_lock_clear(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         assert (sess / "build" / "flash-run" / "active_write_intent.json").is_file()
         assert (sess / "build" / "rollback-run" / "active_write_intent.json").is_file()
 
+        # codex review P1-3: a plain confirmation never deletes the locks; it opens the read-only check instead.
+        locks = [sess / "build" / sub / "active_write_intent.json" for sub in ("flash-run", "rollback-run")]
         monkeypatch.setattr(tk_mb, "askyesno", lambda title, msg, **kw: True)
-        assert app._check_reconcile_write_intent(sess) is True
-        assert not (sess / "build" / "flash-run" / "active_write_intent.json").exists()
-        assert not (sess / "build" / "rollback-run" / "active_write_intent.json").exists()
+        app.fault_scenario_var.set("usb_net")
+        assert app._check_reconcile_write_intent(sess) is False
+        assert app.fault_scenario_var.get() == "interrupted_lock" and all(p.is_file() for p in locks)
+        # Repairs may go ahead after a confirmation, but leave the locks for that check as well.
+        assert app._check_reconcile_write_intent(sess, repair=True) is True
+        assert all(p.is_file() for p in locks)
         ran["ok"] = True
 
     assert fa.launch_gui(smoke_test=True, _test_hook=hook) == 0

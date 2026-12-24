@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from common import (
+    ANDROID_STAGE_STATE,
     ASSETS_DIR,
     DEFAULT_TOOLS_DIR,
     PROFILE_ALLOWED_OPENWRT_STAGE_OPS,
@@ -687,6 +688,21 @@ def apply_slot_a_from_openwrt(
             credentials_file=credentials_file,
         )
 
+        def record_stage(status: str, done: list[str], pending: list[str]) -> None:
+            """Let `reconcile-state` see a write that stopped here: flash_state.json only covers the OpenWrt slot."""
+            state_dir = Path(str(plan.get("out_dir") or bdir.parent)) / "flash-run"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            write_json(
+                state_dir / ANDROID_STAGE_STATE,
+                {
+                    "status": status,
+                    "failed_stage": "android_stage_write" if pending else None,
+                    "device_mutated": True,
+                    "completed_partitions": done,
+                    "pending_partitions": pending,
+                },
+            )
+
         results: dict[str, Any] = {}
         to_write: list[tuple[str, dict[str, Any], bytes]] = []
         dirty_parts: list[tuple[str, str, int, str, str]] = []
@@ -771,9 +787,10 @@ def apply_slot_a_from_openwrt(
                 staged_remote.append((part, spec, remote_img))
 
             # Phase 3: write & readback-verify only after every precheck, snapshot, and upload succeeded.
-            for part, spec, remote_img in staged_remote:
+            for idx, (part, spec, remote_img) in enumerate(staged_remote):
                 dev = f"/dev/block/by-name/{part}"
                 part_sz = int(spec["size_bytes"])
+                record_stage("ANDROID_STAGE_WRITING", [p for p, _, _ in staged_remote[:idx]], [p for p, _, _ in staged_remote[idx:]])
                 ssh_run(ssh, f"dd if={remote_img} of={dev} bs=65536 conv=fsync && sync", timeout=90)
                 _, rb_sha, _ = ssh_run(ssh, f"head -c {part_sz} {dev} | sha256sum | cut -d' ' -f1")
                 rb_sha = rb_sha.strip().lower()
@@ -784,6 +801,8 @@ def apply_slot_a_from_openwrt(
                     part_res["dirty_target_overwritten"] = True
                     part_res["pre_overwrite_snapshot"] = dirty_snapshots[part]
                 results[part] = part_res
+            if staged_remote:
+                record_stage("ANDROID_STAGE_VERIFIED", [p for p, _, _ in staged_remote], [])
         finally:
             if remote_tmp_cleanup:
                 rm_targets = " ".join(remote_tmp_cleanup)

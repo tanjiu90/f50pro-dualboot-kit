@@ -774,3 +774,49 @@ def test_kit_cli_rescue_slot_and_reconcile_state(tmp_path: Path, capsys: pytest.
     assert kit.main(["reconcile-state", "--session-dir", str(sd), "--clear-locks", "--expected-report-sha256", rep["report_sha256"]]) == 0
     assert json.loads(capsys.readouterr().out)["locks_cleared"] is True
     assert kit.main(["reconcile-state", "--session-dir", str(tmp_path / "clean"), "--clear-locks"]) == 0
+
+
+def test_preview_of_one_unit_never_authorises_a_write_on_another(tmp_path: Path) -> None:
+    """codex review P1: two units with the same slot layout used to be interchangeable between preview and execution."""
+    dev_a, dev_b = _factory_device(), _factory_device()
+    for dev in (dev_a, dev_b):
+        dev.table.update(ztecfg=MIB, persist=MIB)
+    dev_a.images.update(ztecfg=b"UNIT-A" * 100, persist=b"PERSIST-A" * 100)
+    dev_b.images.update(ztecfg=b"UNIT-B" * 100, persist=b"PERSIST-A" * 100)
+    work = tmp_path / "build"
+    prev, _ = _preview(dev_a, work)
+    assert set(prev["unit_identity"]) == {"ztecfg", "persist"} and "UNIT-A" not in json.dumps(prev)
+    with pytest.raises(RuntimeError, match="NOT the previewed device"):
+        _execute(dev_b, work, prev, target="a")
+    assert dev_b.writes == []
+    rep = json.loads((work / "rescue-run" / "rescue_failure_report.json").read_text(encoding="utf-8"))
+    assert rep["failed_stage"] == "verify_identity" and rep["device_mutated"] is False
+    res, _ = _execute(dev_a, work, prev, target="a")
+    assert res["status"] == "RESCUE_SLOT_VERIFIED"
+
+
+@pytest.mark.parametrize("with_lock", [True, False])
+def test_reconcile_sees_an_interrupted_android_stage(tmp_path: Path, with_lock: bool) -> None:
+    """codex review P1: flash_state.json says verified while the later Android-slot write was cut off."""
+    run = tmp_path / "build" / "flash-run"
+    write_json(run / "flash_state.json", {"status": "FLASH_AND_READBACK_VERIFIED", "device_mutated": True, "reset_sent": True})
+    if with_lock:
+        write_json(run / "active_write_intent.json", {"state": "failed_reconcile_required", "started_epoch": time.time() - 60})
+    stage = {"status": "ANDROID_STAGE_WRITING", "completed_partitions": ["trustos_a"], "pending_partitions": ["init_boot_a"]}
+    write_json(run / "android_stage_state.json", stage)
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["status"] == "partial_write_detected"
+    assert rep["runs"][0]["pending_partitions"] == ["init_boot_a"] and "安卓槽" in rep["summary_zh"]
+
+    done = rt.reconcile_workspace_state(
+        tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"], acknowledge_partial_write=True
+    )
+    assert "flash-run/android_stage_state.json" in done["acknowledged_failure_reports"]
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
+
+    # A finished stage, or a record left by an attempt before the current flash, is not a partial write.
+    write_json(run / "android_stage_state.json", {**stage, "status": "ANDROID_STAGE_VERIFIED"})
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
+    write_json(run / "android_stage_state.json", stage)
+    os.utime(run / "android_stage_state.json", (1, 1))
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"

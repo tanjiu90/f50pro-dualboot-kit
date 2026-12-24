@@ -1141,6 +1141,7 @@ def parse_pnp_usb_devices(
     brom_devs: list[dict[str, Any]] = []
     stock_devs: list[dict[str, Any]] = []
     openwrt_devs: list[dict[str, Any]] = []
+    other_zte = False  # e.g. 19D2:1405, how a refresh unit (MU3353) enumerates
 
     for raw in devices:
         dev = _normalize_pnp_record(raw)
@@ -1151,6 +1152,8 @@ def parse_pnp_usb_devices(
             stock_devs.append(dev)
         elif "VID_1D6B&PID_0104" in pnp_u:
             openwrt_devs.append(dev)
+        elif "VID_19D2&" in pnp_u:
+            other_zte = True
 
     present_modes: list[str] = []
     if brom_devs:
@@ -1159,6 +1162,8 @@ def parse_pnp_usb_devices(
         present_modes.append("openwrt")
     if stock_devs:
         present_modes.append("stock_android")
+    if other_zte:
+        present_modes.append("zte_other")
 
     issues: list[dict[str, str]] = []
     if not query_ok:
@@ -1660,12 +1665,13 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "code": "MODEL_UNVERIFIED",
             "title": "没能确认设备型号，已停止操作，设备没有被改动",
             "cause": (
-                "启动刷机程序前没能从原厂后台读到型号（设备没开机、后台地址改过，或设备已在刷机模式）。"
+                "启动刷机程序前没能通过 USB 线从原厂后台读到型号（设备没开机、已在刷机模式，或电脑没有它的 USB 网卡）。"
+                "通过 Wi-Fi 或局域网读到的型号可能来自另一台设备，不能作为依据。"
                 "MU3353 / MU5353（焕新版）只要进入刷机模式就会变砖，所以型号不确定时不会继续。"
             ),
             "steps": [
                 "看机身标签上的型号。如果是 MU3353 或 MU5353，请立即拔掉，不要继续。",
-                "想让程序自己读到型号：设备要正常开机进安卓。苹果电脑（macOS）没有 RNDIS 驱动，只插 USB 线读不到，先让电脑连上设备的 Wi-Fi 再重试。原厂后台地址改过的，命令行版加 --webui-host <地址> 指定。",
+                "想让程序自己读到型号：设备要正常开机进安卓，并用 USB 线连接。原厂后台地址改过的，命令行版加 --webui-host <地址> 指定。苹果电脑（macOS）没有 RNDIS 驱动，读不到，只能看标签确认。",
                 "确认是 MU3356 后，点击「确认是 MU3356」，再重新点刚才的操作。命令行版请加 --confirm-mu3356 重新运行。",
             ],
             "fix_action": "confirm_mu3356",

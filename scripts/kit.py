@@ -948,7 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_spd.add_argument(
             "--confirm-mu3356",
             action="store_true",
-            help="The label says MU3356: allow spd_dump when the stock WebUI cannot report the model",
+            help="The label says MU3356: allow spd_dump when the model cannot be read over the USB cable",
         )
     return parser
 
@@ -1296,8 +1296,25 @@ def _print_failure_report(exc: Exception) -> None:
 _MODEL_STOP_CODES = ("MODEL_UNVERIFIED", "UNSUPPORTED_DEVICE_MODEL")
 
 
+def _is_model_stop(exc: BaseException | None) -> bool:
+    from brom_backup import UnsupportedDeviceModel
+
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, UnsupportedDeviceModel):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _print_model_stop(exc: BaseException) -> str:
-    """Explain a model-check stop in Chinese. Returns the diagnosis code, or "" for any other failure."""
+    """Explain a model-check stop in Chinese. Returns the diagnosis code, or "" for any other failure.
+
+    Decided by exception type: a plain `find port failed` may also mention a model, and its traceback must survive.
+    """
+    if not _is_model_stop(exc):
+        return ""
     try:
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))

@@ -61,6 +61,7 @@ from common import (
     opposite_slot,
     parse_avb_footer,
     parse_boot_control,
+    plan_identity_matches_backup,
     parse_newc_cpio,
     read_json,
     repack_boot_v4_with_avb,
@@ -1017,6 +1018,7 @@ class _SpdSession(SpdSession):
         log_path: Path | None = None,
         log_mode: str = "w",
         webui_host: str = "auto",
+        model_checked_before: bool = False,
     ):
         super().__init__(
             spd_dump,
@@ -1031,6 +1033,7 @@ class _SpdSession(SpdSession):
             log_mode=log_mode,
             popen_factory=subprocess.Popen,
             webui_host=webui_host,
+            model_checked_before=model_checked_before,
         )
 
 
@@ -2054,7 +2057,7 @@ def execute_rollback_a(
         if not expected_sums_sha:
             raise ValueError("Flash plan missing backup_sha256sums_sha256; cannot authorize controlled rollback.")
 
-        from brom_backup import verify_backup_dir
+        from brom_backup import _parse_sha256sums, verify_backup_dir
         from inspect_backup import inspect_backup_dir
 
         rb_held_hb = session_heartbeat(active_session)
@@ -2073,10 +2076,16 @@ def execute_rollback_a(
                 f"Rollback plan slot roles (android=_{android_slot}, openwrt=_{openwrt_slot}) mismatch verified backup "
                 f"(android=_{hw_rb['android_slot']}, openwrt=_{hw_rb['openwrt_slot']})"
             )
-        plan_uid = ((plan.get("device_identity") or plan.get("target_identity") or {}).get("unit_identity_sha256"))
+        plan_identity = plan.get("device_identity") or plan.get("target_identity") or {}
+        plan_uid = plan_identity.get("unit_identity_sha256")
         hw_uid = (hw_rb.get("device_identity") or {}).get("unit_identity_sha256")
+        live_plan = plan
         if plan_uid and hw_uid and plan_uid != hw_uid:
-            raise ValueError("Rollback plan device identity mismatches verified backup")
+            if not plan_identity_matches_backup(plan_identity, backup_dir):
+                raise ValueError("Rollback plan device identity mismatches verified backup")
+            # A plan made before v1.2.10 hashed ztecfg whole; its own device no longer matches that digest once
+            # Android has updated a runtime slot, so compare the device with the backup's identity as computed today.
+            live_plan = {**plan, "device_identity": hw_rb["device_identity"]}
         if execute and (not plan_uid or not hw_uid):
             raise ValueError("Refusing rollback execute without verified plan and backup device identities")
         target_suffix = f"_{android_slot}"
@@ -2095,11 +2104,7 @@ def execute_rollback_a(
                 raise ValueError(f"Backup missing verified {req_p!r}; refusing controlled rollback.")
         if sha256_file(sums_path) != expected_sums_sha:
             raise ValueError("Backup SHA256SUMS.txt digest changed after flash_plan.json was built")
-        verified_sums: dict[str, str] = {}
-        for s_line in sums_path.read_text(encoding="utf-8").splitlines():
-            s_parts = s_line.strip().split()
-            if len(s_parts) >= 2 and len(s_parts[0]) == 64:
-                verified_sums[s_parts[1]] = s_parts[0].lower()
+        verified_sums = _parse_sha256sums(sums_path)
 
         rollback_bin = (
             Path(plan["rollback_file"])
@@ -2199,7 +2204,7 @@ def execute_rollback_a(
             failed_stage = "precheck_identity"
             identity_check = _verify_live_target_identity(
                 sess,
-                plan,
+                live_plan,
                 confirm_weak_identity=confirm_weak_identity,
             )
 

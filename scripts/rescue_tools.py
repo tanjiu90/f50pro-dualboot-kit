@@ -31,14 +31,17 @@ from typing import Any
 
 from brom_backup import CORE_PARTITIONS, open_sprd4_session, trigger_zte_webui_reboot, unlink_retrying
 from common import (
+    ANDROID_STAGE_STATE,
     BOOT_MAGIC,
     DEFAULT_TOOLS_DIR,
+    IDENTITY_PARTITIONS,
     MISC_BC_OFFSET,
     VENDOR_BOOT_MAGIC,
     AuthContext,
     build_android_trial_bcab_with_openwrt_fallback,
     build_slot_bcab_block,
     has_link_or_reparse_in_ancestry,
+    hash_identity_partition_bytes,
     is_link_or_reparse,
     opposite_slot,
     parse_boot_control,
@@ -372,7 +375,29 @@ def _read_head(sess: Any, part: str, want: int, capacity: int) -> bytes:
     return bytes(data)
 
 
-def _classify_with_session(sess: Any, work_dir: Path) -> tuple[dict[str, Any], bytes]:
+def _read_unit_identity(sess: Any, table: dict[str, int], masks: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One-way digests of the per-unit partitions, so a preview made on one device cannot authorise another.
+
+    ``masks`` are the volatile ztecfg value slots found by the preview; the execution hashes with the same ones.
+    """
+    out: dict[str, Any] = {}
+    for part in IDENTITY_PARTITIONS:
+        size = int(table.get(part) or 0)
+        if size <= 0:
+            continue
+        raw = _read_head(sess, part, size, size)
+        if not any(raw):
+            continue
+        digest, mask = hash_identity_partition_bytes(
+            part, raw, volatile_mask=(masks or {}).get(part), auto_detect=masks is None
+        )
+        out[part] = {"size_bytes": size, "sha256": digest, **({"volatile_mask": mask} if mask is not None else {})}
+    return out
+
+
+def _classify_with_session(
+    sess: Any, work_dir: Path, *, identity_masks: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], bytes]:
     """Run the zero-write head inspection inside an already-open session. Returns (report, raw_misc_head)."""
     table = dict(sess.table("live_partition_list.xml"))
     missing_req = [p for p in RESCUE_REQUIRED_PARTITIONS if p not in table]
@@ -417,6 +442,7 @@ def _classify_with_session(sess: Any, work_dir: Path) -> tuple[dict[str, Any], b
         "partition_count": len(table),
         "f50pro_compatible": True,
         "head_bytes_read": sum(len(v) for v in heads.values()) + len(super_head),
+        "unit_identity": _read_unit_identity(sess, table, identity_masks),
         "misc": misc_info,
         "super_slots": super_slots,
         "fulldumpdb_ext4_valid": ext4_ok,
@@ -869,6 +895,7 @@ def _rescue_preview_phase(
         "partition_count": live["partition_count"],
         "f50pro_compatible": live["f50pro_compatible"],
         "head_bytes_read": live["head_bytes_read"],
+        "unit_identity": live["unit_identity"],
         "misc": misc_info,
         "misc_info": misc_info.get("bcab"),
         "super_slots": live["super_slots"],
@@ -952,7 +979,18 @@ def _rescue_execute_phase(
         failed_stage = "live_classify"
         snapshot: dict[str, Any] | None = None
         try:
-            live, before_misc = _classify_with_session(sess, run_dir)
+            prev_identity = preview.get("unit_identity")
+            if not isinstance(prev_identity, dict):
+                raise RuntimeError("Rescue preview has no unit identity; re-run the read-only preview with this version.")
+            masks = {part: rec.get("volatile_mask") for part, rec in prev_identity.items()}
+            live, before_misc = _classify_with_session(sess, run_dir, identity_masks=masks)
+
+            failed_stage = "verify_identity"
+            if _json_roundtrip(live["unit_identity"]) != prev_identity:
+                raise RuntimeError(
+                    "当前连接的不是刚才只读检测的那台设备，已拒绝写入 / Connected hardware is NOT the previewed device; "
+                    "re-run the read-only preview on this unit."
+                )
 
             failed_stage = "verify_target"
             live_slot = live["slots"][target_slot]
@@ -1192,6 +1230,25 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
     state, state_sha, state_mtime = _read_json_record(run_dir / state_name)
     fail, fail_sha, fail_mtime = _read_json_record(run_dir / fail_name)
     rec["files"] = {"active_write_intent.json": intent_sha, state_name: state_sha, fail_name: fail_sha}
+    # The Android-slot stage starts after flash_state.json was last written; an older record is from a past attempt.
+    stage2, stage2_sha, stage2_mtime = _read_json_record(run_dir / ANDROID_STAGE_STATE)
+    if stage2 is not None:
+        rec["files"][ANDROID_STAGE_STATE] = stage2_sha
+    stage2_interrupted = bool(
+        stage2 is not None
+        and stage2.get("status") != "ANDROID_STAGE_VERIFIED"
+        and stage2_mtime is not None
+        and (state_mtime is None or stage2_mtime >= state_mtime)
+    )
+
+    def _android_stage_partial() -> dict[str, Any]:
+        _fill(stage2 or {}, "android_stage")
+        rec["assessment"] = "partial_write_detected"
+        rec["detail_zh"] = (
+            f"{run_name} 的 OpenWrt 槽已写完，但随后写入安卓槽时中断，安卓槽可能只写了一部分。"
+            "OpenWrt 仍可启动，请先不要切换到安卓。命令行版重新运行 provision-android 并加 --allow-dirty-target 可以补写（写入前会先保存快照）；图形版请点「反馈问题」。"
+        )
+        return rec
 
     def _fill(evidence: dict[str, Any], source: str) -> None:
         rec["evidence_source"] = source
@@ -1239,6 +1296,8 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
             )
             return rec
         _fill(evidence, source)
+        if stage2_interrupted:
+            return _android_stage_partial()
         if evidence.get("status") in success_statuses:
             rec["assessment"] = "safe_to_clear"
             rec["detail_zh"] = f"{run_name} 上次会话已完成写入与读回校验（{evidence.get('status')}），残留的是过期锁。"
@@ -1253,6 +1312,8 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
             )
         return rec
 
+    if stage2_interrupted:
+        return _android_stage_partial()
     # No lock: only an unresolved mutated failure (not superseded by a later verified success) needs attention.
     if fail is not None and not fail.get("_unreadable"):
         superseded = bool(
@@ -1382,10 +1443,11 @@ def reconcile_workspace_state(
                     result["cleared_locks"].append(f"{r['run']}/active_write_intent.json")
             if r["assessment"] == "partial_write_detected":
                 fail_name = next(spec[3] for spec in _RUN_SPECS if spec[0] == r["run"])
-                fail_p = run_dir / fail_name
-                if fail_p.is_file() and not is_link_or_reparse(fail_p):
-                    fail_p.replace(run_dir / f"{fail_p.stem}.acknowledged.{stamp}.json")
-                    result["acknowledged_failure_reports"].append(f"{r['run']}/{fail_name}")
+                for name in (fail_name, *([ANDROID_STAGE_STATE] if r["evidence_source"] == "android_stage" else [])):
+                    fail_p = run_dir / name
+                    if fail_p.is_file() and not is_link_or_reparse(fail_p):
+                        fail_p.replace(run_dir / f"{fail_p.stem}.acknowledged.{stamp}.json")
+                        result["acknowledged_failure_reports"].append(f"{r['run']}/{name}")
     finally:
         for lk in reversed(ws_locks):
             lk.release()
