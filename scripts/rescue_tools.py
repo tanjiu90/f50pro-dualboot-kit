@@ -33,6 +33,7 @@ from typing import Any
 
 from brom_backup import CORE_PARTITIONS, open_sprd4_session, trigger_zte_webui_reboot, unlink_retrying
 from common import (
+    ANDROID_SLOT_WRITTEN,
     ANDROID_STAGE_STATE,
     BOOT_MAGIC,
     DEFAULT_TOOLS_DIR,
@@ -971,7 +972,7 @@ def _rescue_execute_phase(
     earlier_write = write_left_unresolved(run_dir / "rescue_state.json")
     write_json(
         run_dir / "rescue_state.json",
-        {"status": "RESCUE_STARTED", "device_mutated": earlier_write, "target_slot": target_slot},
+        {"status": "RESCUE_STARTED", "device_mutated": earlier_write, "write_recorded_first": True, "target_slot": target_slot},
     )
     stage_dir = _make_private_stage_dir(run_dir, prefix=".rescuestage-")
     sess: Any = None
@@ -1245,6 +1246,7 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         "pending_partitions": [],
         "assessment": "clean",
         "android_stage_interrupted": False,
+        "boot_flag_interrupted": False,
         "detail_zh": "",
         "files": {},
     }
@@ -1262,14 +1264,18 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
     stage2, stage2_sha, _ = _read_json_record(run_dir / ANDROID_STAGE_STATE)
     if stage2 is not None:
         rec["files"][ANDROID_STAGE_STATE] = stage2_sha
-    stage2_interrupted = stage2 is not None and stage2.get("status") != "ANDROID_STAGE_VERIFIED"
-    rec["android_stage_interrupted"] = stage2_interrupted
+    slot_interrupted = stage2 is not None and stage2.get("status") not in ANDROID_SLOT_WRITTEN
+    flag_interrupted = stage2 is not None and stage2.get("status") == "ANDROID_BOOT_FLAG_WRITING"
+    stage2_interrupted = slot_interrupted or flag_interrupted
+    rec["android_stage_interrupted"], rec["boot_flag_interrupted"] = slot_interrupted, flag_interrupted
 
     def _android_stage_partial() -> dict[str, Any]:
-        _fill(stage2 or {}, "android_stage")
+        _fill(stage2 or {}, "boot_flag" if flag_interrupted else "android_stage")
         rec["assessment"] = "partial_write_detected"
         rec["detail_zh"] = (
-            f"{run_name} 写入安卓槽时中断，安卓槽可能只写了一部分，现在切换到安卓会无法开机。"
+            f"{run_name} 写入启动标记（misc 分区里的 32 字节）时中断，两个系统本身都已写完，但设备可能不能正常开机。"
+            if flag_interrupted
+            else f"{run_name} 写入安卓槽时中断，安卓槽可能只写了一部分，现在切换到安卓会无法开机。"
         )
         return rec
 
@@ -1324,7 +1330,12 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
         if evidence.get("status") in success_statuses:
             rec["assessment"] = "safe_to_clear"
             rec["detail_zh"] = f"{run_name} 上次会话已完成写入与读回校验（{evidence.get('status')}），残留的是过期锁。"
-        elif evidence.get("device_mutated") is False:
+        elif evidence.get("device_mutated") is False and not (
+            # Up to v1.4.0 this record stayed "not written" while the write was under way.
+            str(evidence.get("status")).endswith("_STARTED")
+            and evidence.get("write_recorded_first") is not True
+            and intent.get("state") == "in_progress"
+        ):
             rec["assessment"] = "safe_to_clear"
             rec["detail_zh"] = f"{run_name} 上次会话在写入前中止（device_mutated=false，0 字节写入），设备未被修改。"
         else:
@@ -1354,7 +1365,12 @@ def _assess_run(build_dir: Path, spec: tuple[str, str, str, str, frozenset[str]]
             return rec
     if stage2_interrupted:
         return _android_stage_partial()
-    if state is not None and not state.get("_unreadable"):
+    finished = state is not None and state.get("status") in success_statuses
+    if (state or {}).get("_unreadable") or ((fail or {}).get("_unreadable") and not finished):
+        rec["assessment"] = "partial_write_detected"
+        rec["detail_zh"] = f"{run_name} 的写入记录文件已损坏，无法证明设备没有被部分写入。"
+        return rec
+    if state is not None:
         _fill(state, "state")
         if state.get("device_mutated") is True and state.get("status") not in success_statuses:
             rec["assessment"] = "partial_write_detected"
@@ -1497,7 +1513,7 @@ def _reconcile(
                 fail_name,
                 # Left in place it would be reported again, or carried over into the next rollback or rescue record.
                 *([state_name] if write_left_unresolved(run_dir / state_name) else []),
-                *([ANDROID_STAGE_STATE] if r["android_stage_interrupted"] else []),
+                *([ANDROID_STAGE_STATE] if r["android_stage_interrupted"] or r["boot_flag_interrupted"] else []),
             ):
                 fail_p = run_dir / name
                 if fail_p.is_file() and not is_link_or_reparse(fail_p):

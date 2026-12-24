@@ -276,6 +276,17 @@ def _format_reconcile_summary(report: dict[str, Any] | None) -> str:
     return f"{verdict}：{report.get('summary_zh') or ''}\n建议：{report.get('recommended_action') or ''}\n核查摘要：{sha[:16]}..."
 
 
+def _unfinished_write(path: Path) -> bool:
+    """The worker's record says that a write was sent and never completed. A damaged record counts as one."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        return state.get("device_mutated") is True and not str(state.get("status")).endswith(("_VERIFIED", "_UNCONFIRMED"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def _settle_failed_write_intent(
     intent_path: Path, state_path: Path, record: dict[str, Any], *, previous: bytes | None
 ) -> bool:
@@ -286,18 +297,19 @@ def _settle_failed_write_intent(
     repair it, so it goes back. Returns True when no lock is left.
     """
 
-    def wrote(path: Path, *, any_age: bool = False) -> bool:
+    def finished_now() -> bool:
+        """This attempt got as far as a verified write and failed after it."""
         try:
-            if not any_age and path.stat().st_mtime < float(record["started_epoch"]) - 0.5:
+            if state_path.stat().st_mtime < float(record["started_epoch"]) - 2.5:  # FAT32 rounds times down to 2 s
                 return False
-            state = json.loads(path.read_text(encoding="utf-8"))
-            return state.get("device_mutated") is not False and not (any_age and state.get("status") == "ANDROID_STAGE_VERIFIED")
+            return json.loads(state_path.read_text(encoding="utf-8")).get("device_mutated") is not False
         except FileNotFoundError:
             return False
-        except (OSError, ValueError, AttributeError):
-            return True
 
-    wrote_nothing = not wrote(state_path) and not wrote(intent_path.with_name("android_stage_state.json"), any_age=True)
+    # An unfinished write counts whatever its age: clocks get set back, and it is unresolved either way.
+    wrote_nothing = not (
+        _unfinished_write(state_path) or _unfinished_write(intent_path.with_name("android_stage_state.json")) or finished_now()
+    )
     if wrote_nothing and previous is None:
         intent_path.unlink(missing_ok=True)
         return True
@@ -2515,11 +2527,6 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             else:
                 self._action_export_diag()
 
-        @staticmethod
-        def _only_our_openwrt(usb_state: dict[str, Any]) -> bool:
-            """Only MU3356 runs this kit's OpenWrt (1D6B:0104); a refresh unit enumerates as 19D2:1405."""
-            return list(usb_state.get("present_modes") or []) == ["openwrt"]
-
         def _ask_label_is_mu3356(self) -> bool:
             return bool(messagebox.askyesno(
                 "确认设备型号",
@@ -2540,7 +2547,10 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
 
         def _take_model_confirmation(self) -> bool | None:
             """Ask for the label of the device plugged in now. None means the user said it is not an MU3356."""
-            if self._mu3356_ask_each_time and not self._only_our_openwrt(self.last_usb_state):
+            # OpenWrt cannot report the model, so do not let the operation fail first. Its USB id proves nothing either:
+            # other Linux gadgets use 1D6B:0104 too.
+            only_openwrt = list(self.last_usb_state.get("present_modes") or []) == ["openwrt"]
+            if self._mu3356_ask_each_time or only_openwrt:
                 return True if self._ask_label_is_mu3356() else None
             return False
 
@@ -2915,9 +2925,6 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 result: Any = None
                 redact_paths = [p for p in (self.workspace_dir, cfg["session_dir"], cfg["tools_dir"], cfg["cache_dir"]) if p is not None]
                 try:
-                    if uses_spd_dump and not confirmed:
-                        # Look at the USB now: the radar's last picture may be of a device unplugged since.
-                        self._op_model_confirmed = self._only_our_openwrt(detect_usb_device_state(probe_network=False))
                     result = fn(cfg)
                     succeeded = True
                 except _DiagnosedTaskError as dexc:
@@ -3787,8 +3794,13 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 return False
             return True
 
+        def _refuse_while_busy(self) -> bool:
+            if self.busy:
+                messagebox.showwarning("任务进行中", "当前已有任务在执行，请等待完成。")
+            return self.busy
+
         def _action_backup_only(self) -> None:
-            if not self._validate_common_form():
+            if self._refuse_while_busy() or not self._validate_common_form():
                 return
             session_dir = Path(self.session_dir_var.get())
             backup_dir = session_dir / "backup"
@@ -3961,8 +3973,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             ``repair`` operations (rollback, slot rescue) are how an unfinished write gets fixed: they may
             continue after a confirmation, and the locks stay until the fault center has checked them.
             """
-            if self.busy:
-                messagebox.showwarning("任务进行中", "当前已有任务在执行，请等待完成。")
+            if self._refuse_while_busy():
                 return False
             pending: list[tuple[Path, str, dict[str, Any]]] = []
             for sub in ("flash-run", "rollback-run", "rescue-run"):
@@ -3974,12 +3985,26 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 except Exception:
                     rec = {"state": "unknown"}
                 pending.append((ip, sub, rec))
-            if not pending:
+            # The command line leaves no lock, only its record.
+            records = [
+                f"{sub}/{name}"
+                for sub, name in (
+                    ("flash-run", "flash_state.json"),
+                    ("flash-run", "android_stage_state.json"),
+                    ("rollback-run", "rollback_state.json"),
+                    ("rescue-run", "rescue_state.json"),
+                )
+                if _unfinished_write(session_dir / "build" / sub / name)
+            ]
+            if not pending and not records:
                 return True
-            items_txt = "\n".join(
-                f"• {sub}/active_write_intent.json（操作：{rec.get('operation', sub)} · 状态：{rec.get('state', 'unknown')} · 会话：{rec.get('attempt_id', '')}）"
-                for _, sub, rec in pending
-            )
+            items_txt = "\n".join([
+                *(
+                    f"• {sub}/active_write_intent.json（操作：{rec.get('operation', sub)} · 状态：{rec.get('state', 'unknown')} · 会话：{rec.get('attempt_id', '')}）"
+                    for _, sub, rec in pending
+                ),
+                *(f"• {name}（写入没有完成的记录）" for name in records),
+            ])
             msg = (
                 "检测到上一次写入没有正常结束：\n\n"
                 f"{items_txt}\n\n"
@@ -4490,7 +4515,7 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
             if not self._trusted_runtime_available:
                 messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止执行槽位检测。")
                 return
-            if not self._validate_device_and_runtime():
+            if self._refuse_while_busy() or not self._validate_device_and_runtime():
                 return
             self._apply_rescue_preview(None)
 
@@ -4702,6 +4727,8 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
         def _action_reconcile_check(self) -> None:
             if not self._trusted_runtime_available:
                 messagebox.showerror("受限只读模式", f"受保护运行目录 ACL 校验未通过（{self._trusted_runtime_error}），已禁止运行核查工作进程。")
+                return
+            if self._refuse_while_busy():
                 return
             self._apply_reconcile_preview(None)
 

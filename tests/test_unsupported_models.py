@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import plistlib
 import sys
 import time
@@ -135,6 +136,11 @@ def test_a_second_device_without_a_network_adapter_is_noticed_too(monkeypatch: p
     for unknown in (None, []):
         monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda d=unknown: d)
         assert real_guard() == "MU3356", "a system that cannot list USB devices is not locked out"
+    # Plugged in while the model of the first one was being read.
+    lists = iter([[(0x19D2, 0x0246)], [(0x19D2, 0x0246), (0x19D2, 0x1405)]])
+    monkeypatch.setattr(bb, "spd_candidate_usb_devices", lambda: next(lists))
+    with pytest.raises(bb.UnsupportedDeviceModel, match="more than one device"):
+        real_guard()
 
 
 def test_a_relaunch_inside_the_download_window_does_not_wait_for_a_webui(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,6 +200,10 @@ def test_usb_device_list_has_devices_not_interfaces(monkeypatch: pytest.MonkeyPa
     hub = {"idVendor": 0x05E3, "idProduct": 1, "locationID": 1, "IORegistryEntryChildren": [zte]}
     assert bb._ioreg_usb_devices(plistlib.dumps([hub, zte])) == [(0x05E3, 1), stock]
     assert bb._ioreg_usb_devices(plistlib.dumps([hub, {**zte, "locationID": 8}])) == [(0x05E3, 1), stock, stock]
+    # agy review P1-1: one MU3356 counted once per interface locked every Mac out.
+    interfaces = [{"idVendor": 0x19D2, "idProduct": 0x0246, "bInterfaceNumber": n} for n in range(4)]
+    composite = {**zte, "IORegistryEntryChildren": [{"IORegistryEntryName": "driver", "IORegistryEntryChildren": interfaces}]}
+    assert bb._ioreg_usb_devices(plistlib.dumps([composite, {**hub, "IORegistryEntryChildren": [composite]}])) == [stock, (0x05E3, 1)]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows device list")
@@ -397,7 +407,7 @@ def _run_gui_task(app, fn, **kw) -> None:
     app._set_busy(False, "")
 
 
-def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_gui_passes_confirmation_only_after_the_user_read_the_label(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from test_gui_flasher import _run_gui_hook
 
     def hook(app) -> None:
@@ -407,8 +417,6 @@ def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPat
 
         app._refresh_env_cards_async = lambda *_a, **_k: None  # would inspect the drivers of the PC running the tests
         monkeypatch.setattr(fa.threading, "Thread", _Inline)
-        live: dict = {"present_modes": []}
-        monkeypatch.setattr(fa, "detect_usb_device_state", lambda **_k: live)
         asked: list[str] = []
         answers = {"yes": True}
         monkeypatch.setattr(messagebox, "askyesno", lambda _t, msg, **_k: asked.append(msg) or answers["yes"])
@@ -418,23 +426,17 @@ def test_gui_passes_confirmation_only_when_certain(monkeypatch: pytest.MonkeyPat
         def run(**kw) -> None:
             _run_gui_task(app, lambda c: seen.append(app._worker_env_from_cfg(c).get("F50PRO_CONFIRMED_MODEL")), **kw)
 
-        # Our OpenWrt alone on the USB is an MU3356, but only as plugged in now: the radar's picture may be old.
+        # Stock Android reports its model, so nothing is asked and the worker checks it.
+        app.last_usb_state = {"present_modes": ["stock_android"]}
+        run(uses_spd_dump=True)
+        assert seen == [None] and asked == []
+        # agy review P1-4: 1D6B:0104 is any Linux gadget, so our OpenWrt is asked about as well, before it can fail.
         app.last_usb_state = {"present_modes": ["openwrt"]}
         run(uses_spd_dump=True)
-        assert seen == [None]
-        live["present_modes"] = ["openwrt"]
-        run(uses_spd_dump=True)
-        assert seen[-1] == "MU3356" and asked == []
+        assert seen[-1] == "MU3356" and len(asked) == 1 and "MU3353" in asked[-1]
         run()
-        assert seen[-1] is None, "an offline task gets no confirmation"
-        # A refresh unit (19D2:1405) next to our OpenWrt must not be vouched for by it.
-        both = parse_pnp_usb_devices([
-            {"PNPDeviceID": r"USB\VID_1D6B&PID_0104\1", "Name": "OpenWrt"},
-            {"PNPDeviceID": r"USB\VID_19D2&PID_1405\2", "Name": "ZTE"},
-        ])
-        live["present_modes"] = both["present_modes"]
-        run(uses_spd_dump=True)
-        assert seen[-1] is None
+        assert seen[-1] is None and len(asked) == 1, "an offline task gets no confirmation"
+        asked.clear()
 
         # The model could not be read: from now on every operation asks about the device plugged in at that moment.
         app.last_usb_state = {"present_modes": []}
@@ -475,7 +477,6 @@ def test_gui_keeps_the_write_lock_unless_nothing_was_written(
 
         app._refresh_env_cards_async = lambda *_a, **_k: None
         monkeypatch.setattr(fa.threading, "Thread", _Inline)
-        monkeypatch.setattr(fa, "detect_usb_device_state", lambda **_k: {"present_modes": []})
         monkeypatch.setattr(messagebox, "askyesno", lambda *_a, **_k: True)
         state: dict = {}
 
@@ -513,11 +514,79 @@ def test_gui_keeps_the_write_lock_unless_nothing_was_written(
         state.update(status="ROLLBACK_STARTED", device_mutated=False)
         rollback()
         assert nothing_written()
-        (run_dir / "android_stage_state.json").write_text('{"status": "ANDROID_STAGE_WRITING", "device_mutated": true}', encoding="utf-8")
-        rollback()
-        assert kept(), "a half-written Android slot next to it is not forgotten either"
 
     _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_an_unfinished_write_keeps_the_lock_whatever_its_file_time(tmp_path: Path) -> None:
+    """agy review P1-3: FAT32 rounds file times down to 2 s, which made a record written just now look like an old one."""
+    from gui.flasher_app import _settle_failed_write_intent
+
+    run = tmp_path / "flash-run"
+    run.mkdir()
+    lock, state, stage = run / "active_write_intent.json", run / "flash_state.json", run / "android_stage_state.json"
+    started = time.time()
+
+    def released(status: str, mutated: bool, age: float) -> bool:
+        lock.write_text("{}", encoding="utf-8")
+        state.write_text(json.dumps({"status": status, "device_mutated": mutated}), encoding="utf-8")
+        os.utime(state, (started - age, started - age))
+        done = _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+        assert done is not lock.exists()
+        return done
+
+    assert not released("FLASH_WRITING", True, 1.9) and not released("FLASH_WRITING", True, 3600)
+    assert not released("FLASH_AND_READBACK_VERIFIED", True, 1.9), "written by this attempt, which failed later"
+    assert released("FLASH_AND_READBACK_VERIFIED", True, 3600)
+    assert released("FLASH_FAILED", False, 0)
+    for status in ("ANDROID_STAGE_WRITING", "ANDROID_BOOT_FLAG_WRITING"):
+        stage.write_text(json.dumps({"status": status, "device_mutated": True}), encoding="utf-8")
+        assert not released("FLASH_AND_READBACK_VERIFIED", True, 3600)
+    stage.write_text(json.dumps({"status": "ANDROID_STAGE_VERIFIED", "device_mutated": True}), encoding="utf-8")
+    assert released("FLASH_FAILED", False, 0)
+    state.write_text('{"status": "FLASH_WR', encoding="utf-8")
+    assert not _settle_failed_write_intent(lock, state, {"started_epoch": started}, previous=None)
+
+
+def test_gui_does_not_flash_over_a_write_the_command_line_left_unfinished(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """agy review P2-1: the command line leaves a record but no lock."""
+    from test_gui_flasher import _run_gui_hook
+
+    record = tmp_path / "s" / "build" / "flash-run" / "flash_state.json"
+    record.parent.mkdir(parents=True)
+
+    def hook(app) -> None:
+        from tkinter import messagebox
+
+        asked: list[str] = []
+        monkeypatch.setattr(messagebox, "askyesno", lambda _t, msg, **_k: asked.append(msg) or False)
+        record.write_text('{"status": "FLASH_FAILED", "device_mutated": false}', encoding="utf-8")
+        assert app._check_reconcile_write_intent(tmp_path / "s") and asked == []
+        record.write_text('{"status": "FLASH_WRITING", "device_mutated": true}', encoding="utf-8")
+        assert not app._check_reconcile_write_intent(tmp_path / "s")
+        assert "flash-run/flash_state.json" in asked[-1]
+        # A task is running: these must not first clear what is on screen or change the session directory.
+        warned: list[str] = []
+        monkeypatch.setattr(messagebox, "showwarning", lambda title, *_a, **_k: warned.append(title))
+        app._trusted_runtime_available = True
+        app._reconcile_preview = app._rescue_preview = {"kept": True}
+        app.busy = True
+        for action in (app._action_backup_only, app._action_rescue_probe, app._action_reconcile_check):
+            action()
+        app.busy = False
+        assert warned == ["任务进行中"] * 3 and app._reconcile_preview == app._rescue_preview == {"kept": True}
+
+    _run_gui_hook(monkeypatch, tmp_path, hook)
+
+
+def test_radar_names_a_refresh_unit_instead_of_seeing_nothing() -> None:
+    """agy review P2-4: 19D2:1405 was shown as "no device", so its owner kept replugging it."""
+    unit = [{"PNPDeviceID": r"USB\VID_19D2&PID_1405\2", "Name": "ZTE"}]
+    known = parse_pnp_usb_devices(unit, webui_info={"model_name": "MU3353", "webui_host": "http://192.168.0.1"})
+    assert [i["code"] for i in known["issues"]] == ["WRONG_DEVICE_MODEL"]
+    unknown = parse_pnp_usb_devices(unit)
+    assert [i["code"] for i in unknown["issues"]] == ["OTHER_ZTE_DEVICE"] and "标签" in unknown["label"]
+    assert [i["code"] for i in parse_pnp_usb_devices([])["issues"]] == ["DEVICE_DISCONNECTED"]
 
 
 def test_radar_does_not_blame_the_device_for_a_router_that_answers(monkeypatch: pytest.MonkeyPatch) -> None:

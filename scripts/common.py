@@ -85,6 +85,8 @@ FORBIDDEN_PARTITIONS = frozenset({
 
 # Profile 3 writes the Android slot from the running OpenWrt, after flash_state.json already says "verified".
 ANDROID_STAGE_STATE = "android_stage_state.json"
+# Statuses in that record with which the Android slot itself is complete; the second one was cut off at misc+2048.
+ANDROID_SLOT_WRITTEN = ("ANDROID_STAGE_VERIFIED", "ANDROID_BOOT_FLAG_WRITING")
 
 BSP_SYNC_BASE_PARTITIONS: tuple[str, ...] = (
     "uboot",
@@ -545,7 +547,10 @@ def plan_identity_matches_backup(identity: dict[str, Any], backup_dir: Path) -> 
         # Only ztecfg has value slots that change at runtime.
         if not isinstance(spec, dict) or (part != "ztecfg" and spec.get("volatile_mask")):
             return False
-        digest, _ = hash_identity_partition_bytes(part, raw, volatile_mask=spec.get("volatile_mask"))
+        try:
+            digest, _ = hash_identity_partition_bytes(part, raw, volatile_mask=spec.get("volatile_mask"))
+        except ValueError:  # malformed mask
+            return False
         records[part] = {"size_bytes": len(raw), "sha256": digest}
         if digest != spec.get("sha256"):
             return False
@@ -912,25 +917,28 @@ def read_json(path: Path) -> Any:
 
 def refuse_interrupted_android_stage(out_dir: Path) -> None:
     """Switching to an Android slot that was only partly written leaves a device that cannot boot."""
-    try:
-        record = read_json(out_dir / "flash-run" / ANDROID_STAGE_STATE)
-    except FileNotFoundError:
-        return
-    except (OSError, ValueError):
-        record = None
-    if not isinstance(record, dict) or record.get("status") != "ANDROID_STAGE_VERIFIED":
-        raise ValueError(
-            "拒绝切换到安卓：上次写入安卓槽时中断，安卓槽可能只写了一部分，切换后会无法开机。请先到「4. 刷到一半断电或断线」查看处理方法 / "
-            "Refusing to switch to Android: the last Android slot write was interrupted; run `kit.py reconcile-state` for the next step."
-        )
+    for base in (out_dir, out_dir / "build"):  # rescue-slot --work-dir takes the session directory as well
+        try:
+            record = read_json(base / "flash-run" / ANDROID_STAGE_STATE)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            record = None
+        if not isinstance(record, dict) or record.get("status") not in ANDROID_SLOT_WRITTEN:
+            raise ValueError(
+                "拒绝切换到安卓：上次写入安卓槽时中断，安卓槽可能只写了一部分，切换后会无法开机。请先到「4. 刷到一半断电或断线」查看处理方法 / "
+                "Refusing to switch to Android: the last Android slot write was interrupted; run `kit.py reconcile-state` for the next step."
+            )
 
 
 def write_left_unresolved(state_path: Path) -> bool:
     """The session recorded here sent a write and never finished: a later attempt that stops early must keep saying so."""
     try:
         state = read_json(state_path)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return False
+    except (OSError, ValueError):
+        return True  # a damaged record cannot prove that nothing was written
     return (
         isinstance(state, dict)
         and state.get("device_mutated") is True

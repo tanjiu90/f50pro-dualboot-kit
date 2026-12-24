@@ -1407,7 +1407,8 @@ def _ioreg_usb_devices(plist_bytes: bytes) -> list[tuple[int, int]]:
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             vid, pid = node.get("idVendor"), node.get("idProduct")
-            if isinstance(vid, int) and isinstance(pid, int):
+            # Interfaces are children of their device and carry its ids as well.
+            if isinstance(vid, int) and isinstance(pid, int) and "bInterfaceNumber" not in node:
                 found[node.get("locationID") or id(node)] = (vid, pid)  # a device behind a hub is listed twice
             walk(node.get("IORegistryEntryChildren") or [])
         elif isinstance(node, list):
@@ -1518,7 +1519,8 @@ def refuse_unsupported_model_before_spd_dump(webui_host: str = "auto", *, checke
             f"Refusing to start spd_dump: the device reports model_name={model!r} ({name}, Unisoc V610, not Android). "
             "Entering download mode erases its SPL and bricks it. This kit only supports MU3356."
         )
-    if len(devices or []) > 1:
+    # Look again: reading the model takes seconds, enough to plug in another device.
+    if max(len(devices or []), len(spd_candidate_usb_devices() or [])) > 1:
         raise UnsupportedDeviceModel(SEVERAL_USB_DEVICES_MSG)
     shown = model if re.match(r"^[A-Z0-9._-]{1,32}$", model) else "<unexpected>"
     if model and model != "MU3356" and via_usb:

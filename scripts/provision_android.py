@@ -412,6 +412,7 @@ def _commit_android_trial_boot_verified(
         )
     pre = pre_chk["pre"]
 
+    _record_android_stage(plan_obj, "ANDROID_BOOT_FLAG_WRITING", [], ["misc+2048"])
     esc = "".join(f"\\{b:03o}" for b in trial_bcab)
     inner = (
         'M=/dev/block/by-name/misc; '
@@ -438,6 +439,7 @@ def _commit_android_trial_boot_verified(
             f"Post-write misc+2048 BCAB readback mismatch for Android trial (_{android_slot}, tries={tries}) "
             f"on {context_label}: {post['bcab'].hex()} != {trial_bcab.hex()}"
         )
+    _record_android_stage(plan_obj, "ANDROID_STAGE_VERIFIED", ["misc+2048"], [])
     return {
         "next_boot_mode": "android_trial_with_openwrt_fallback",
         "trial_bcab_sha256": trial_sha,
@@ -492,6 +494,7 @@ def _android_write_bcab_verified(
     android_slot: str,
     openwrt_slot: str,
     label: str,
+    plan_obj: dict[str, Any],
 ) -> dict[str, Any]:
     """Over Android ADB root: rewrite misc+2048 only while still in the OpenWrt-backed Android trial state.
 
@@ -519,6 +522,7 @@ def _android_write_bcab_verified(
     stage_file.write_bytes(new_bcab)
     remote_tmp = "/data/local/tmp/f50pro-bcab.bin"
     _adb(adb_exe, ["push", str(stage_file), remote_tmp], serial=serial)
+    _record_android_stage(plan_obj, "ANDROID_BOOT_FLAG_WRITING", [], ["misc+2048"])
     _su(
         adb_exe,
         f"S={remote_tmp}; "
@@ -532,6 +536,7 @@ def _android_write_bcab_verified(
         raise RuntimeError(f"misc partition mutated outside BCAB [2048:2080] during {label}!")
     if post["bcab"] != new_bcab:
         raise RuntimeError(f"misc+2048 BCAB readback mismatch after {label}: {post['bcab'].hex()} != {new_bcab.hex()}")
+    _record_android_stage(plan_obj, "ANDROID_STAGE_VERIFIED", ["misc+2048"], [])
     return {"label": label, "bcab_sha256": new_sha, "preimage_bcab_hex": pre["bcab"].hex()}
 
 
@@ -543,7 +548,7 @@ def _record_android_stage(plan: dict[str, Any], status: str, done: list[str], pe
         state_dir / ANDROID_STAGE_STATE,
         {
             "status": status,
-            "failed_stage": "android_stage_write" if pending else None,
+            "failed_stage": {"ANDROID_STAGE_WRITING": "android_stage_write", "ANDROID_BOOT_FLAG_WRITING": "boot_flag_write"}.get(status),
             "device_mutated": True,
             "completed_partitions": done,
             "pending_partitions": pending,
@@ -1142,6 +1147,7 @@ def provision_android(
                 android_slot=android_slot,
                 openwrt_slot=openwrt_slot,
                 label="Android trial BCAB re-arm before cold reboot",
+                plan_obj=plan,
             )
 
         # Keep 480s auto-rollback ARMED across the cold reboot by removing only the temporary pause marker;
@@ -1310,6 +1316,7 @@ def provision_android(
                 android_slot=android_slot,
                 openwrt_slot=openwrt_slot,
                 label="Android permanent BCAB commit (--stay-android)",
+                plan_obj=plan,
             )
 
         res = {

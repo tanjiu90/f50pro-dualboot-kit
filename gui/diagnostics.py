@@ -1130,6 +1130,14 @@ def _normalize_pnp_record(dev: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _wrong_model_issue(model: str) -> dict[str, str]:
+    return {
+        "code": "WRONG_DEVICE_MODEL",
+        "severity": "error",
+        "message": f"危险拦截：检测到型号为 {model}，本工具只支持 F50 Pro 的 MU3356 型号！MU3353 / MU5353（焕新版）一旦进入刷机模式就会变砖，绝对不要尝试！",
+    }
+
+
 def parse_pnp_usb_devices(
     devices: list[dict[str, Any]],
     *,
@@ -1247,13 +1255,7 @@ def parse_pnp_usb_devices(
             # Another ZTE device on the network answered, e.g. a home router at 192.168.0.1: not the one on the cable.
             safe_web, model, ver, detected_host = None, "", "", ""
         if model and model.upper() != "MU3356":
-            issues.append(
-                {
-                    "code": "WRONG_DEVICE_MODEL",
-                    "severity": "error",
-                    "message": f"危险拦截：检测到型号为 {model}，本工具只支持 F50 Pro 的 MU3356 型号！MU3353 / MU5353（焕新版）一旦进入刷机模式就会变砖，绝对不要尝试！",
-                }
-            )
+            issues.append(_wrong_model_issue(model))
         elif not safe_web and not rndis_err:
             issues.append(
                 {
@@ -1285,7 +1287,18 @@ def parse_pnp_usb_devices(
             "issues": issues,
         }
 
-    if query_ok:
+    if other_zte:
+        model = str((_sanitize_webui_identity(webui_info) or {}).get("model_name") or "")
+        issues.append(
+            _wrong_model_issue(model)
+            if model.upper() in ("MU3353", "MU5353")
+            else {
+                "code": "OTHER_ZTE_DEVICE",
+                "severity": "warn",
+                "message": "电脑上插着一台中兴设备，但不是 F50 Pro 平时的 USB 模式。请看机身标签：MU3353 / MU5353（焕新版）不受支持，进入刷机模式会直接变砖，请拔掉；是 MU3356 时请等它完全开机，或重新插拔。",
+            }
+        )
+    elif query_ok:
         issues.append(
             {
                 "code": "DEVICE_DISCONNECTED",
@@ -1297,7 +1310,7 @@ def parse_pnp_usb_devices(
         "state": "disconnected" if query_ok else "query_error",
         "query_ok": query_ok,
         "present_modes": present_modes,
-        "label": "未检测到 F50 Pro 设备" if query_ok else "USB PnP 查询异常",
+        "label": "USB PnP 查询异常" if not query_ok else "检测到其他中兴设备，请核对机身标签" if other_zte else "未检测到 F50 Pro 设备",
         "device_count": 0,
         "error_codes": [],
         "issues": issues,

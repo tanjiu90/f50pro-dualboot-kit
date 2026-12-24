@@ -829,6 +829,35 @@ def test_reconcile_sees_an_interrupted_android_stage(tmp_path: Path, with_lock: 
     assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected"
 
 
+@pytest.mark.parametrize("run_name, status", [("rollback-run", "ROLLBACK_STARTED"), ("rescue-run", "RESCUE_STARTED")])
+def test_a_v140_record_cut_off_while_writing_is_not_taken_for_untouched(tmp_path: Path, run_name: str, status: str) -> None:
+    """agy review P1-5: v1.4.0 left `device_mutated: false` on disk while the write was under way."""
+    run = tmp_path / "build" / run_name
+    state = run / (run_name.replace("-run", "_state.json"))
+    lock = {"state": "in_progress", "started_epoch": time.time() - 60}
+    write_json(run / "active_write_intent.json", lock)
+    write_json(state, {"status": status, "device_mutated": False})
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "partial_write_detected"
+    # The worker came back with an error of its own, or it is one that records the write first.
+    write_json(run / "active_write_intent.json", {**lock, "state": "failed_reconcile_required"})
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "safe_to_clear"
+    write_json(run / "active_write_intent.json", lock)
+    write_json(state, {"status": status, "device_mutated": False, "write_recorded_first": True})
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "safe_to_clear"
+
+
+def test_a_damaged_record_is_reported_until_it_is_acknowledged(tmp_path: Path) -> None:
+    run = tmp_path / "build" / "flash-run"
+    run.mkdir(parents=True)
+    (run / "flash_state.json").write_text('{"status": "FLASH_WR', encoding="utf-8")
+    rep = rt.reconcile_workspace_state(tmp_path)
+    assert rep["status"] == "partial_write_detected" and "损坏" in rep["summary_zh"]
+    rt.reconcile_workspace_state(
+        tmp_path, clear_locks=True, expected_report_sha256=rep["report_sha256"], acknowledge_partial_write=True
+    )
+    assert rt.reconcile_workspace_state(tmp_path)["status"] == "clean"
+
+
 def test_a_value_android_rewrites_between_preview_and_rescue_is_still_the_same_unit(tmp_path: Path) -> None:
     dev = _factory_device()
     cfg = bytearray(b"UNIT-CFG" * 1024)
@@ -860,6 +889,10 @@ def test_an_unfinished_android_slot_is_never_offered_as_the_way_out(tmp_path: Pa
 
     with pytest.raises(ValueError, match="Refusing to switch to Android"):
         _execute(dev, build, prev, target="a", mode="auto")
+    # `rescue-slot --work-dir` also takes the session directory, one level above.
+    prev_session, _ = _preview(dev, tmp_path)
+    with pytest.raises(ValueError, match="Refusing to switch to Android"):
+        _execute(dev, tmp_path, prev_session, target="a", mode="auto")
     assert dev.writes == []
     res, _ = _execute(dev, build, prev, target="b", mode="auto")
     assert res["status"] == "RESCUE_SLOT_VERIFIED", "going back to OpenWrt stays possible"

@@ -2441,6 +2441,7 @@ def test_v1210_provision_android_rearms_trial_before_cold_boot_and_stay_android_
                 android_slot="a",
                 openwrt_slot="b",
                 label="re-arm",
+                plan_obj=json.loads(plan_p.read_text(encoding="utf-8")),
             )
     assert sum(1 for e in events if e.startswith("adb push") and "f50pro-bcab.bin" in e) == pushes_before
 

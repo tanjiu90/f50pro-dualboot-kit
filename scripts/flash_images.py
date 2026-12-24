@@ -2189,6 +2189,7 @@ def execute_rollback_a(
             {
                 "status": "ROLLBACK_STARTED",
                 "device_mutated": earlier_write,
+                "write_recorded_first": True,
                 "target_slot": target_suffix,
             },
         )

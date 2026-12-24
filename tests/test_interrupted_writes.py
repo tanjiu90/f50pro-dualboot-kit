@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -180,10 +181,25 @@ class _OpenWrt:
         self.dev = dev
         self.tmp: dict[str, bytes] = {}
         self.cut_at = ""
+        self.commands: list[str] = []
 
     def run(self, _ssh: object, cmd: str, *, check: bool = True, timeout: float = 60.0) -> tuple[int, str, str]:
         out = ""
-        if cmd.startswith("blockdev --getsize64"):
+        self.commands.append(cmd)
+        if "MISC_BCAB=" in cmd:
+            misc = self.dev.parts["misc"]
+            head, tail = sha256_bytes(misc[:2048]), sha256_bytes(misc[2080:])
+            out = (
+                f"MISC_SIZE={len(misc)}\nMISC_HEAD_LEN=2048\nMISC_BCAB_LEN=32\nMISC_TAIL_LEN={len(misc) - 2080}\n"
+                f"MISC_HEAD={head}\nMISC_BCAB={misc[2048:2080].hex()}\nMISC_TAIL={tail}\n"
+            )
+        elif "seek=2048" in cmd:
+            if self.cut_at == "misc+2048":
+                raise PowerCut
+            misc = self.dev.parts["misc"]
+            bcab = bytes(int(o, 8) for o in re.findall(r"\\([0-7]{3})", cmd))
+            self.dev.parts["misc"] = misc[:2048] + bcab + misc[2080:]
+        elif cmd.startswith("blockdev --getsize64"):
             out = str(self.dev.table[cmd.split()[2].rsplit("/", 1)[1]])
         elif cmd.startswith("head -c") and "sha256sum" in cmd:
             size, dev = cmd.split()[2:4]
@@ -212,13 +228,12 @@ def test_a_half_written_android_slot_blocks_switching_to_it_until_it_is_finished
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     for part in ("trustos_a", "init_boot_a"):  # the OpenWrt slot is done, the Android slot still stock
         dev.parts[part] = (synthetic_env["backup_dir"] / part).read_bytes().ljust(dev.table[part], b"\x00")
-    ow = _OpenWrt(dev)
+    ow, openwrt_misc = _OpenWrt(dev), dev.parts["misc"]
     monkeypatch.setattr(pa, "wait_for_openwrt_ssh", lambda *_a, **_k: MagicMock(_f50pro_host_key="cd" * 32))
     monkeypatch.setattr(pa, "ssh_run", ow.run)
     monkeypatch.setattr(pa, "sftp_put_bytes", ow.put)
     monkeypatch.setattr(pa, "open_remote_fs", lambda _ssh: MagicMock())
     monkeypatch.setattr(pa, "_verify_openwrt_target_identity", lambda *_a, **_k: {"verified": True})
-    monkeypatch.setattr(pa, "_commit_android_trial_boot_verified", lambda *_a, **_k: {})
 
     def stage() -> dict:
         return pa.apply_slot_a_from_openwrt(plan, root_password="Pw!", ssh_host_key_sha256="cd" * 32, isolate_host=False)
@@ -235,8 +250,18 @@ def test_a_half_written_android_slot_blocks_switching_to_it_until_it_is_finished
     # Finished some other way: the next run finds both partitions in place and must settle the record.
     dev.write("init_boot_a", Path(plan["android_a_stage"]["init_boot_a"]["file"]).read_bytes())
     dev.writes.clear()
+    # agy review P1-2: both slots are complete, but the 32 bytes that pick the next system are written last.
+    ow.cut_at = "misc+2048"
+    with pytest.raises(PowerCut):
+        stage()
+    rep = reconcile_workspace_state(tmp_path / "s")
+    assert rep["status"] == "partial_write_detected" and rep["runs"][0]["pending_partitions"] == ["misc+2048"]
+    assert rep["recommended_fault_scenario"] == "usb_bootloop" and "启动标记" in rep["summary_zh"]
+    assert fi.execute_rollback_a(plan_path)["dry_run"] is True, "the Android slot is complete, switching to it is a way out"
     ow.cut_at = ""
     assert stage()["init_boot_a"]["status"] == "already_written" and dev.writes == []
+    assert parse_boot_control(dev.parts["misc"])["suffix"] == "_a" and ow.commands[-1] == "reboot"
     assert reconcile_workspace_state(tmp_path / "s")["status"] == "clean"
+    dev.parts["misc"] = openwrt_misc
     _rollback(plan_path, Session(dev, out))
     assert parse_boot_control(dev.parts["misc"])["suffix"] == "_a"
