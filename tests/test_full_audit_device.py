@@ -356,6 +356,39 @@ def test_command_line_guides_name_what_the_kit_asks_for() -> None:
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_5ghz_networks_are_listed_while_relaying_2ghz() -> None:
+    """iwinfo returned only the band in use, and iw was asked only when iwinfo found nothing."""
+    names = ("unesc_ssid", "parse_iw_dev", "safe_ifname", "enc_from_iwinfo", "freq_to_ch", "scan_iw", "do_scan")
+    code = "".join(_ucode_function(REPEATER, n) for n in names)
+    code = re.sub(r"for \(let (\w+) in (?!best\))", r"for (let \1 of ", code)  # ucode walks the values of an array
+    code = """
+const split = (s, d) => s.split(d), match = (s, re) => s.match(re), replace = (s, re, x) => s.replace(re, x), trim = s => s.trim();
+const length = x => x == null ? null : x.length, push = (a, x) => a.push(x), index = (a, x) => a.indexOf(x), uc = s => s.toUpperCase();
+const int = x => Math.trunc(Number(x)), type = x => Array.isArray(x) ? "array" : typeof x, sort = (a, f) => a.sort(f);
+const hex = s => parseInt(s, 16), chr = n => String.fromCharCode(n);
+let iwinfo, iw;
+const ubus = {connect: () => ({call: () => iwinfo, disconnect: () => null})};
+const read_cmd = () => "\\tInterface phy0-ap0\\n\\t\\ttype AP\\n\\tInterface phy0-sta0\\n\\t\\ttype managed\\n";
+const read_cmd_status = cmd => { if (cmd != "iw dev 'phy0-sta0' scan 2>/dev/null") throw Error(cmd); return iw; };
+""" + code + """
+const bss = (ssid, freq, signal) => `BSS 02:00:00:00:00:01(on phy0-sta0)\\n\\tfreq: ${freq}.0\\n\\tcapability: ESS Privacy (0x0411)\\n` +
+    `\\tsignal: ${signal}.00 dBm\\n\\tSSID: ${ssid}\\n\\tRSN:\\t * Version: 1\\n\\t\\t * Authentication suites: PSK\\n`;
+const run = (a, b) => { iwinfo = a; iw = b; const r = do_scan(); return [r.ok, r.results.map(x => [x.ssid, x.band, x.channel, x.encryption].join())]; };
+const home = {results: [{ssid: "home", channel: 1, signal: -43, encryption: {enabled: true, wpa: [1], authentication: ["psk"]}}]};
+const air = {rc: 0, out: bss("home", 2412, -40) + bss("phone", 5785, -49)}, busy = {rc: 240, out: ""};
+console.log(JSON.stringify([run(home, air), run(null, air), run(home, busy), run(null, busy)]));
+"""
+    res = subprocess.run(["node", "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == [
+        [1, ["home,2g,1,psk-mixed", "phone,5g,157,psk2"]],
+        [1, ["home,2g,1,psk2", "phone,5g,157,psk2"]],
+        [1, ["home,2g,1,psk-mixed"]],
+        [0, []],
+    ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 def test_other_saved_uplinks_are_preserved() -> None:
     code = _ucode_function(REPEATER, "find_uci_sections") + """
 const saved = {device: "radio0", mode: "sta", ".name": "other", disabled: "1"};

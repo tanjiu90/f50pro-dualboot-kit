@@ -268,7 +268,7 @@ function freq_to_ch(f) {
     return 0;
 }
 
-function scan_fallback_iw() {
+function scan_iw() {
     let ifaces = parse_iw_dev();
     let dev = '', ap_flag = '';
     for (let x in ifaces) {
@@ -354,23 +354,23 @@ function do_scan() {
         }
     }
 
-    if (length(items) == 0) {
-        let fb = scan_fallback_iw();
-        if (!fb.ok) {
-            scan_error = fb.error || 'iw_scan_failed';
-        } else {
-            for (let r in fb.list) {
-                push(items, {
-                    ssid: r.ssid,
-                    bssid: r.bssid,
-                    band: r.band,
-                    channel: r.channel,
-                    signal: r.signal,
-                    encryption: r.enc,
-                    enc_label: r.enc_label
-                });
-            }
-        }
+    // iwinfo can stop at the band in use: a 2.4 GHz relay listed no 5 GHz network at all.
+    // So always add what iw sees. A network both list keeps iwinfo's entry, which tells WPA from WPA2.
+    let known = {};
+    for (let it in items) known[it.ssid + '|||' + it.band] = true;
+    let iw = scan_iw();
+    if (!iw.ok) scan_error = iw.error || 'iw_scan_failed';
+    for (let r in iw.list) {
+        if (known[r.ssid + '|||' + r.band]) continue;
+        push(items, {
+            ssid: r.ssid,
+            bssid: r.bssid,
+            band: r.band,
+            channel: r.channel,
+            signal: r.signal,
+            encryption: r.enc,
+            enc_label: r.enc_label
+        });
     }
 
     // Deduplicate by (ssid, band), keeping strongest signal
