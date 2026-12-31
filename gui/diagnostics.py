@@ -2267,6 +2267,33 @@ def diagnose_failure(log_text: str, *, failure_report: dict[str, Any] | None = N
             "fix_label": "一键切换国内加速镜像",
         }
 
+    if "probe_android_without_adb" in low:
+        return {
+            "code": "PROBE_ANDROID_WITHOUT_ADB",
+            "title": "设备现在运行的是安卓，没有连上刷好的系统",
+            "cause": "体检检查的是刷机完成后的系统。OpenWrt 和安卓 ADB 都没有回应，所以各项都不通过，不代表设备坏了。",
+            "steps": [
+                "还没点过「③ 开始正式刷入」：出现这个结果是正常的。「① 只读备份原厂分区」和「② 生成并核对干跑预览」都不会写入设备，请先完成刷机再体检。",
+                "刷机中途停过或报过错：不要长按按键切换系统，也不要换工作目录。到「④ 故障修复与急救中心 → 4. 刷到一半断电或断线」先点「① 只读核查中断锁与写入状态」。",
+                "以前已经看到过「刷机全部完成」：方案 3 可以长按机身按键 5 秒切到 OpenWrt，等它启动后再体检；要体检安卓，先拔掉电脑上的其他安卓设备再试。方案 2 的安卓是原厂的，默认没开 ADB，请在 OpenWrt 里体检。",
+            ],
+            "fix_action": "export_diag",
+            "fix_label": "导出脱敏诊断报告",
+        }
+
+    if "probe_no_device" in low:
+        return {
+            "code": "PROBE_NO_DEVICE",
+            "title": "电脑没有连上 F50 Pro",
+            "cause": "电脑的 USB 上没有发现设备，也连不上 OpenWrt，所以各项都不通过。",
+            "steps": [
+                "换一根确认能传数据的线，直插电脑主板后置 USB 口，不要用扩展坞。",
+                "等设备完全开机，顶部状态显示已连接后再体检。",
+            ],
+            "fix_action": "refresh_radar",
+            "fix_label": "刷新设备状态",
+        }
+
     return {
         "code": "GENERIC_FAILURE",
         "title": "执行遇到异常",

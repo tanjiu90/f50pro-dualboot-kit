@@ -435,7 +435,7 @@ macOS / Linux 用户想自己指定时运行 `export F50PRO_PATCH_PUBKEY_HEX=26d
   - **切回安卓只调整启动槽，完整还原还要恢复镜像。**合并 `flash_plan.json` 的 `operations` 和 `android_a_stage`，对照写入记录列出实际改动的引导区、同步的 BSP 分区和 `fulldumpdb`。方案 3 还要核对实际安卓槽的 `trustos_a`、`init_boot_a`（反槽为 `trustos_b`、`init_boot_b`）。按 [恢复与安全指南](recovery-and-safety.md) 场景 B 核验本机身份和 GPT，逐分区读回。切勿直接执行 `spd_dump w ... reset`。
 
 ### Q5：运行 `kit.py probe` 进行一键只读体检
-任何时候想检查设备当前双系统、按键配置、OpenClash 和宿主机网络路由是否健康，都可以运行只读巡检（不重启、不改设备）：
+刷机完成后，想检查设备当前双系统、按键配置、OpenClash 和宿主机网络路由是否健康，都可以运行只读巡检（不重启、不改设备）：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\kit.py probe `
@@ -443,6 +443,8 @@ macOS / Linux 用户想自己指定时运行 `export F50PRO_PATCH_PUBKEY_HEX=26d
   --credentials-file build\my-f50pro\build\openwrt-credentials.json `
   --openclash
 ```
+
+体检检查的是刷好以后的系统。还没有正式刷入（只做过备份或干跑预览）时，设备里仍是原厂安卓，各项都会不通过，这是正常的，请先完成刷机再体检。
 
 ### Q6：按提示处理了还是失败，怎么反馈问题？
 - **图形版**：失败后点「反馈问题」。程序会整理好报错内容，先查有没有新版本、有没有人反馈过，再显示将要公开的全部内容。你检查、修改后点「打开 GitHub 提交」，最后在网页上自己点提交。

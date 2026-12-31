@@ -5141,12 +5141,16 @@ def launch_gui(*, smoke_test: bool = False, _test_hook: Callable[[Any], None] | 
                 elif not cfg["gen_root_pw"] and cfg["custom_root_pw"] != "":
                     args.append("--secrets-stdin")
                     secrets_payload = {"root_password": cfg["custom_root_pw"]}
-                rc, _out = self._run_subprocess_streaming(
+                rc, out = self._run_subprocess_streaming(
                     build_worker_command("--run-kit", cfg["kit_root"], args),
                     cfg=cfg,
                     stdin_secrets=secrets_payload,
                     timeout_sec=180.0,
                 )
+                hint = (extract_last_json_object(out) or {}).get("hint")
+                if rc != 0 and isinstance(hint, dict):
+                    diag = diagnose_failure(str(hint.get("code") or ""))
+                    raise _DiagnosedTaskError(f"只读巡检没有通过（exit={rc}）：{diag['title']}", diag)
                 if rc != 0:
                     raise RuntimeError(f"只读巡检存在异常项（exit={rc}），请查看上方日志细节。")
                 self.log_from_worker("[OK] 只读巡检 PASS：当前系统和宿主机路由检查通过。", "OK")

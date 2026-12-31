@@ -19,6 +19,7 @@ from brom_backup import (
     backup_allows_reset,
     run_brom_backup,
     run_brom_backup_session,
+    spd_candidate_usb_devices,
     verify_backup_dir,
 )
 from build_images import build_profile
@@ -62,7 +63,7 @@ from flash_images import (
     refuse_profile_over_interrupted_write,
     validate_plan_safety,
 )
-from host_network import audit_default_routes, public_route_audit
+from host_network import _is_f50_usb_vid_pid, audit_default_routes, public_route_audit
 from inspect_backup import inspect_backup_dir
 import optional_addons as oa
 import repartition_tools as rp
@@ -424,6 +425,34 @@ def run_offline_plan(args: argparse.Namespace) -> dict[str, Any]:
             )
     write_json(work_dir / "auto_dry_run_report.json", report)
     return report
+
+
+def _probe_hint(verify: dict[str, Any]) -> dict[str, str] | None:
+    """Say what is on the USB cable when neither system answered: every check fails then and none says why (#35)."""
+    openwrt, android = verify.get("openwrt") or {}, verify.get("android") or {}
+    if openwrt.get("reachable") or openwrt.get("auth_failed") or android.get("reachable"):
+        return None
+    usb = spd_candidate_usb_devices()
+    if usb is None:
+        return None
+    if not usb:
+        # A refused SSH host key means OpenWrt did answer, over Wi-Fi.
+        if "host key" in str(openwrt.get("error") or "").lower().replace("_", " "):
+            return None
+        return {
+            "code": "PROBE_NO_DEVICE",
+            "message": "电脑的 USB 上没有发现 F50 Pro，也连不上 OpenWrt。请检查数据线和 USB 口，等设备完全开机后再体检。",
+        }
+    # 19D2:1405 and the like are other ZTE devices, e.g. a refresh unit.
+    if all(vid == 0x19D2 and _is_f50_usb_vid_pid(f"{vid:04x}", f"{pid:04x}") for vid, pid in usb):
+        return {
+            "code": "PROBE_ANDROID_WITHOUT_ADB",
+            "message": (
+                "设备现在运行的是安卓，电脑没有连上刷好的系统，所以各项都不通过。体检检查的是刷机完成后的系统，"
+                "还没正式刷入（只做过备份或干跑预览）时出现这个结果是正常的。"
+            ),
+        }
+    return None
 
 
 def run_online_probe(args: argparse.Namespace) -> dict[str, Any]:
@@ -1620,6 +1649,9 @@ def main(argv: list[str] | None = None) -> int:
         out = run_online_probe(args)
         if out.get("verify", {}).get("overall_status") != "PASS":
             exit_code = 1
+            hint = _probe_hint(out.get("verify", {}))
+            if hint is not None:
+                out["hint"] = hint
     elif cmd == "inspect":
         out = inspect_backup_dir(_rel(args.backup_dir), _rel(args.out) if args.out else None)
     elif cmd == "build":

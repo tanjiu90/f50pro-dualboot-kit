@@ -8,7 +8,7 @@ import pytest
 from gui import flasher_app as fa
 from gui.diagnostics import extract_last_json_object
 from gui.issue_report import sanitize_public_text
-from test_full_audit import _gui
+from test_full_audit import _gui, _Inline
 from brom_backup import refuse_unsupported_model_before_spd_dump as real_guard
 
 
@@ -71,6 +71,57 @@ def test_probe_uses_the_saved_plan(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         app._action_probe()
         assert "--plan" in calls[0] and "--profile" not in calls[0]
         assert ("--openclash" in calls[0]) == (profile != "1-android-ufi")
+    _gui(monkeypatch, tmp_path, hook)
+
+
+_STOCK, _RNDIS_ADB, _REFRESH, _OPENWRT = (0x19D2, 0x0246), (0x19D2, 0x1373), (0x19D2, 0x1405), (0x1D6B, 0x0104)
+
+
+@pytest.mark.parametrize("usb,openwrt,android,code", [
+    ([_STOCK], {}, {}, "PROBE_ANDROID_WITHOUT_ADB"),
+    ([_RNDIS_ADB], {}, {}, "PROBE_ANDROID_WITHOUT_ADB"),
+    ([], {}, {}, "PROBE_NO_DEVICE"),
+    ([], {"error": "SSH host key verification failed"}, {}, None),  # answered over Wi-Fi
+    ([], {"error": "without a trusted pinned_host_key"}, {}, None),
+    ([_STOCK], {"error": "without a trusted pinned_host_key"}, {}, "PROBE_ANDROID_WITHOUT_ADB"),
+    (None, {}, {}, None),  # this system cannot list USB devices
+    ([_OPENWRT], {}, {}, None),
+    ([_REFRESH], {}, {}, None),
+    ([_STOCK, _OPENWRT], {}, {}, None),
+    ([_STOCK], {"reachable": True}, {}, None),
+    ([_STOCK], {"auth_failed": True}, {}, None),
+    ([_STOCK], {}, {"reachable": True}, None),
+])
+def test_probe_says_why_nothing_answered(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], usb: Any, openwrt: dict, android: dict, code: str | None
+) -> None:
+    """#35: probing before the flash fails every check, and the report did not say why."""
+    import kit
+
+    verify = {"overall_status": "FAIL", "checks": {}, "openwrt": openwrt, "android": android}
+    monkeypatch.setattr(kit, "assert_preflight_ready", lambda **_kw: None)
+    monkeypatch.setattr(kit, "verify_environment", lambda **_kw: verify)
+    monkeypatch.setattr(kit, "spd_candidate_usb_devices", lambda: usb)
+    assert kit.main(["probe", "--profile", "3-dual-full"]) == 1
+    hint = json.loads(capsys.readouterr().out).get("hint")
+    assert (hint["code"] if hint else None) == code
+
+
+@pytest.mark.parametrize("code", ["PROBE_ANDROID_WITHOUT_ADB", "PROBE_NO_DEVICE", None])
+def test_gui_shows_the_probe_hint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, code: str | None) -> None:
+    report = {"verify": {"overall_status": "FAIL", "checks": {"openwrt_ssh": {"status": "FAIL", "detail": "timed out"}}}}
+    if code:
+        report["hint"] = {"code": code, "message": "x"}
+    out = json.dumps(report, indent=2) + '\n{"worker_error": true, "error_type": "SystemExit", "message": "1"}\n'
+
+    def hook(app: Any) -> None:
+        monkeypatch.setattr(fa.threading, "Thread", _Inline)
+        app._run_subprocess_streaming = lambda *_a, **_kw: (1, out)
+        app._action_probe()
+        app._drain_ui_queue()
+        assert app.last_diag["code"] == (code or "GENERIC_FAILURE")
+        assert app._last_failure["diagnosis_code"] == (code or "GENERIC_FAILURE")
+
     _gui(monkeypatch, tmp_path, hook)
 
 
