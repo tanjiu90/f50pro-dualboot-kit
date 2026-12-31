@@ -59,9 +59,9 @@ See [docs/profiles.md](docs/profiles.md) for full details and flag customization
 
 ---
 
-## Supported Host OSes & Selectable Downloads (`v1.4.2`)
+## Supported Host OSes & Selectable Downloads (`v1.4.3`)
 
-Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.2`):
+Pick only the host tool bundle + firmware/APK packs you actually need (via interactive menu, CLI filters, or manual download from Release `v1.4.3`):
 
 ### Quick Bootstrap per Host Platform
 
@@ -72,7 +72,7 @@ Pick only the host tool bundle + firmware/APK packs you actually need (via inter
 | **macOS (Apple Silicon / Intel)** | `bash scripts/bootstrap.sh --platform macos` | Universal Mach-O binaries; run `backup` / `flash` / `auto --execute` entirely under `sudo`; `networksetup` isolation | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 | **Android OTG (Termux `arm64`)** | `bash scripts/bootstrap.sh --platform android-arm64` | **Rooted (`su`)**: full `--spd-mode su` (`--kickto 2`). **Non-Root**: `--spd-mode termux-usb` (`--usb-fd`, pre-entered `1782:4d00` only) + wireless ADB / `termux-adb` | [docs/multi-platform-host.md](docs/multi-platform-host.md) |
 
-### Selectable Release Packs (`v1.4.2`)
+### Selectable Release Packs (`v1.4.3`)
 
 List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-assets --list-packs`
 
@@ -83,7 +83,7 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `host_tools_linux_arm64` | `f50pro-host-tools-linux-arm64.tar.gz` | 0.75 MiB | Linux `aarch64` hosts | `61af85e98990` |
 | `host_tools_macos` | `f50pro-host-tools-macos-universal.tar.gz` | 11.18 MiB | macOS M1–M4 & Intel hosts | `f7cfe8a5dc02` |
 | `host_tools_android_arm64` | `f50pro-host-tools-android-arm64.tar.gz` | 1.30 MiB | Android Termux OTG hosts | `b3a8ae891a73` |
-| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 37.48 MiB | Profiles `2`, `3` | `ae77304d2d22` |
+| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 37.49 MiB | Profiles `2`, `3` | `722fec6227f6` |
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `1feb369d20df` |
 
@@ -100,8 +100,8 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 ### 1. Pinned Clone, Python `.venv`, Dependencies & Selected Packs
 
 ```powershell
-# Windows: pin explicit release tag v1.4.2 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.2
-git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Windows: pin explicit release tag v1.4.3 (never mutable main for flashing); binary packs verified via SHA-256 against Release v1.4.3
+git clone --branch v1.4.3 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 .\scripts\bootstrap.ps1
 # First time on Windows (Run PowerShell as Administrator): pre-install & verify 1782:4D00/4D03 WinUSB drivers
@@ -109,8 +109,8 @@ cd f50pro-dualboot-kit
 ```
 
 ```bash
-# Linux / macOS / Android Termux: pin tag v1.4.2, then auto-detect OS/arch or pass --interactive / --profile
-git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+# Linux / macOS / Android Termux: pin tag v1.4.3, then auto-detect OS/arch or pass --interactive / --profile
+git clone --branch v1.4.3 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --interactive
 ```
@@ -119,7 +119,7 @@ This creates `.venv`, installs `paramiko`, `pyserial`, and `pytest`, downloads &
 
 ### 2. Strict Preflight, Read-Only Probe, Explicit Backup & Offline Plan Boundaries
 
-**OpenWrt updates**. The v1.4.2 source already contains the release public key, so profiles 2 and 3 need no extra setting. To pin the key yourself, compare it with the Release `pubkey.usign` and set it in the same shell before step 5a, step 5b or `provision-openwrt`. Empty or malformed values are rejected. `--skip-openwrt-updater` leaves in-device updates out.
+**OpenWrt updates**. The v1.4.3 source already contains the release public key, so profiles 2 and 3 need no extra setting. To pin the key yourself, compare it with the Release `pubkey.usign` and set it in the same shell before step 5a, step 5b or `provision-openwrt`. Empty or malformed values are rejected. `--skip-openwrt-updater` leaves in-device updates out.
 
 ```bash
 export F50PRO_PATCH_PUBKEY_HEX=26d1441d95296b9d457e36dc14027b51bdffa6b0200b9c25d9a9821e466ea058

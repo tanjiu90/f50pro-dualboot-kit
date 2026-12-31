@@ -11,7 +11,7 @@
 
 ---
 
-## 1. 按需自主选择下载 (`v1.4.2`)
+## 1. 按需自主选择下载 (`v1.4.3`)
 
 不必下载全量 150+ MB 资源包；可通过以下 **3 种方式**任意组合下载：
 
@@ -64,7 +64,7 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
    ```
 2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
-   git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+   git clone --branch v1.4.3 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
    bash scripts/bootstrap.sh            # 自动识别 linux-x64 或 linux-arm64
    ```
@@ -91,7 +91,7 @@ Linux 和 macOS 的方案 1、3 会把构建时指定的 ADB 公钥写入安卓�
 1. **前置依赖**：系统需有 Python 3.11+（`brew install python@3.11` 或 Xcode Command Line Tools 自带 Python3；`bin/spd_dump` 与 `platform-tools/adb` 均已自带原生 **Universal arm64 + x86_64** 通用二进制）。
 2. **一键引导与按需下载（固定克隆 Release 标签，不要用会变动的 `main`）**：
    ```bash
-   git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+   git clone --branch v1.4.3 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
    cd f50pro-dualboot-kit
    bash scripts/bootstrap.sh --platform macos
    ```
@@ -141,7 +141,7 @@ pkg update && pkg upgrade -y
 pkg install -y git python python-cryptography python-pip clang rust libffi openssl android-tools termux-api openssh
 
 # 2. 克隆固定发布标签并部署（仅下载 android-arm64 工具链及所需固件包）
-git clone --branch v1.4.2 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
+git clone --branch v1.4.3 --depth 1 https://github.com/tanjiu90/f50pro-dualboot-kit.git
 cd f50pro-dualboot-kit
 bash scripts/bootstrap.sh --platform android-arm64
 

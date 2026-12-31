@@ -4,7 +4,7 @@
 
 ## 来源与选包
 
-v1.4.2 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `7eb515f` 的 `docs/optional-addons.json`，交接提交为 `beee3cf`。预览和归档核对中的 `catalog_sha256` 为 `2da94ee6af5a5f0dfad35c9e84a704a1c2bdfb0a46184839d5bd8b2443b040dd`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
+v1.4.3 正式底包预置 14 个扩展，原模块化更新索引有 16 项。两者均不提供以下独立归档。工具保留原索引和参数，另在 `scripts/optional_addons.py` 中固定独立归档的 ID、版本、长度与 SHA-256。依据为③模块仓 `7eb515f` 的 `docs/optional-addons.json`，交接提交为 `beee3cf`。预览和归档核对中的 `catalog_sha256` 为 `2da94ee6af5a5f0dfad35c9e84a704a1c2bdfb0a46184839d5bd8b2443b040dd`。旧目录仅供历史核查。工具不从外部目录加载信任规则。
 
 | 分组 | ID | 受信版本 |
 | --- | --- | --- |
@@ -235,7 +235,7 @@ python scripts/kit.py addons --profile 2-dual-stock-openwrt --addon-dir .\export
 ## 兼容条件
 
 - 仅对已核验的 F50 Pro、aarch64、OpenWrt 25.12.6 和 6.12.94-u30pro-p1 开放。核对整套模块名称和内容摘要、BTF、商店与管理器脚本、发布公钥和扩展前置程序。248 模块旧底包单独识别，旧版无 BTF 证据时仅允许基础的非蓝牙 Stage 2 包。
-- v1.4.2 及以前的 248 模块底包不接受 Stage 3 或蓝牙。Stage 2 的 bt-pan 至少需要已核验的 256 模块内核和可用适配器。1.2.11 商店解包上限 20 MiB，阻止 adguardhome、cloudflared 和 dae-proxy。已核验的 1.2.19 商店上限为 64 MiB。新刷按旧商店上限预检。已有兼容系统可使用单独导入入口。
+- v1.4.3 及以前的 248 模块底包不接受 Stage 3 或蓝牙。Stage 2 的 bt-pan 至少需要已核验的 256 模块内核和可用适配器。1.2.11 商店解包上限 20 MiB，阻止 adguardhome、cloudflared 和 dae-proxy。已核验的 1.2.19 商店上限为 64 MiB。新刷按旧商店上限预检。已有兼容系统可使用单独导入入口。
 - Stage 3 要求 268 模块、对应完整 BTF 和当前 OpenWrt 槽 v4 启动镜像中的内核摘要一致。hw-lab 还要有 UDC 控制器。任何条件不确定即停止。预览只确认本地输入，不能保证设备端兼容。
 
 | 核对项 | 仍需独立验证的能力 |
