@@ -158,40 +158,57 @@ ap_client_count() {
     iw dev "$dev" station dump 2>/dev/null | grep -c '^Station ' || true
 }
 
-# netifd may still describe the previous uplink after a roam. Only reuse its
-# 80 MHz settings when the connected STA confirms the same channel and center.
-matches_sta_80mhz() {
-    local ch="$1" sta_dev="$2" center
-    [ -n "$sta_dev" ] && sta_is_linked "$sta_dev" || return 1
-    center="$(iw dev "$sta_dev" info 2>/dev/null | awk -v ch="$ch" '
-        $1 == "channel" && $2 == ch && /width: 80 MHz,/ && /center1: [0-9]+ MHz/ {
-            sub(/^.*center1: /, "")
-            if ($1 > 5000 && $1 < 5900) print ($1 - 5000) / 5
-            exit
-        }')"
-    [ -n "$center" ] || return 1
+# "<HT40 direction> <40 MHz center> <80 MHz center>" for 5 GHz primary channel $1.
+# Non-DFS blocks only; every other channel (165, 52-144, 2.4 GHz) stays at 20 MHz.
+ap_width_plan() {
+    case "$1" in
+        36) echo "+ 38 42" ;;
+        40) echo "- 38 42" ;;
+        44) echo "+ 46 42" ;;
+        48) echo "- 46 42" ;;
+        149) echo "+ 151 155" ;;
+        153) echo "- 151 155" ;;
+        157) echo "+ 159 155" ;;
+        161) echo "- 159 155" ;;
+        *) return 1 ;;
+    esac
+}
 
-    awk -F= -v ch="$ch" -v center="$center" '
-        $1 == "interface" { exit }
-        { cfg[$1] = $2 }
-        END {
-            if (cfg["hw_mode"] != "a" || cfg["channel"] != ch ||
-                cfg["vht_oper_chwidth"] != 1 || cfg["he_oper_chwidth"] != 1 ||
-                cfg["vht_oper_centr_freq_seg0_idx"] != center ||
-                cfg["he_oper_centr_freq_seg0_idx"] != center) exit 1
+# "<width MHz> <center MHz>" of a STA, empty if unknown
+iface_width() {
+    iw dev "$1" info 2>/dev/null | sed -n 's/.*width: \([0-9]*\) MHz.*center1: \([0-9]*\) MHz.*/\1 \2/p' | head -n 1
+}
 
-            # The secondary 20 MHz channel alternates across the four primaries.
-            delta = ch - center
-            if (delta == -6 || delta == 2) offset = "[HT40+]"
-            else if (delta == -2 || delta == 6) offset = "[HT40-]"
-            else exit 1
-            if (!index(cfg["ht_capab"], offset)) exit 1
-        }' "$HOSTAPD_SRC"
+# AP width for channel $1 beside a STA running $2 MHz wide around $3 MHz: the same block or 20 MHz.
+sta_ap_width() {
+    local width="${2:-20}" center="${3:-0}" plan
+    plan="$(ap_width_plan "$1")" || { echo 20; return; }
+    set -- $plan
+    case "$width:$center" in
+        "80:$((5000 + 5 * $3))"|"40:$((5000 + 5 * $2))") echo "$width" ;;
+        *) echo 20 ;;
+    esac
+}
+
+# AP width for channel $1 when no STA dictates it: the configured htmode.
+configured_ap_width() {
+    ap_width_plan "$1" >/dev/null || { echo 20; return; }
+    case "$(uci -q get wireless.radio0.htmode 2>/dev/null)" in
+        *80|*160) echo 80 ;;
+        *40|*40[+-]) echo 40 ;;
+        *) echo 20 ;;
+    esac
 }
 
 build_hostapd_conf() {
     local ch="$1" hwmode="$2" ap_sec="$3" compat_mode="${4:-normal}" out_file="${5:-$HOSTAPD_OUT}"
-    local sta_dev="${6:-}"
+    local width="${6:-20}" ht_capab="[SHORT-GI-20]" wide="" plan
+    if [ "$hwmode" = "a" ] && [ "$width" != 20 ] && plan="$(ap_width_plan "$ch")"; then
+        ht_capab="[HT40${plan%% *}][SHORT-GI-20][SHORT-GI-40]"
+        # noscan: a 20/40 coexistence scan could swap the primary channel away from the STA's.
+        wide="noscan=1\nieee80211ac=1"
+        [ "$width" != 80 ] || wide="$wide\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=${plan##* }\nhe_oper_chwidth=1\nhe_oper_centr_freq_seg0_idx=${plan##* }"
+    fi
     get_macs
 
     rm -f "${out_file}.tmp"
@@ -200,24 +217,25 @@ build_hostapd_conf() {
         # Strip channel/width-tied oper fields and cross-band VHT/HE options when switching to 2.4 GHz
         # so 5 GHz capabilities never cause hostapd to reject 2.4 GHz AP startup on aicwf_sdio.
         if [ "$hwmode" = "a" ]; then
-            local width_filter='/^vht_oper_/d
-                /^he_oper_/d
-                s/^ht_capab=.*/ht_capab=[SHORT-GI-20]/'
-            if matches_sta_80mhz "$ch" "$sta_dev"; then
-                width_filter=''
-            fi
             (
                 umask 027
                 sed -e '/^start_disabled=/d' \
                     -e '/^acs_/d' \
-                    -e "$width_filter" \
+                    -e '/^vht_oper_/d' \
+                    -e '/^he_oper_/d' \
                     -e '/^op_class=/d' \
                     -e '/^basic_rates=/d' \
                     -e '/^supported_rates=/d' \
                     -e "s/^channel=.*/channel=$ch/" \
                     -e "s/^hw_mode=.*/hw_mode=a/" \
+                    -e "s/^ht_capab=.*/ht_capab=$ht_capab/" \
                     -e "s/^bssid=.*/bssid=$AP_MAC/" \
-                    "$HOSTAPD_SRC" > "${out_file}.tmp"
+                    "$HOSTAPD_SRC" |
+                    # Radio settings must precede interface=, or hostapd.uc files them under the BSS.
+                    awk -v wide="$wide" '
+                        wide && /^(noscan|ieee80211ac)=/ { next }
+                        wide && /^interface=/ && !done { print wide; done=1 }
+                        { print }' > "${out_file}.tmp"
             ) || return 1
         else
             (
@@ -352,7 +370,7 @@ _apply_hostapd_conf() {
 }
 
 start_ap_on_channel() {
-    local ch="$1" hwmode="$2" ap_sec="$3" sta_dev="${4:-}"
+    local ch="$1" hwmode="$2" ap_sec="$3" width="${4:-20}"
     local had_prev=0
     if [ -s "${HOSTAPD_OUT}.prev" ]; then
         had_prev=1
@@ -362,13 +380,13 @@ start_ap_on_channel() {
         (umask 027; cp -f "$HOSTAPD_SRC" "${HOSTAPD_OUT}.prev" 2>/dev/null) && had_prev=1
     fi
 
-    if build_hostapd_conf "$ch" "$hwmode" "$ap_sec" "normal" "${HOSTAPD_OUT}.cand" "$sta_dev" && mv -f "${HOSTAPD_OUT}.cand" "$HOSTAPD_OUT" && _apply_hostapd_conf "$ch"; then
+    if build_hostapd_conf "$ch" "$hwmode" "$ap_sec" "normal" "${HOSTAPD_OUT}.cand" "$width" && mv -f "${HOSTAPD_OUT}.cand" "$HOSTAPD_OUT" && _apply_hostapd_conf "$ch"; then
         rm -f "${HOSTAPD_OUT}.prev" "${HOSTAPD_OUT}.cand"
         return 0
     fi
     rm -f "${HOSTAPD_OUT}.cand"
 
-    log_msg "Primary AP config failed on ch=$ch ($hwmode); retrying with conservative HT20 fallback"
+    log_msg "Primary AP config failed on ch=$ch ($hwmode, $width MHz); retrying with conservative HT20 fallback"
     if build_hostapd_conf "$ch" "$hwmode" "$ap_sec" "conservative" "${HOSTAPD_OUT}.cand" && mv -f "${HOSTAPD_OUT}.cand" "$HOSTAPD_OUT" && _apply_hostapd_conf "$ch"; then
         rm -f "${HOSTAPD_OUT}.prev" "${HOSTAPD_OUT}.cand"
         return 0
@@ -390,7 +408,7 @@ start_ap_on_channel() {
 cmd_ensure_ap() {
     acquire_lock || return 2
 
-    local ap_sec sta_sec sta_dev ch hwmode cur_ap cur_ch sta_ssid
+    local ap_sec sta_sec sta_dev ch hwmode width cur_ap cur_ch sta_ssid
     ap_sec="$(find_iface_by_mode ap)"
     if [ -z "$ap_sec" ]; then
         release_lock
@@ -438,8 +456,9 @@ cmd_ensure_ap() {
         fi
     fi
 
-    log_msg "Starting concurrent AP phy0-ap0 on ch=$ch (hw_mode=$hwmode) alongside $sta_dev"
-    if start_ap_on_channel "$ch" "$hwmode" "$ap_sec" "$sta_dev"; then
+    width="$(sta_ap_width "$ch" $(iface_width "$sta_dev"))"
+    log_msg "Starting concurrent AP phy0-ap0 on ch=$ch (hw_mode=$hwmode, $width MHz) alongside $sta_dev"
+    if start_ap_on_channel "$ch" "$hwmode" "$ap_sec" "$width"; then
         write_state "repeater" "ok" "$sta_ssid" "$ch"
         log_msg "Concurrent AP phy0-ap0 active on ch=$ch"
         release_lock
@@ -454,7 +473,7 @@ cmd_fallback_ap() {
     local reason="${1:-sta_timeout}"
     acquire_lock || return 2
 
-    local ap_sec sta_sec sta_ssid sta_dev band ch hwmode
+    local ap_sec sta_sec sta_ssid sta_dev band ch hwmode width
     ap_sec="$(find_iface_by_mode ap)"
     if [ -z "$ap_sec" ]; then
         release_lock
@@ -505,7 +524,8 @@ cmd_fallback_ap() {
     fi
     sleep 1
 
-    if start_ap_on_channel "$ch" "$hwmode" "$ap_sec"; then
+    width="$(configured_ap_width "$ch")"
+    if start_ap_on_channel "$ch" "$hwmode" "$ap_sec" "$width"; then
         write_state "fallback_ap" "$reason" "$sta_ssid" "$ch"
         log_msg "Fail-Safe AP phy0-ap0 active on ch=$ch ($hwmode)"
         release_lock
