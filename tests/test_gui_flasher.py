@@ -70,7 +70,7 @@ def _build_compat_kit_tar_bytes(
     *,
     protocol_version: int = 2,
     rootfs_name: str = "openwrt-f50pro-25.12.6-base-rootfs.ext4",
-    openwrt_base_sha: str = "722fec6227f64c78fe72ffef42643f61755b93552ee1bc8326dd1d0630f640b2",
+    openwrt_base_sha: str = "a7b45618bc6cc6afc8b5b77dcc01a142c4661c6e7be83cc3e5f7e12355f645b4",
     extra_kit_text: str = "",
 ) -> bytes:
     buf = io.BytesIO()

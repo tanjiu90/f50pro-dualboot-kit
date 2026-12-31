@@ -83,7 +83,7 @@ List packs + direct URLs without downloading: `python3 scripts/kit.py fetch-asse
 | `host_tools_linux_arm64` | `f50pro-host-tools-linux-arm64.tar.gz` | 0.75 MiB | Linux `aarch64` hosts | `61af85e98990` |
 | `host_tools_macos` | `f50pro-host-tools-macos-universal.tar.gz` | 11.18 MiB | macOS M1–M4 & Intel hosts | `f7cfe8a5dc02` |
 | `host_tools_android_arm64` | `f50pro-host-tools-android-arm64.tar.gz` | 1.30 MiB | Android Termux OTG hosts | `b3a8ae891a73` |
-| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 37.49 MiB | Profiles `2`, `3` | `722fec6227f6` |
+| `openwrt_base` | `f50pro-base-openwrt-25.12.6-pack.tar.xz` | 37.49 MiB | Profiles `2`, `3` | `a7b45618bc6c` |
 | `android_pkgs` | `f50pro-android-pkgs-pack.zip` | 30.29 MiB | Profiles `1`, `3` | `242f09e3911f` |
 | `openclash_offline` | `f50pro-openclash-offline-25.12.5-arm64.tar.gz` | 35.78 MiB | Optional (`--openclash`) | `1feb369d20df` |
 

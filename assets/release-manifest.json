@@ -5,8 +5,8 @@
   "packs": {
     "openwrt_base": {
       "filename": "f50pro-base-openwrt-25.12.6-pack.tar.xz",
-      "bytes": 39307864,
-      "sha256": "722fec6227f64c78fe72ffef42643f61755b93552ee1bc8326dd1d0630f640b2",
+      "bytes": 39312616,
+      "sha256": "a7b45618bc6cc6afc8b5b77dcc01a142c4661c6e7be83cc3e5f7e12355f645b4",
       "platforms": [
         "all"
       ],
